@@ -19,11 +19,11 @@ is still open.
   change `LISTEN` state, keep `WITH HOLD` cursors or use `SERIALIZABLE`, and
   `COMMIT` inside procedures, keep the synchronous flush. With one worker,
   every commit flushes synchronously. Linux uses `fdatasync`.
-- **Readers under write load.** Autocommit reads, and reads inside a
-  `READ COMMITTED` transaction block that has not written, run on the parallel
-  read lane. A read inside a block keeps its table's `ACCESS SHARE` lock until
-  the block ends, so DDL waits for the block as in PostgreSQL. Writers hold the
-  exclusive lane only while executing, not while flushing.
+- **Readers under write load.** Autocommit reads run on the parallel read
+  lane. Writers hold the exclusive lane only while executing, not while
+  flushing, so reads keep their throughput under durable write load. Reads
+  inside a transaction block still use the exclusive lane, because the block's
+  `BEGIN` and `COMMIT` do.
 - **Long statements.** A long statement in the exclusive lane (a routine or `DO`
   loop, a large scan or sort) lets queued parallel reads run about once per
   millisecond. Other writers, statements inside written transaction blocks and

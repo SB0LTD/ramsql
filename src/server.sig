@@ -502,6 +502,14 @@ const Client = struct {
         } else {
             if(reader.context==null and monotonicClock()<reader.retry_at) return false;
             reader.provision() catch {reader.retry_at=monotonicClock()+1000000000;return false;};
+            // PERF-05 (not enabled): ZPM can run a read inside a READ COMMITTED
+            // block detached (shadow ACCESS SHARE), but BEGIN and COMMIT still
+            // take the exclusive lane, so each block would switch the gate
+            // writer -> reader -> writer. Measured at 16 clients: BEGIN;SELECT;
+            // COMMIT -10..14% (blocking) or -9% (try-lock), five reads per block
+            // +24% / -5%. Block reads stay serialized until BEGIN and COMMIT of
+            // read-only blocks leave the exclusive lane.
+            if (self.connection.transactionStatus() != 'I') return false;
             data_gate.lockRead();
         }
         defer data_gate.unlockRead();
