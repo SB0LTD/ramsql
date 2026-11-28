@@ -221,6 +221,14 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
         seen_identity: bool = false,
         checkpoint_layout: ?CheckpointLayout = null,
         checkpoint_selection: ?manifest.Selection = null,
+        /// Group commit (PERF-03/04): the last appended sequence, readable
+        /// by a flusher outside the writer gate, and the last sequence known
+        /// to be on stable storage. `flush_failed` is sticky: after one failed
+        /// flush no later flush may prove anything durable (Linux may report
+        /// success after dropping the failed pages).
+        appended: std.atomic.Value(u64) = .init(0),
+        durable: std.atomic.Value(u64) = .init(0),
+        flush_failed: std.atomic.Value(bool) = .init(false),
 
         /// self and all caller storage must retain stable addresses until close.
         /// store must be newly initialized. recovery_buffer must fit the
@@ -429,6 +437,8 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             const store = self.store orelse return error.PersistenceClosed;
             if (!self.active or self.file.poisoned or store.storage_failed or store.prepare_fn != null)
                 return error.StorageUnavailable;
+            // A staged commit's record is in the old WAL but not in the image.
+            if (comptime @hasDecl(Store, "stagedCount")) if (store.stagedCount() != 0) return error.CheckpointNoChanges;
             if (self.sequence >= std.math.maxInt(u64) - 1) return error.GenerationExhausted;
             if (store.database.csn < previous.sql_csn) return error.InvalidCheckpointStore;
             // Sequence reservations can add WAL records without publishing
@@ -467,6 +477,9 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             var old_wal = self.file;
             self.file = next_wal;
             self.sequence = next_sequence;
+            // The new WAL's anchor is synced (stageCheckpointGeneration).
+            self.appended.store(next_sequence, .release);
+            self.raiseDurable(next_sequence);
             self.checkpoint_selection = selected;
             old_wal.close();
             if (observer) |watch| watch(.after_handoff);
@@ -479,6 +492,9 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
 
         fn attach(self: *Self, store: *Store, recovery_buffer: []u8, recovery: log.Recovery, allow_prepare: bool) void {
             self.sequence = recovery.sequence;
+            self.appended.store(recovery.sequence, .release);
+            self.durable.store(recovery.sequence, .release);
+            self.flush_failed.store(false, .release);
             self.recovery_payload = &.{};
             store.encode_buffer = recovery_buffer;
             store.commit_ctx = self;
@@ -585,13 +601,83 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
         }
 
         fn appendRecord(self: *Self, kind: u16, payload: []const u8) !u64 {
+            try self.checkAppend(payload);
+            log.appendKind(&self.file, self.sequence + 1, payload, kind) catch |err| {
+                self.flush_failed.store(true, .release);
+                return err;
+            };
+            self.sequence += 1;
+            self.appended.store(self.sequence, .release);
+            // The flush covered every earlier staged record too.
+            self.raiseDurable(self.sequence);
+            return self.sequence;
+        }
+
+        fn checkAppend(self: *Self, payload: []const u8) !void {
             if (self.store == null) return error.PersistenceClosed;
-            if (!self.active or self.file.poisoned) return error.StorageUnavailable;
+            if (!self.active or self.file.poisoned or self.flush_failed.load(.acquire)) return error.StorageUnavailable;
             if (self.sequence == 0xffffffffffffffff) return error.GenerationExhausted;
             if (payload.len > self.max_batch_bytes) return error.TransactionLogCapacity;
-            try log.appendKind(&self.file, self.sequence + 1, payload, kind);
+        }
+
+        fn raiseDurable(self: *Self, sequence: u64) void {
+            _ = self.durable.fetchMax(sequence, .acq_rel);
+        }
+
+        /// Group commit hooks for a server whose writers share one gate. The
+        /// store then stages eligible commits (append without flush) and the
+        /// server flushes them in batches outside the gate.
+        pub fn enableGroupCommit(self: *Self) void {
+            const store = self.store orelse return;
+            if (store.commit_ctx != @as(?*anyopaque, @ptrCast(self))) return;
+            store.stage_fn = &Self.stageCommit;
+            store.flush_fn = &Self.flushStaged;
+        }
+
+        /// Under the writer gate: append one change record without the
+        /// stable flush. An I/O error poisons the writer (appendAll).
+        fn stageCommit(context: ?*anyopaque, payload: []const u8) anyerror!u64 {
+            const self: *Self = @ptrCast(@alignCast(context orelse return error.PersistenceClosed));
+            _ = Raw.changeRecordOps(payload) catch return error.InvalidCommitBatch;
+            try self.checkAppend(payload);
+            log.appendKindUnsynced(&self.file, self.sequence + 1, payload, change_kind) catch |err| {
+                self.flush_failed.store(true, .release);
+                return err;
+            };
             self.sequence += 1;
+            self.appended.store(self.sequence, .release);
             return self.sequence;
+        }
+
+        /// Under the writer gate: flush everything appended (synchronous
+        /// settlement, used before a checkpoint or defensively).
+        fn flushStaged(context: ?*anyopaque) anyerror!u64 {
+            const self: *Self = @ptrCast(@alignCast(context orelse return error.PersistenceClosed));
+            if (!self.active or self.flush_failed.load(.acquire)) return error.StorageUnavailable;
+            const upto = self.sequence;
+            self.file.sync() catch |err| {
+                self.flush_failed.store(true, .release);
+                return err;
+            };
+            self.raiseDurable(upto);
+            return upto;
+        }
+
+        /// Outside the writer gate, by one flusher at a time (the caller
+        /// coordinates flushers and keeps checkpoint rotation away while
+        /// one runs). Returns the sequence now durable. Never touches the
+        /// writer's poison flag; on error the caller poisons it under the
+        /// gate and fails every staged commit.
+        pub fn flushConcurrent(self: *Self) !u64 {
+            if (self.flush_failed.load(.acquire)) return error.StorageUnavailable;
+            const upto = self.appended.load(.acquire);
+            if (upto <= self.durable.load(.acquire)) return self.durable.load(.acquire);
+            self.file.syncConcurrent() catch |err| {
+                self.flush_failed.store(true, .release);
+                return err;
+            };
+            self.raiseDurable(upto);
+            return self.durable.load(.acquire);
         }
 
         /// Detaches the hook before releasing the writer lock. The store remains

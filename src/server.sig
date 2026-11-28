@@ -256,6 +256,9 @@ const Client = struct {
     cancel_secret: u32 = 0,
     /// notification_sequence when this idle client last drained NOTIFY.
     notify_seen: u64 = 0,
+    /// High-water marks since the last page release (PERF-16).
+    result_rows_high: usize = 0,
+    output_high: usize = 0,
 
     /// PostgreSQL sends NotificationResponse to an idle LISTEN session
     /// without waiting for its next query. A statement that commits NOTIFY
@@ -372,10 +375,11 @@ const Client = struct {
         }
         if (!self.queuedSimpleQuery() and try self.dispatchRead(false)) return;
         lockStore();
-        defer {
+        var locked = true;
+        defer if (locked) {
             maybeCheckpoint();
             unlockStore();
-        }
+        };
         if (parallel) {
             store.interrupt_context = self;
             pollWorkerInterrupts(self, self.connection.id);
@@ -405,6 +409,17 @@ const Client = struct {
             },
         };
         notification_sequence.store(store.database.notificationSequence(), .release);
+        if (self.connection.stagedSequence() != 0) {
+            // Group commit: the record is appended but not flushed, and the
+            // transaction stays invisible with its locks held. Flush outside
+            // the gate (joining any concurrent flush), then publish under it.
+            // The reply stays unsent until then: no acknowledgement before
+            // the record is durable and visible.
+            maybeCheckpoint();
+            unlockStore();
+            locked = false;
+            try self.settleCommit();
+        }
         if (reply.consumed > self.input_len or reply.written > output.len) return error.InvalidReply;
         if (self.protocol == .postgres and (reply.consumed != 0 or reply.written != 0 or reply.blocked)) {
             self.idle_transaction_deadline = null;
@@ -424,6 +439,31 @@ const Client = struct {
         } else if (reply.written == 0 and self.input_len == self.input.len) return error.RequestTooLarge;
         self.output_len += reply.written;
         self.closing = reply.close;
+    }
+
+    /// Called without the gate after this client's commit was staged. A
+    /// failed flush fails every staged commit (none is acknowledged; the
+    /// clients are closed) and storage stays failed until restart.
+    fn settleCommit(self: *Client) !void {
+        const target = self.connection.stagedSequence();
+        const flushed = group_commit.wait(target);
+        lockStore();
+        defer unlockStore();
+        const owner = self.connection.store;
+        if (flushed) |_| {
+            owner.publishStagedThrough(persistence.durable.load(.acquire));
+            notification_sequence.store(owner.database.notificationSequence(), .release);
+            maybeCheckpoint();
+        } else |_| {
+            persistence.file.poison();
+            owner.failStaged();
+        }
+        if (self.connection.stagedCommitFailed() or self.connection.stagedSequence() != 0) {
+            // Settle synchronously if the flush raced a publication order
+            // gap; any failure leaves the commit unacknowledged.
+            if (self.connection.stagedSequence() != 0) owner.settleStaged() catch {};
+            if (self.connection.stagedCommitFailed() or self.connection.stagedSequence() != 0) return error.StorageUnavailable;
+        }
     }
 
     fn pollRead(raw:?*anyopaque) Raw.SqlError!void {
@@ -517,6 +557,12 @@ const Client = struct {
         if(reply.consumed>self.input_len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
         if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
         self.output_len+=reply.written;self.closing=reply.close;
+        // A read inside a transaction block (PERF-05) restarts the block's
+        // idle-in-transaction timer exactly as the serialized lane does.
+        if (reply.consumed != 0 or reply.written != 0) {
+            self.idle_transaction_deadline = null;
+            self.idle_transaction_after_flush_ms = if (reply.close) 0 else session.idleTransactionTimeout(&self.connection);
+        }
         return true;
     }
 
@@ -644,6 +690,7 @@ const Client = struct {
                 self.close();
                 return false;
             };
+            self.noteUsage();
             if (self.blocked or (before == self.input_len and previous_output == self.output_len) or self.closing) break;
         }
         if (self.transport) |transport| {
@@ -668,13 +715,80 @@ const Client = struct {
         }
         const continuing_query = self.protocol == .postgres and self.session.postgres.continuingSimpleQuery();
         const more_input = (frames == 32 or continuing_query) and self.input_len != 0;
+        self.releaseIdlePages();
         return !self.blocked and self.output_len == 0 and (more_input or self.queuedSimpleQuery());
+    }
+
+    fn noteUsage(self: *Client) void {
+        self.output_high = @max(self.output_high, self.output_len);
+        const rows = switch (self.session) {
+            .postgres => |*session| session.result.row_count,
+            .mysql => |*session| session.result.row_count,
+            .mssql => |*session| session.result.row_count,
+        };
+        self.result_rows_high = @max(self.result_rows_high, rows);
+    }
+
+    /// PERF-16: once a large result has been sent and nothing can read the
+    /// result storage again before rewriting it, return the pages beyond the
+    /// admission charge to the OS. Idle pooled connections then stay near
+    /// their charge instead of ratcheting to their largest result.
+    fn releaseIdlePages(self: *Client) void {
+        if (self.socket == tcp.invalid_socket or self.output_len != 0 or self.closing or self.blocked) return;
+        if (self.output_high > client_output_charge and self.output_region.memory.bytes.len > client_output_charge) {
+            const keep = client_output_charge;
+            self.output_region.memory.discard(keep, self.output_region.memory.bytes.len - keep) catch {};
+            self.output_high = 0;
+        }
+        if (self.result_rows_high > client_result_charge_rows and self.protocol == .postgres and self.session.postgres.resultStorageIdle()) {
+            const keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
+            if (self.result_region.memory.bytes.len > keep) self.result_region.memory.discard(keep, self.result_region.memory.bytes.len - keep) catch {};
+            self.result_rows_high = 0;
+        }
     }
 };
 var store: Store = .{};
 var persistence: Persistence = .{};
 var checkpoint_every: u64 = 0;
 var last_checkpoint_attempt: u64 = 0;
+
+/// Group commit (PERF-03/04). Commits staged under the gate wait here,
+/// without the gate. One waiter at a time flushes everything appended so
+/// far (one fsync for every commit that arrived before it started); the
+/// others wait for it and re-check. Checkpoint rotation, which replaces the
+/// WAL handle, holds `mutex` and runs only while no flush is in flight.
+const GroupCommit = struct {
+    mutex: threads.Mutex = .{},
+    signal: threads.Signal = .{},
+    flushing: bool = false,
+
+    fn wait(self: *GroupCommit, target: u64) !void {
+        while (true) {
+            if (persistence.durable.load(.acquire) >= target) return;
+            if (persistence.flush_failed.load(.acquire)) return error.StorageUnavailable;
+            const epoch = self.signal.epoch.load(.acquire);
+            self.mutex.lock();
+            if (self.flushing) {
+                self.mutex.unlock();
+                self.signal.wait(epoch, 50);
+                continue;
+            }
+            if (persistence.durable.load(.acquire) >= target) {
+                self.mutex.unlock();
+                return;
+            }
+            self.flushing = true;
+            self.mutex.unlock();
+            const flushed = persistence.flushConcurrent();
+            self.mutex.lock();
+            self.flushing = false;
+            self.mutex.unlock();
+            self.signal.notify();
+            _ = try flushed;
+        }
+    }
+};
+var group_commit: GroupCommit = .{};
 
 /// Only called with the writer gate held. A failed staging attempt leaves
 /// the old WAL authoritative. An uncertain manifest switch closes writes.
@@ -683,6 +797,12 @@ fn maybeCheckpoint() void {
     const base = persistence.checkpointBaseSequence() orelse return;
     const sequence = persistence.sequence;
     if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
+    // The image must include every logged commit and the WAL handle must
+    // not change under a flusher: wait for staged commits to settle.
+    if (store.stagedCount() != 0) return;
+    group_commit.mutex.lock();
+    defer group_commit.mutex.unlock();
+    if (group_commit.flushing) return;
     last_checkpoint_attempt = sequence;
     persistence.rotateCheckpoint(&recovery_buffer, null) catch |err| {
         const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";
@@ -745,8 +865,29 @@ var selected_read_refs:usize=0;
 var parallel = false;
 var store_mutex: threads.Mutex = .{};
 var data_gate:threads.RwLock=.{};
-fn lockStore() void { if (parallel) {data_gate.lockWrite();store_mutex.lock();} }
-fn unlockStore() void { if (parallel) {store_mutex.unlock();data_gate.unlockWrite();} }
+// Writers take store_mutex BEFORE the data gate, so a long statement that
+// yields the gate to readers (RB-12) still keeps every other writer out.
+fn lockStore() void { if (parallel) {store_mutex.lock();data_gate.lockWrite();next_reader_yield=monotonicClock()+reader_yield_interval_ns;} }
+fn unlockStore() void { if (parallel) {data_gate.unlockWrite();store_mutex.unlock();} }
+/// A statement holding the exclusive lane lets queued autocommit readers
+/// through at most this often, at execution checkpoints (RB-12).
+const reader_yield_interval_ns: i64 = 1000000;
+/// Owned by the store_mutex holder.
+var next_reader_yield: i64 = 0;
+
+/// Execution checkpoint hook of the exclusive lane (every 256 checkpoints):
+/// cancel delivery, then a cooperative yield of the data gate to readers.
+/// Checkpoints sit in expression evaluation, scans, sorts and routine loops,
+/// never inside storage reorganization (compaction, vacuum, index rebuild),
+/// so readers see committed MVCC state as they do between statements; the
+/// running statement's own versions stay invisible to their snapshots.
+fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
+    pollWorkerInterrupts(context, id);
+    const now = monotonicClock();
+    if (now < next_reader_yield) return;
+    next_reader_yield = now + reader_yield_interval_ns;
+    _ = data_gate.yieldWrite();
+}
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
 var memory_slots:[capacity*2+max_reactors*2+4]resource_budget.Slot=undefined;
@@ -778,12 +919,30 @@ fn refreshMemoryBudget() !void {
     if(limit[1]!=0) return error.ArithmeticOverflow;
     try memory_ledger.resize(limit[0]);memory_refresh_at=now+1000000000;
 }
+/// Admission charge per client (PERF-06, LIM-26): result and response
+/// regions are reserved for the worst case (`--result-rows`) but charged
+/// only for this bounded working set. Pages past it are touched only by a
+/// large result, are visible to the machine sampler as resident memory while
+/// in use (new admission then stops), and are returned after the response
+/// is sent (PERF-16). So `--max-clients` is the limit on small hosts, not
+/// free memory / worst-case result.
+const client_result_charge_rows: usize = 64;
+const client_output_charge: usize = 1024 * 1024;
+
+fn clientResultCharge(rows: usize) !usize {
+    return @min(try Raw.Result.rowBytes(rows), try Raw.Result.rowBytes(@min(rows, client_result_charge_rows)));
+}
+
+fn clientOutputCharge(rows: usize) !usize {
+    return @min(try responseBytes(rows), client_output_charge);
+}
+
 fn clientMemoryAvailable() bool {
     lockMemory();defer unlockMemory();
     refreshMemoryBudget() catch return false;
     const page=pages.pageSize();
-    const result=Raw.Result.rowBytes(selected_result_rows) catch return false;
-    const output=responseBytes(selected_result_rows) catch return false;
+    const result=clientResultCharge(selected_result_rows) catch return false;
+    const output=clientOutputCharge(selected_result_rows) catch return false;
     const result_charge=machine_capacity.pageCharge(result,page) catch return false;
     const output_charge=machine_capacity.pageCharge(output,page) catch return false;
     const required=@addWithOverflow(result_charge,output_charge);
@@ -808,9 +967,9 @@ fn responseBytes(rows: usize) !usize {
 fn provisionClient(client: *Client) !void {
     lockMemory();defer unlockMemory();
     try refreshMemoryBudget();
-    try client.result_region.reserve(&memory_ledger,try Raw.Result.rowBytes(selected_result_rows));
+    try client.result_region.reserveCharged(&memory_ledger,try Raw.Result.rowBytes(selected_result_rows),try clientResultCharge(selected_result_rows));
     errdefer client.result_region.close() catch @panic("lost failed client result ownership");
-    try client.output_region.reserve(&memory_ledger,try responseBytes(selected_result_rows));
+    try client.output_region.reserveCharged(&memory_ledger,try responseBytes(selected_result_rows),try clientOutputCharge(selected_result_rows));
     errdefer client.output_region.close() catch @panic("lost failed client response ownership");
     switch (client.session) {
         .postgres => |*session| try session.result.bindMemory(client.result_region.memory.bytes, selected_result_rows),
@@ -871,6 +1030,9 @@ const OverflowCancel = struct {
     output_sent: usize = 0,
     closing: bool = false,
     deadline: i64 = 0,
+    /// Accept time, and whether the peer has sent anything yet (RB-22).
+    accepted: i64 = 0,
+    active: bool = false,
 
     fn close(self: *OverflowCancel) void {
         if (self.socket != tcp.invalid_socket) tcp.close(self.socket);
@@ -895,16 +1057,27 @@ const OverflowCancel = struct {
     }
 
     fn poll(self: *OverflowCancel, now: i64) void {
-        if (self.socket == tcp.invalid_socket) return;
-        if (now >= self.deadline) { self.close(); return; }
-        if (self.output_sent < self.output_len) {
-            const sent = tcp.send(self.socket, self.output[self.output_sent..self.output_len]) catch { self.close(); return; } orelse return;
-            if (sent == 0) { self.close(); return; }
-            self.output_sent += sent;
-            if (self.output_sent != self.output_len) return;
-            self.output_len = 0; self.output_sent = 0;
-            if (self.closing) { self.close(); return; }
+        // Negotiation replies are sent in the same pass that produced them,
+        // and the next frame is read right after (PERF-07): an SSLRequest
+        // no longer costs an acceptor tick per round trip.
+        for (0..4) |_| {
+            if (self.socket == tcp.invalid_socket) return;
+            if (now >= self.deadline) { self.close(); return; }
+            if (self.output_sent < self.output_len) {
+                const sent = tcp.send(self.socket, self.output[self.output_sent..self.output_len]) catch { self.close(); return; } orelse return;
+                if (sent == 0) { self.close(); return; }
+                self.output_sent += sent;
+                if (self.output_sent != self.output_len) return;
+                self.output_len = 0; self.output_sent = 0;
+                if (self.closing) { self.close(); return; }
+            }
+            self.advance();
+            if (self.output_len == 0) return;
         }
+    }
+
+    fn advance(self: *OverflowCancel) void {
+        if (self.socket == tcp.invalid_socket) return;
         var reads: usize = 0;
         while (true) {
             const frame = pg.classifyStartup(self.bytes[0..self.used]);
@@ -920,6 +1093,7 @@ const OverflowCancel = struct {
                     const got = tcp.recv(self.socket, self.bytes[self.used..target]) catch { self.close(); return; } orelse return;
                     if (got == 0) { self.close(); return; }
                     self.used += got;
+                    self.active = true;
                 },
                 .ssl_request, .gss_request => {
                     self.output[0] = 'N';
@@ -956,13 +1130,63 @@ const OverflowCancel = struct {
     }
 };
 var overflow_cancels: [capacity + 4]OverflowCancel = @splat(.{});
+/// A pre-startup socket that has sent nothing for this long may be replaced
+/// by a new connection when the queue is full (RB-22). Clients send their
+/// SSLRequest or StartupMessage immediately, so silent sockets cannot crowd
+/// them out; while nothing is replaceable, new connections wait in the
+/// kernel backlog instead of being accepted and reset.
+const silent_admission_grace_ns: i64 = 50 * 1000000;
+
+/// The queue slot a new pre-startup socket would take, evicting the oldest
+/// silent socket past its grace when the queue is full.
+fn overflowSlot(now: i64, evict: bool) ?*OverflowCancel {
+    var oldest: ?*OverflowCancel = null;
+    for (&overflow_cancels) |*pending| {
+        if (pending.socket == tcp.invalid_socket) return pending;
+        if (pending.active or pending.output_len != 0 or now - pending.accepted < silent_admission_grace_ns) continue;
+        if (oldest == null or pending.accepted < oldest.?.accepted) oldest = pending;
+    }
+    const victim = oldest orelse return null;
+    if (evict) victim.close();
+    return victim;
+}
+
+fn overflowRoom(now: i64) bool {
+    return overflowSlot(now, false) != null;
+}
 
 fn queueOverflowCancel(socket: tcp.Socket) bool {
-    for (&overflow_cancels) |*pending| if (pending.socket == tcp.invalid_socket) {
-        pending.* = .{ .socket = socket, .deadline = monotonicClock() + admission_timeout_ns };
-        return true;
-    };
-    return false;
+    const now = monotonicClock();
+    const pending = overflowSlot(now, true) orelse return false;
+    pending.* = .{ .socket = socket, .deadline = now + admission_timeout_ns, .accepted = now };
+    // Most clients send their first frame with the connection: answer it now.
+    pending.poll(now);
+    return true;
+}
+
+/// Pending pre-startup sockets join the acceptor's wait set (PERF-07), so a
+/// negotiation round trip is served when its bytes arrive, not on the next tick.
+fn overflowWaitSet(sockets: []tcp.Socket, readable: []bool, writable: []bool) usize {
+    var count: usize = 0;
+    for (&overflow_cancels) |*pending| {
+        if (pending.socket == tcp.invalid_socket or count == sockets.len) continue;
+        sockets[count] = pending.socket;
+        writable[count] = pending.output_sent < pending.output_len;
+        readable[count] = !writable[count];
+        count += 1;
+    }
+    return count;
+}
+
+/// Wait time bounded by the nearest pre-startup deadline or eviction grace.
+fn overflowTimeout(now: i64, ceiling: u32) u32 {
+    var timeout = ceiling;
+    for (&overflow_cancels) |*pending| {
+        if (pending.socket == tcp.invalid_socket) continue;
+        timeout = deadlinePollMs(now, pending.deadline, timeout);
+        if (!pending.active) timeout = deadlinePollMs(now, pending.accepted + silent_admission_grace_ns, timeout);
+    }
+    return timeout;
 }
 
 fn pollOverflowCancels(now: i64) void {
@@ -1027,8 +1251,17 @@ fn freeTlsSlot(pending: *const TlsAdmissions, max_clients: usize) ?usize {
     return null;
 }
 
+fn waitAcceptor(listener: tcp.Socket, sockets: []const tcp.Socket, read: []bool, write: []bool, timeout_ms: u32) !bool {
+    if (sockets.len <= tcp.max_clients) return tcp.waitMasked(listener, sockets, read, write, timeout_ms);
+    var scratch: [overflow_cancels.len + capacity + 4]tcp.WaitDescriptor = undefined;
+    return tcp.waitMaskedWithScratch(listener, sockets, read, write, timeout_ms, &scratch);
+}
+
 fn acceptConnections(listener: tcp.Socket, protocol: Protocol, max_clients: usize, limit: usize, admissions: ?*TlsAdmissions) !void {
     for (0..limit) |_| {
+        // Backpressure (RB-22): with no pre-startup slot free, new plaintext
+        // PostgreSQL connections stay in the kernel backlog.
+        if (protocol == .postgres and tls_slots.len == 0 and !overflowRoom(monotonicClock())) break;
         const socket = tcp.accept(listener) catch break orelse break;
         if (protocol == .postgres and tls_slots.len == 0) {
             if (!queueOverflowCancel(socket)) tcp.close(socket);
@@ -1063,6 +1296,8 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.transport = null;
     client.database_binding = null;
     client.notify_seen = 0;
+    client.result_rows_high = 0;
+    client.output_high = 0;
     client.reader=if(parallel) &reactors[slot % reactor_count].reader else null;client.read_deadline=null;
     client.idle_transaction_deadline = null;
     client.idle_transaction_after_flush_ms = 0;
@@ -1316,12 +1551,18 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
     if (tls_slots.len != 0) return runTlsAcceptor(listeners[0], options.max_clients);
     while (!reactor_stop.load(.acquire)) {
         for (listeners,protocols) |listener,protocol| try acceptConnections(listener,protocol,options.max_clients,capacity,null);
-        pollOverflowCancels(sig.os.clockMonotonicNs());
-        var sockets: [2]tcp.Socket = @splat(tcp.invalid_socket);
-        var readable: [2]bool = @splat(false);
-        var writable: [2]bool = @splat(false);
-        for (1..listeners.len) |index| { sockets[index-1]=listeners[index]; readable[index-1]=true; }
-        _ = try tcp.waitMasked(listeners[0],&sockets,&readable,&writable,10);
+        const now = sig.os.clockMonotonicNs();
+        pollOverflowCancels(now);
+        var sockets: [2 + overflow_cancels.len]tcp.Socket = @splat(tcp.invalid_socket);
+        var readable: [sockets.len]bool = @splat(false);
+        var writable: [sockets.len]bool = @splat(false);
+        var count: usize = 0;
+        for (1..listeners.len) |index| { sockets[count]=listeners[index]; readable[count]=true; count += 1; }
+        count += overflowWaitSet(sockets[count..], readable[count..], writable[count..]);
+        // A full pre-startup queue holds new connections in the backlog:
+        // leave the primary listener out of the wait until a slot frees.
+        const primary = if (protocols[0] != .postgres or tls_slots.len != 0 or overflowRoom(now)) listeners[0] else tcp.invalid_socket;
+        _ = try waitAcceptor(primary, sockets[0..count], readable[0..count], writable[0..count], overflowTimeout(now, 10));
     }
     if (reactor_failed.load(.acquire)) return error.ReactorFailed;
 }
@@ -1521,7 +1762,7 @@ fn storageCharges(options: Options, plan: *const StoragePlan, worker_bytes: u64)
 /// Bound the existing lazily mapped arenas and fixed hosted state for expanded
 /// admission. The conservative static allowance can include resident pages.
 fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: machine_capacity.StartupCharges) !u64 {
-    const client = try machine_capacity.startupCharges(&.{ plan.result_bytes, plan.response_bytes }, 0);
+    const client = try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0);
     const client_total = try std.math.mul(u64, client.rounded, options.max_clients);
     const worker_total = if (options.workers <= 1) 0 else blk: {
         const scratch = try Raw.ReadContext.backingBytesFor(options.work_rows, plan.refs);
@@ -1544,7 +1785,7 @@ fn chooseWorkers(options: Options, plan: *const StoragePlan, observed: machine_c
     const fixed = try storageCharges(options, plan, 0);
     const read_bytes = try Raw.ReadContext.backingBytesFor(options.work_rows, plan.refs);
     const per_worker = try machine_capacity.startupCharges(
-        &.{ @sizeOf(Raw.ReadContext), read_bytes, plan.result_bytes, plan.response_bytes }, worker_budget_each);
+        &.{ @sizeOf(Raw.ReadContext), read_bytes, try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, worker_budget_each);
     const available = observed.new_region_bytes -| fixed.rounded;
     return @intCast(@max(1, @min(@as(u64, max_cpu), available / per_worker.rounded)));
 }
@@ -1558,10 +1799,12 @@ pub fn describe(requested: Options) !void {
         else try chooseWorkers(options, &plan, try machine_capacity.sample(options.memory_budget, options.os_headroom, 0));
     try validateWorkers(options);
     const read_payload = try readContextPayload(options, &plan);
+    const admission_charge = (try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0)).rounded;
     var buffer: [4096]u8 = undefined;
     const message = try sig.fmt.bufPrint(&buffer,
-        "{{\"schema\":1,\"version\":\"{s}\",\"release_stage\":\"beta\",\"production_ready\":false,\"default_protocol\":\"postgres\",\"bind\":\"127.0.0.1\",\"tls\":{s},\"roles\":false,\"isolation\":\"read_committed\",\"workers\":{d},\"sql_execution_workers\":{d},\"exclusive_sql_workers\":1,\"parallel_simple_reads\":{s},\"native_workers_available\":{s},\"libc_linked\":{s},\"cpu_model\":\"{s}\",\"build_mode\":\"{s}\",\"rows_per_table\":{d},\"versions_per_table\":{d},\"tables\":{d},\"columns\":{d},\"projection_columns\":{d},\"result_rows\":{d},\"work_rows\":{d},\"text_bytes\":{d},\"name_bytes\":{d},\"clients\":{d},\"compiled_clients\":{d},\"transaction_bytes\":{d},\"tx_writes\":{d},\"row_locks\":{d},\"predicates\":{d},\"expr_nodes\":{d},\"expr_depth\":{d},\"relations\":{d},\"subqueries\":{d},\"ctes\":{d},\"savepoints\":{d},\"sequences\":{d},\"numeric_digits\":{d},\"json_depth\":{d},\"copy_line_bytes\":{d},\"pg_packet_bytes\":{d},\"pg_prepared_sql_bytes\":{d},\"pg_statements\":{d},\"pg_portals\":{d},\"pg_parameters\":{d},\"input_bytes\":{d},\"output_bytes_per_client\":{d},\"backing_bytes\":{d},\"query_workspace_bytes\":{d},\"result_bytes_per_client\":{d},\"client_metadata_bytes\":{d},\"summary_groups\":{d},\"compact_integral_scans\":{s},\"wal_checkpointing\":false,\"mysql_tds_authentication\":false}}\n",
-        .{ @import("ramsql").version, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, profile.transaction_bytes, config.tx_writes, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans and config.columns <= 64) "true" else "false" });
+        "{{\"schema\":1,\"version\":\"{s}\",\"release_stage\":\"beta\",\"production_ready\":false,\"default_protocol\":\"postgres\",\"bind\":\"127.0.0.1\",\"tls\":{s},\"roles\":false,\"isolation\":\"read_committed\",\"workers\":{d},\"sql_execution_workers\":{d},\"exclusive_sql_workers\":1,\"parallel_simple_reads\":{s},\"native_workers_available\":{s},\"libc_linked\":{s},\"cpu_model\":\"{s}\",\"build_mode\":\"{s}\",\"rows_per_table\":{d},\"versions_per_table\":{d},\"tables\":{d},\"columns\":{d},\"projection_columns\":{d},\"result_rows\":{d},\"work_rows\":{d},\"text_bytes\":{d},\"name_bytes\":{d},\"clients\":{d},\"compiled_clients\":{d},\"transaction_bytes\":{d},\"tx_writes\":{d},\"row_locks\":{d},\"predicates\":{d},\"expr_nodes\":{d},\"expr_depth\":{d},\"relations\":{d},\"subqueries\":{d},\"ctes\":{d},\"savepoints\":{d},\"sequences\":{d},\"numeric_digits\":{d},\"json_depth\":{d},\"copy_line_bytes\":{d},\"pg_packet_bytes\":{d},\"pg_prepared_sql_bytes\":{d},\"pg_statements\":{d},\"pg_portals\":{d},\"pg_parameters\":{d},\"input_bytes\":{d},\"output_bytes_per_client\":{d},\"backing_bytes\":{d},\"query_workspace_bytes\":{d},\"result_bytes_per_client\":{d},\"client_metadata_bytes\":{d},\"summary_groups\":{d},\"compact_integral_scans\":{s},\"wal_checkpointing\":false,\"mysql_tds_authentication\":false,\"group_commit\":{s},\"admission_bytes_per_client\":{d}}}\n",
+        .{ @import("ramsql").version, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, profile.transaction_bytes, config.tx_writes, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans and config.columns <= 64) "true" else "false",
+            if (options.workers > 1 and !options.memory and !options.database_cluster) "true" else "false", admission_charge });
     const out = sig.io.File.stdout();
     try out.writeStreamingAll(.{}, message[0..message.len-2]);
     var number: [32]u8 = undefined;
@@ -1668,7 +1911,9 @@ fn openData(options: Options) !void {
     }
     var path_buffer: [4096]u8 = undefined;
     const data_path = absolutePath(options.data, &path_buffer);
-    if (persistence.initExisting(options.data, &store, &recovery_buffer)) |_| {
+    if (persistence.initExisting(options.data, &store, &recovery_buffer)) |recovery| {
+        // RB-17: a damaged final record (never flushed intact) was dropped.
+        if (recovery.corrupt_tail) dataNotice(data_path, " (discarded a damaged final WAL record)\n");
         dataNotice(data_path, " (opened)\n");
     } else |err| {
         if (err != error.FileNotFound) return err;
@@ -1949,7 +2194,7 @@ fn configureStore(target: *Store, options: Options) void {
     target.monotonic_clock = &monotonicClock;
     target.max_query_work = options.max_query_work;
     target.prepared_limit = options.max_prepared_transactions;
-    target.interrupt_poll = if (parallel) &pollWorkerInterrupts else &pollInterrupts;
+    target.interrupt_poll = if (parallel) &pollWorkerExecution else &pollInterrupts;
     target.zone_provider = .{ .context = @ptrCast(&zones), .lookup = &Zones.lookup };
     target.database.setLargeObjectFiles(sql.LargeObjectFiles.native(disk.StreamFile));
     if (options.database_cluster) {
@@ -2081,6 +2326,9 @@ pub fn run(requested: Options) !void {
         cluster_catalog.close();
     };
     if (options.database_cluster) try openCluster() else if (!options.memory) try openData(options);
+    // Writers share one gate only with several reactors: there, durable
+    // commits flush outside it in batches (group commit).
+    if (parallel and !options.database_cluster and !options.memory) persistence.enableGroupCommit();
     if (catalog_credentials) |*credentials| {
         for (credentials.verifiers) |*entry| {
             if (store.database.authenticatedRole(entry.identity()) == null) return error.AuthenticationFailed;
@@ -2142,9 +2390,9 @@ pub fn run(requested: Options) !void {
             if (ready) try acceptConnections(listener, protocol, options.max_clients, capacity, null);
         }
         pollOverflowCancels(sig.os.clockMonotonicNs());
-        var sockets: [capacity + 2]tcp.Socket = @splat(tcp.invalid_socket);
-        var readable: [capacity + 2]bool = @splat(false);
-        var writable: [capacity + 2]bool = @splat(false);
+        var sockets: [capacity + 2 + overflow_cancels.len]tcp.Socket = @splat(tcp.invalid_socket);
+        var readable: [sockets.len]bool = @splat(false);
+        var writable: [sockets.len]bool = @splat(false);
         const now = sig.os.clockMonotonicNs();
         store.now_ns = now;
         var buffered = false;
@@ -2191,7 +2439,7 @@ pub fn run(requested: Options) !void {
         // Poll timeout: the nearest session or parked statement deadline.
         var timeout: u32 = @min(options.idle_ms, 1000);
         const poll_now = monotonicClock();
-        for (&overflow_cancels) |*pending| if (pending.socket != tcp.invalid_socket) { timeout = @min(timeout,10); break; };
+        timeout = overflowTimeout(poll_now, timeout);
         for (clients[0..options.max_clients]) |*client| {
             if (client.socket == tcp.invalid_socket) continue;
             if (client.sessionDeadline()) |due| timeout = deadlinePollMs(poll_now, due, timeout);
@@ -2203,8 +2451,15 @@ pub fn run(requested: Options) !void {
             const due = client.connection.nextDeadline() orelse continue;
             timeout = deadlinePollMs(poll_now, due, timeout);
         }
-        const poll_count = if (comptime capacity <= standard_capacity) sockets.len else listener_offset + count - 1;
-        listener_ready[0] = try waitServer(listeners[0], sockets[0..poll_count], readable[0..poll_count], writable[0..poll_count], if (buffered) 0 else timeout);
+        const base_count = if (comptime capacity <= standard_capacity) capacity + 2 else listener_offset + count - 1;
+        // Pre-startup sockets join the wait (PERF-07); a full queue keeps
+        // the PostgreSQL listener out of it (backlog backpressure, RB-22).
+        const poll_count = base_count + overflowWaitSet(sockets[base_count..], readable[base_count..], writable[base_count..]);
+        const primary = if (options.protocol != .postgres or tls_slots.len != 0 or overflowRoom(poll_now)) listeners[0] else tcp.invalid_socket;
+        listener_ready[0] = if (poll_count == base_count)
+            try waitServer(primary, sockets[0..poll_count], readable[0..poll_count], writable[0..poll_count], if (buffered) 0 else timeout)
+        else
+            try waitAcceptor(primary, sockets[0..poll_count], readable[0..poll_count], writable[0..poll_count], if (buffered) 0 else timeout);
         for (1..count) |index| listener_ready[index] = readable[listener_offset + index - 1];
         for (clients[0..options.max_clients], 0..) |*client, index| {
             if (client.socket == tcp.invalid_socket) continue;
