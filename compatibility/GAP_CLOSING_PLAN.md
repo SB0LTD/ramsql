@@ -2,7 +2,7 @@
 
 ## Wave-5/6 dbMeter requalification — pending, 28 November 2026
 
-The candidate adopts ZPM `4a78bff9` after the latest merged SQL/planner,
+The candidate adopts ZPM `64e996b6` (main `f062c770` plus ZPM #370) after the latest merged SQL/planner,
 domain/routine, temporary-table, privilege and catalog work. The preceding
 `17f3301e`/`61f24e5e` reviewer run passed every original correctness/capacity
 check, but only 7/16 full performance gates without RAMSQL's application cache.
@@ -11,6 +11,20 @@ Its evidence does not qualify this newer pin. See the
 PG16/18 stock and original dbMeter CI are required; the 2x target and original
 SQL/data/expected results remain unchanged. Keep correctness, performance and
 production qualification distinct.
+
+The first fresh CI exposed a namespace rollback regression (105/106 strict
+inventory) and unqualified public SERIAL defaults breaking PG16/18 stock
+outbound restore. The candidate retains merged #369 and adds parse-only,
+savepoint, cross-session and failed-durability namespace contracts plus native
+sequence-default deparsing expectations. These fixes require fresh CI.
+
+The original 10K-row fetch-all SQL also fails with 54000 WorkspaceCapacity at
+the normal 4096 workspace/2048 result-row budgets. dbMeter now requires a
+separate all-six-size fetch-all correctness job; failed, skipped or missing
+results block the final decision even when timed cases win. Resumable execution,
+snapshot ownership, cancellation/error cleanup and bounded wire backpressure
+must be implemented in ZPM and integrated with the RamSQL reactor. This is an
+open infrastructure gap, not permission to shrink the dataset or alter its SQL.
 
 ## Wave-4 integration — qualification pending, 27 November 2026
 
