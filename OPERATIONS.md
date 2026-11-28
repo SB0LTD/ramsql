@@ -203,6 +203,9 @@ cross-version migration/downgrade matrix is still absent. Preserve the old
 binary/WAL and test an unchanged copied WAL with this version before upgrading.
 Never downgrade the only copy of data or assume a successful open proves every
 future workload fits. Reopen/restore must cover historical capacity peaks.
+Restart with a `--transaction-bytes` (default: derived from `--tx-writes`) at
+least as large as the one that wrote the WAL: recovery reads its largest
+change record into that buffer and refuses to start otherwise.
 
 ## Failure diagnosis
 

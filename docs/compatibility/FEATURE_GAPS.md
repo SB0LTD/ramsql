@@ -1,125 +1,93 @@
-# PostgreSQL feature gaps and divergences (ZPM SQL front end)
+# PostgreSQL feature gaps and divergences
 
-**Current reconciliation, 1 November 2026:** ZPM main69f7555 / RAMSQL
-main0815419 have qualified conditional table/sequence DDL, JSON operators,
-LAG/LEAD, ranking/distribution/named/frame-value windows, ABS/CEIL/FLOOR/TRUNC/SIGN
-and SQRT. These finite slices do not close their complete families. The latest
-recorded 118-program inventory is **12 smoke passes,89 failures,17 unexecuted**;
-[the current checkpoint](https://github.com/SB0LTD/zpm/blob/main/docs/SQL_CONFORMANCE_TDD_STATUS.md)
-records evidence and explicit planner gaps. The older audit/checkpoints below
-remain historical; location references are not current line numbers.
+**Reconciled 28 November 2026 (B12 wave 7)** against the production-readiness
+audit of ZPM `4463c772` and RAMSQL `608385a`. The audit read every refusal site
+in the engine, wire, store and server (879 + 37 + 5) and checked each gap
+against native PostgreSQL 18.7. This page replaces the gap list of the
+`2f060c2` audit (October 2026). Most of that list has since closed:
 
-**Current update, 30 October 2026:** main pins ZPM `3301526`. The temporal
-follow-up fixes SQLF-01's six reported overflow paths and SQLF-05 infinite DATE
-subtraction. FV-12 remains an open formal proof obligation; interval syntax,
-JSONB and wider SQL features remain open. See [qualification and scope](../../compatibility/TEMPORAL_CORRECTNESS_20261030.md).
+- `VARCHAR(n)`, `SERIAL` and table constraints, including foreign keys;
+- secondary indexes, ALTER TABLE, TRUNCATE, views, schemas, COMMENT and GRANT;
+- the string, session, math and date/time function families;
+- `string_agg`, `array_agg` and `json(b)_agg`;
+- UUID, BYTEA, arrays and `= ANY($1)`;
+- `UPDATE ... FROM` and `DELETE ... USING`;
+- extended literal forms, JSONB operators, jsonpath, regular expressions,
+  LATERAL and set-returning functions in FROM;
+- TIME and TIMETZ, COLLATE "C", `pg_typeof`;
+- COPY over the extended query protocol.
 
-The preceding [PR consolidation](../../compatibility/PR_CONSOLIDATION_20261030.md)
-at `0f5af8d` implemented bounded ROWS/GROUPS, integral RANGE, exclusions and
-aggregate FILTER, plus NET-01/STO-01/STO-03/SRV-01 fixes. Named/remaining built-in
-windows and other RANGE types remain open. Tables/line locations below began
-at the `2f060c2` audit; current updates are marked explicitly.
-
-The [original SQL TDD map](https://github.com/SB0LTD/zpm/blob/main/tests/sql_conformance/README.md)
-historical consolidation snapshot had **8 passes, 93 failures, 17 unexecuted scopes/comparators**.
-Compound probes can still fail after one component is implemented: the window
-probe needs LAG/LEAD, the named-window probe needs WINDOW, and the formatting
-probe needs to_date/to_number. These counts are not a compatibility percentage.
-
-This page lists the PostgreSQL features that real applications, drivers and
-ORMs are likely to need but that RAMSQL's SQL engine (ZPM `2f060c2`, pinned
-by RAMSQL `6d677ee`) does not provide. It also lists every known case where
-RAMSQL gives a different result from PostgreSQL. Every row was checked
-against the code at that revision.
+Capacity limits are listed separately, with their defaults and errors, in
+[CAPACITY.md](../../CAPACITY.md).
 
 "Error" means the statement fails with the SQLSTATE shown, which is safe but
 blocks the application. **Silently wrong** means the statement succeeds with
-a result PostgreSQL would not give, which is the worst class. Priorities are
-provisional:
+a result PostgreSQL would not give. Wave-7 lanes are working on several rows,
+so check the ZPM pin's `docs/SQL_*.md` pages for what has closed since.
 
-- **P0**: blocks schema creation or connection setup for common drivers and ORMs.
-- **P1**: common in application queries.
-- **P2**: occasional.
-- **P3**: rare.
+## 1. Gaps, ranked
 
-Lane B11 owns the gaps and will reorder them by the failures seen in the
-L6 client and ORM probes (psql/libpq, psycopg 3, asyncpg, JDBC, pgx,
-node-postgres, SQLAlchemy, Django). Lane B7 owns the divergences. Finding
-ids refer to the module pages under `docs/modules/zpm-sql/`. ZPM's own
-inventory (`zpm/tests/sql_conformance/README.md`, 118 smoke programs and the
-755-record PostgreSQL 18 feature list) is a second source. Its refreshed status
-table distinguishes the completed window/ROLLUP slices from remaining work.
+| Id | Sev | Gap | Behaviour |
+| --- | --- | --- | --- |
+| U-01 | P0 | Startup-packet parameters other than `user`, `database`, `application_name`, `options` and `client_encoding` (`TimeZone`, `DateStyle`, `search_path`, `statement_timeout`, ...) | **Silently ignored.** pgJDBC, Npgsql, libpq and node-postgres send them. They work through `options=-c name=value`. |
+| U-02 | P1 | Parameters of unknown type (OID 0) in statements that are not a plain SELECT/INSERT/UPDATE/DELETE on one table: CTEs, `VALUES`, derived tables, `FROM func($1)`, `INSERT ... SELECT $1`, `LIMIT $1` | 0A000, 42601 or 42P01 at Parse, or the parameter is described as `text`. Hits node-postgres, asyncpg, pgx, sqlx and Prisma. |
+| U-03 | P1 | More than 8 named prepared statements or portals per session; more than 32 bound parameters; messages over 64 KiB | 54000. Driver statement caches (asyncpg, pgx, pgJDBC, psycopg 3, Rails) exceed 8. |
+| U-04 | P1 | `client_encoding` aliases (`'utf-8'`, `unicode`, `SQL_ASCII`) | 0A000 at startup (asyncpg cannot connect), 22023 through SET. |
+| U-05 | P1 | `SET IntervalStyle` other than `postgres` | 22023 (Rails). |
+| U-06 | P1 | `pg_type.typreceive`, `typsend`, `typbyval`, `typalign` and `typsubscript` | 42703 in Npgsql's type load. |
+| U-07 | P1 | Index operator classes (`varchar_pattern_ops`, `text_pattern_ops`, `jsonb_path_ops`, `gin_trgm_ops`); GIN, GiST, BRIN and SP-GiST | 42601 and 0A000. Django's auth and session migrations fail. |
+| U-08 | P1 | `random`, `gen_random_uuid`, `md5`, `sha256` and related hashes, `encode`, `decode`, `format`, `make_interval` and other built-ins | 42883. |
+| U-09 | P1 | FOR UPDATE / SHARE / SKIP LOCKED on joins, subqueries, CTEs, OFFSET or grouping | 0A000 (job-queue dequeue patterns). |
+| U-10 | P1 | Unique partial indexes; unique expression indexes outside the compiled key subset | 0A000. |
+| U-11 | P1 | CREATE EXTENSION other than plpgsql; `pg_available_extensions` | 0A000; 42P01. |
+| U-12 | P1 | `DISCARD ALL / TEMP / SEQUENCES / PLANS` | 0A000 (connection poolers send DISCARD ALL). |
+| U-13 | P1 | JSON set-returning functions: `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys`, `jsonb_to_record(set)`, `json(b)_populate_record(set)` | 42883. |
+| U-14 | P1 | `pg_stat_activity`, `pg_locks` | 42P01 (monitoring tools). |
+| U-15 | P1 | HASH or multi-column partitioning; indexes, new columns and foreign keys on a partitioned parent | 0A000. |
+| U-16 | P2 | SET / SHOW of GUCs beyond about 35 (`work_mem`, `synchronous_commit`, `jit`, `enable_*`, `server_version_num`, ...) | 42704. |
+| U-17 | P2 | ADD COLUMN with identity, a stored generated value, PRIMARY KEY or a volatile default; RENAME with dependent views | 0A000. |
+| U-18 | P2 | EXPLAIN without parentheses, EXPLAIN ANALYZE, text format, joins and grouping | 0A000. |
+| U-19 | P2 | VACUUM / ANALYZE without a table or with options; REINDEX, CLUSTER, CHECKPOINT | 0A000. |
+| U-20 | P2 | Multi-object DROP (`DROP TABLE a, b`, `DROP FUNCTION f(), g()`) | 42601 or 0A000. |
+| U-21 | P2 | `CREATE ROLE ... PASSWORD`, `CREATE USER ... WITH PASSWORD`, `ALTER ROLE ... PASSWORD`, `IN ROLE` | 0A000. |
+| U-22 | P2 | `ALTER FUNCTION` beyond OWNER TO (SET, SECURITY DEFINER, RENAME, volatility) | 0A000. |
+| U-23 | P2 | RANGE offsets over non-integral ORDER BY keys; JSON and ordered-set aggregates as window functions | 0A000. |
+| U-24 | P2 | `REFRESH MATERIALIZED VIEW CONCURRENTLY` | 0A000. |
+| U-25 | P2 | Row-level security with INSERT ... ON CONFLICT or MERGE | 0A000. |
+| U-26 | P2 | pgJDBC `getImportedKeys` / `getExportedKeys` (nine comma-joined catalogs) | 54000. |
+| U-27 | P2 | Replication protocol (walsender, logical decoding) | Absent; `replication=database` is accepted silently. |
+| U-28 | P2 | `pg_get_constraintdef` of an exclusion constraint | 0A000. |
+| U-29 | P2 | `pg_stat_user_tables`, `pg_stat_database`, `pg_stat_user_indexes`, `pg_prepared_statements`, `pg_prepared_xacts`, `pg_stats`, `pg_sequences`, `pg_user` and related views | 42P01. |
+| U-30 | P2 | `ts_rank`, `ts_rank_cd`, `ts_headline`, `websearch_to_tsquery`, `ts_rewrite`; Snowball configurations other than english | 42883; 0A000. |
+| U-31 | P3 | COPY to or from server files or PROGRAM, `COPY ... WHERE`, encodings other than UTF-8, FORCE_NOT_NULL, FORCE_NULL, DEFAULT, ON_ERROR | 0A000. |
+| U-32 | P3 | `MERGE ... RETURNING`, MERGE INSERT OVERRIDING | 0A000. |
+| U-33 | P3 | DEFERRABLE PRIMARY KEY (deferrable UNIQUE and foreign keys work) | 0A000. |
+| U-34 | P3 | `UPDATE ... SET (a, b) = (SELECT ...)` | 0A000. |
+| U-35 | P3 | Range, shell and base CREATE TYPE; `RETURNS record` without OUT parameters; less common trigger forms | 0A000. |
+| U-36 | P3 | COMMENT ON FUNCTION, PROCEDURE, TYPE, DOMAIN, CONSTRAINT, TRIGGER and DATABASE | 0A000. |
+| U-37 | P3 | Binary cursors; binary tsvector and tsquery I/O | 0A000. |
+| U-38 | P3 | `SET TRANSACTION SNAPSHOT`, `pg_export_snapshot` | 0A000 (`pg_dump -j`). |
+| U-39 | P3 | ICU, builtin-Unicode and nondeterministic collations | 0A000. |
+| U-40 | P3 | Any ALTER TABLE once a table uses an integral version bank (`-Dintegral-version-banks`) | 0A000 (see [CAPACITY.md](../../CAPACITY.md)). |
+| U-41 | P3 | A late PRIMARY KEY after DML on the same table in the same transaction | 0A000 (`pg_restore --single-transaction`). |
+| U-42 | P3 | `server_version` | Reported as 16.0 while the engine follows PostgreSQL 18. |
 
-## 1. Application-blocking gaps (SQLF-14)
+## 2. Divergences recorded by earlier audits
 
-| Gap | PostgreSQL behavior | Implementation (2f060c2 audit; updates marked) | Evidence | Priority | Lane |
-| --- | --- | --- | --- | --- | --- |
-| `VARCHAR(n)`, `CHAR(n)`, `CHARACTER VARYING` | String types with a length check | Error 42601 in CREATE TABLE and casts. Only TEXT and NAME exist. | `parser.sig:555-559` | P0 | B11 |
-| `SERIAL`, `BIGSERIAL` | Integer column with an owned sequence default | Error 42601. `GENERATED ... AS IDENTITY` works instead. | `parser.sig:555-559` | P0 | B11 |
-| Table constraints: composite or table-level `PRIMARY KEY (a, b)`, `UNIQUE`, `CHECK`, `REFERENCES`/`FOREIGN KEY` | Enforced constraints | Error 42601. Only column-level NOT NULL and one single-column PRIMARY KEY exist. | `parser.sig:714-781` | P0 | B11 |
-| `CREATE [UNIQUE] INDEX` | Secondary indexes | Error 42601. `create()` requires TABLE. | `parser.sig:176-180` | P0 | B11 |
-| `IF [NOT] EXISTS` on CREATE/DROP | Idempotent DDL | Qualified for table/sequence clauses in ZPM PR93 and RAMSQL PR46; broader object types and notice parity remain open. | ZPM docs/SQL_CONDITIONAL_DDL.md; PR93/46 | P0 remainder | B11 |
-| `ALTER TABLE`, `TRUNCATE`, `CREATE VIEW`, `CREATE SCHEMA`, `COMMENT ON`, `GRANT` | DDL and administration | Error 0A000 (ALTER, TRUNCATE, COMMENT, GRANT) or 42601 (CREATE VIEW/SCHEMA) | `parser.sig:491`, `176-180` | P0 (ALTER), P2 others | B11 |
-| String functions: `lower`, `upper`, `length`, `substring`, `trim`, `replace`, `position`, `concat`, `left`, `right`, `lpad` | Built-ins | Error 42883. The function table has 21 entries: clocks, `round`, `to_char`, `grouping`, jsonb, sequence and catalog functions. | `binder.sig:581-606` | P0 | B11 |
-| Session and system functions: `version()`, `current_user`, `session_user`, `current_setting`, `set_config`, `pg_backend_pid` | Built-ins that drivers and tools call | 42883. `current_user` is parsed as a column and gives 42703. | `binder.sig:581-606` | P0 (unverified until L6 probes) | B11 |
-| Math functions beyond the qualified slice | Built-ins | ABS, CEIL/CEILING, FLOOR, TRUNC, SIGN and SQRT qualified (PR94/95, RAMSQL PR47/48). POWER/LN, MOD function and other overloads/families remain open; configured precision and planner timing still differ. | ZPM docs/SQL_NUMERIC_FUNCTIONS.md and SQL_SQUARE_ROOT.md | P1 remainder | B11 |
-| Date and time functions: `extract`/`date_part`, `date_trunc`, `age`, `make_date`, `to_timestamp`; `to_char` for numeric or interval | Built-ins | 42601 (the `EXTRACT(x FROM y)` syntax) or 42883 | `binder.sig:581-606`, `771` | P1 | B11 |
-| Aggregates: `string_agg`, `array_agg`, `json(b)_agg`, `stddev`, `variance`, `AVG(interval)` | Built-ins | Error 42883. Aggregates are COUNT, SUM, AVG, MIN, MAX, BOOL_AND/EVERY and BOOL_OR. | `binder.sig:608-620`, `681` | P1 | B11 |
-| `UUID`, `BYTEA` | Types | Error 42601 | `parser.sig:555-559` | P1 | B11 |
-| Arrays: `int[]`, `ARRAY[...]`, `= ANY($1)` with an array | Types and operators | 42601, or 0A000 for array ANY | `parser.sig:555-559`, `1334-1335` | P1 | B11 |
-| `LIMIT`/`OFFSET` with a general expression or text-typed parameter | Any bigint expression | General expressions remain unsupported. Update at 0f5af8d: one parenthesized signed integer is accepted; NET-01 integer parameters are self-delimited and negative counts retain 2201W/2201X. Typed binding/comment scanning remains NET-02 work. | `parser.sig:countValue`; ZPM PR 82 | P1 | B11 (B1 for parameters) |
-| `UPDATE ... FROM`, `DELETE ... USING` | Joined DML | Error 42601 | `parser.sig:1205-1233` | P1 | B11 |
-| `E'...'` strings, dollar quoting, `U&'...'`, `B'...'`/`X'...'` | Literal forms used by `pg_dump` and migration tools | Error 42601 | `lexer.sig:375-468` | P1 | B11 |
-| JSONB operators and functions: `\|\|`, `-`, `#-`, `?\|`, `?&`, `jsonb_set`, `jsonb_build_object`, `jsonb_each`, `to_jsonb`, jsonpath, operators on JSON | Built-ins | 42883 or 42601. `jsonb \|\| 'literal'` is silently wrong (section 2). | `jsonb.sig`, `binder.sig:581-606` | P1 | B11 |
-| Remaining window forms | Window functions | LAG/LEAD, ranking/distribution, named inheritance and finite frame-value functions are qualified. Temporal/nonintegral RANGE, volatile moving inputs and documented frame/native boundary differences remain open. | ZPM docs/SQL_WINDOW_OFFSETS.md, SQL_NAMED_WINDOWS.md, SQL_WINDOW_VALUES.md | P2 remainder | B11 |
-| Regular expressions (`~`, `~*`, `!~`, `SIMILAR TO`, `regexp_*`) | Operators and functions | Error 42601 (the lexer rejects `~`) | `lexer.sig:375-468` | P2 | B11 |
-| `NATURAL JOIN`, `LATERAL`, parenthesized join trees, set-returning functions in FROM (`generate_series`) | Join forms | 42601 or 0A000 | `parser.sig:1127-1190` | P2 | B11 |
-| `TIME`, `TIMETZ`; non-ISO date input (`'Jan 1 2026'`); ISO 8601 durations (`'P1D'`); zone abbreviations (`EST`) | Types and input styles | 42601 for types; 22007 or 22023 for input | `parser.sig:555-559`, `temporal.sig:249-319`, `664-740` | P2 | B11 |
-| `SELECT ... FOR UPDATE` over joins or grouping | Row locking for general queries | Error 0A000 (single-table queries only) | `parser.sig:910` | P2 | B11 |
-| `CUBE`, `GROUPING SETS` | Grouping | 42883 (`CUBE(...)` is read as a function call) or 42601 | `parser.sig:1103-1117` | P3 | B11 |
-| Collation: `COLLATE`, locale-aware ordering, case-insensitive ILIKE beyond ASCII | Database and column collations | Text orders as bytes (the C collation). COLLATE gives 42601. ILIKE folds only ASCII. | `types.sig:491-498`, `expr.sig:222-224` | P2 | B11 |
-| Non-ASCII unquoted identifiers; identifiers over 63 bytes | Accepted; long names truncated to 63 bytes with a NOTICE | 42601 (non-ASCII); 54000 `NameCapacity` (long names) | `lexer.sig:375-385`, `parser.sig:132-136`, `ramsql/src/server.sig:84` | P3 | B11 |
-| Default capacities: 8 columns, 4 FROM items, 8 WHERE leaf predicates, 128-byte text cells | No such limits | 54000/54001 on ordinary schemas. These are build options. | `ramsql/build.sig:112-118` | P0 (build profile) | B11 (with the capacity owner) |
-| NUMERIC beyond 64 significant digits or 120 decimal places | Up to 131072 + 16383 digits | Error 54000 (`NumericCapacity`) | `numeric.sig:20-24`, `134-140` | P3 | B11 |
-| More than one statement per query string | Simple-query protocol runs them in order | 42601 at the engine (`finish()`). Whether the wire layer splits strings first is unverified. | `parser.sig:115-118` | P2 | B11 (B1) |
+The `2f060c2` audit recorded these divergences. Wave 7 did not re-run them,
+so check them against the current pin before relying on them:
 
-## 2. Known divergences from PostgreSQL
+- interval input of the `'1-2'` and `'3 4:05:06'` forms, and `INTERVAL '1' DAY`;
+- `x ISNULL` as a postfix operator;
+- duplicate-alias and ambiguous ORDER BY names that are accepted instead of
+  rejected (42712, 42702);
+- `'NaN'::float8 / 0` and `'1._5'::numeric`;
+- clipping multi-byte text to NAME;
+- rounding of fractional interval units;
+- zone names such as `CET` in timestamptz input;
+- non-ASCII ILIKE folding and locale ordering (text orders as bytes, the C
+  collation).
 
-| Divergence | PostgreSQL | RAMSQL at ZPM 2f060c2 | Evidence | Finding | Priority | Lane |
-| --- | --- | --- | --- | --- | --- | --- |
-| Timestamps near the upper range limit, DATE to TIMESTAMP after year 294276, `date ± bigint`, extreme interval units | 22008 for date/time overflow, 22015 for input interval overflow, 42883 for `date + bigint` | Fixed in temporal boundary follow-up: checked arithmetic, strict date offset types, checked interval accumulation/ago; FV-12 formal proof remains open | `temporal.sig:355`, `606-610`, `733-737`, `779`, `826`, `834`; `value.sig:529`; `binder.sig:510-517` | SQLF-01 | P0 | B7 |
-| `'1-2'::interval`, `'3 4:05:06'::interval` | `1 year 2 mons`, `3 days 04:05:06` | **Silently wrong**: `-00:00:01`, `04:05:09` | `temporal.sig:716-729` | SQLF-02 | P1 | B7 |
-| `SELECT INTERVAL '1' DAY` | `1 day` | **Silently wrong**: 1 second in a column named `day` | `parser.sig:1747-1758`, `1090` | SQLF-02 | P1 | B7 |
-| `jsonb \|\| '{"b":2}'` | jsonb merge | **Silently wrong**: text concatenation | `binder.sig:1509-1514` | SQLF-04 | P1 | B7 |
-| `date - date` with an infinite operand | Error 22008 | Fixed in temporal boundary follow-up: either infinite operand returns 22008 | `value.sig:530` | SQLF-05 | P2 | B7 |
-| JSONB value whose rendered text exceeds the output buffer (for example many `1e-120` numbers) | Stores and reads back | Insert succeeds; text output then fails with 54000 | `jsonb.sig:508-512`, `value.sig:183` | SQLF-09 | P2 | B7 |
-| `SELECT t.x FROM t, t` | Error 42712 | **Accepted**; binds to the first `t` | `binder.sig:2786` | SQLF-10 | P3 | B7 |
-| `ORDER BY` a name that two output columns share | Error 42702 | **Accepted**; uses the first match | `binder.sig:2418`, `2392` | SQLF-10 | P3 | B7 |
-| `FROM a, b JOIN c ON a.x = c.x` | Error 42P01 (invalid reference to `a`) | **Accepted** | `binder.sig:2791` | SQLF-10 | P3 | B7 |
-| `SELECT x ISNULL FROM t` | Boolean IS NULL test | **Silently wrong**: returns `x` in a column named `isnull` | `parser.sig:1234-1259` | SQLF-10 | P2 | B7 |
-| Column named `key` | Allowed (KEY is unreserved) | Error 42601 unless quoted | `lexer.sig:196` | SQLF-11 | P2 | B7 |
-| `'NaN'::float8 / 0` | NaN (from PostgreSQL source; unverified live) | Error 22012 | `float_text.sig:238` | SQLF-11 | P3 | B7 |
-| `'1._5'::numeric` | Error 22P02 (from PostgreSQL source; unverified live) | Accepted as 1.5 | `numeric.sig:174-183` | SQLF-11 | P3 | B7 |
-| Casting multi-byte text to NAME at 63 bytes | Clips on a character boundary | May split a UTF-8 character | `value.sig:290`, `424`, `428` | SQLF-11 | P3 | B7 |
-| TIMESTAMP(p) rounding at the upper limit | Native PostgreSQL permits rounding across the documented finite bound (16.15 measured; 18.3 source verified) | Native behavior preserved and covered by a boundary regression | `temporal.sig:377-384` | SQLF-11 | P3 | B7 |
-| Fractional interval units, for example `'0.5 microseconds'` | `rint` (half to even) (unverified) | Half up | `temporal.sig:606-633` | SQLF-11 | P3 | B7 |
-| Zone names such as `CET`, `EET`, `MET`, `WET` in timestamptz input | Abbreviation table, fixed offset (unverified) | Passed to the tzdata resolver, which may apply DST (unverified) | `temporal.sig:360-365` | SQLF-11 | P3 | B7 |
-| `pg_get_expr` and `column_default` text for quoted or mixed-case identifiers and typmod casts | Quoted where needed; typmod shown | Raw spelling; typmod dropped | `deparse.sig:205-207`, `252` | SQLF-11 | P3 | B7 |
-| ILIKE and text ordering with non-ASCII text | Locale rules | ASCII-only folding; byte order | `expr.sig:222-224`, `types.sig:491-498`, `jsonb.sig:750` | SQLF-11 | P2 | B7 |
-
-Closed at 2f060c2: comparisons mixing REAL with integer or NUMERIC operands
-(`16777217 = 16777216::real`, `0.1 = 0.1::real`) now use float8 as
-PostgreSQL does (SQLF-03; `value.sig:131-134`, tests in
-`test_sql_quantified.sig:75-81`). Also closed since the audit pin:
-
-- LIKE ... ESCAPE;
-- IS [NOT] DISTINCT FROM;
-- quantified ANY/SOME/ALL over subqueries;
-- BETWEEN SYMMETRIC;
-- GREATEST/LEAST;
-- ROLLUP/GROUPING and `GROUP BY ()`;
-- basic window functions;
-- `to_char` for timestamps.
-
-Parameter-splicing issues are tracked as NET-01 and NET-02 (lane B1), not
-here.
+The wave-7 robustness audit records the crash, wrong-result and availability
+findings (RB-*). The lanes fixing them document each result in their ZPM
+`docs/SQL_*.md` page.

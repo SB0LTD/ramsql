@@ -1,50 +1,242 @@
 # Capacity and admission planning
 
-Run `ramsql --capabilities` for the binary you actually deploy. Add `--rows N
---versions N` to inspect prospective hosted backing storage without allocating it,
-creating/opening a WAL or listening. This is a configuration report, not a full
-query planner, RSS forecast or admission guarantee for every SQL statement.
+Every capacity of RAMSQL is fixed memory: a runtime budget chosen at startup,
+or a build option compiled into the binary. Nothing grows on demand. Going
+past a limit fails the statement with a SQLSTATE and changes nothing:
 
-## Independently sized budgets
+- **54000** (program_limit_exceeded): most catalog, text, column, session
+  and pool limits.
+- **54001** (statement_too_complex): parser depth, expression nodes, query
+  blocks and CTEs, routine nesting.
+- **53200** (out_of_memory): write sets, change records, row locks, version
+  slots, transactions and savepoints.
+- **53300** (too_many_connections): every client slot is taken.
 
-| Resource | Stock default | Control / behavior |
+The connection stays usable after any of these errors.
+
+Run `ramsql --capabilities` with the runtime options you deploy. It reports
+every value below for that binary and those options without allocating the
+database, opening a WAL or listening. It also reports the bytes each part
+reserves: `backing_bytes`, `write_set_bytes`, `query_workspace_bytes`,
+`result_bytes_per_client`, `output_bytes_per_client` and
+`client_metadata_bytes`. `--machine-capacity` adds the machine's memory plan.
+These reports describe the configuration. They are not an RSS forecast or a
+guarantee that every statement fits.
+
+## Runtime budgets (startup options)
+
+| Option | Default | What it bounds | At the limit |
+| --- | --- | --- | --- |
+| `--rows N` | 4,096 | Stored rows per table (uniform) | 54000 (RowCapacity) |
+| `--table-rows n,...` | `--rows` | Stored rows per table slot, in CREATE order | 54000 |
+| `--versions N` / `--table-versions n,...` | 2 x rows (8,192) | Row-version slots per table. Dead versions are reclaimed once no live snapshot can see them | 53200 (VersionCapacity) |
+| `--work-rows N` | the largest table's rows (4,096 to 1,048,576) | Query workspace rows for sorts, groups, joins, DISTINCT, windows, CTEs and set operations (2 x columns cells each). Each read worker gets its own copy | 54000 (WorkspaceCapacity) |
+| `--result-rows N` | 8,192 | Rows one statement returns (also cursors' and COPY TO's source) | 54000 (RowCapacity) |
+| `--tx-writes N` | the largest table's versions (4,096 to 1,048,576) | Rows (and catalog entries) one transaction changes | 53200 (WriteSetCapacity) |
+| `--bulk-write-sets N` | 2 | Transactions at once that change more than 4,096 rows (`-Dtx-writes`) | 53200 |
+| `--transaction-bytes N` | 512 x `--tx-writes`, between 1 MiB and 64 MiB | One transaction's encoded change record, and the WAL recovery buffer | 53200 (TransactionLogCapacity) |
+| `--cursor-rows N` | max(`-Dcursor-rows` 4,096, 2 x `--result-rows`) | Materialized cursor rows of all sessions: DECLARE and PL/pgSQL FOR loops. One cursor or loop query must also fit `--result-rows` | 54000 |
+| `--max-clients N` | 16 (1..60, or 128 with `-Dhosted-client-ceiling=128`) | Connections | 53300 |
+| `--workers auto\|N` | automatic | Socket reactors and concurrent PostgreSQL readers; writes share one SQL lane | startup error |
+| `--large-object-pages N` | 0 | Committed 2 KiB large-object pages | 54000 |
+| `--read-cache-bytes N` | 0 | Shared read-result cache | falls back to execution |
+| `--max-query-work N` | 0 (unlimited) | Execution checkpoints per statement | 54000 (QueryWorkLimit) |
+| `--idle-ms N` | 30,000 | Idle socket timeout | connection closed |
+| `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at startup or accept |
+
+Write sets: every transaction slot owns `-Dtx-writes` (4,096) entries of 12
+bytes. A transaction that changes more moves into one of `--bulk-write-sets`
+shared slices of `--tx-writes` entries. It holds the slice until it commits
+or rolls back. With the defaults, two transactions at once can each rewrite
+the largest table. A third large one fails with 53200, while small
+transactions are unaffected. `write_set_bytes` reports the region:
+`transactions x 4,096 x 12 + bulk x tx_writes x 12`, which is 3.2 MB at the
+stock `--rows 4096`. WAL replay validates each record against an overlay
+sized for the largest record (`replay_overlay_bytes`: 48 bytes per entry, at
+least four entries per row of `--tx-writes` or of the largest table, rounded
+up to a power of two). Write sets, overlay and cursor rows are carved from the
+storage region that `backing_bytes` reports. The overlay covers
+`max(--tx-writes, min(largest table rows, --transaction-bytes / 8))` rows,
+because a record never exceeds the change buffer and spends at least 8 bytes
+per row. A transaction that writes
+large-object pages stays within `-Dtx-writes` entries.
+
+The change buffer must hold a transaction's whole encoded change record:
+about two row images for each updated row. **Never restart with a smaller
+`--transaction-bytes` than a WAL was written with.** Recovery needs the
+largest record in the WAL. A smaller buffer refuses to start, and nothing is
+lost.
+
+`--rows`, `--versions`, `--work-rows` and `--tx-writes` scale together by
+default, up to 1,048,576 rows. Raising `--rows` alone lets one statement
+sort, group or rewrite a whole table of that size. Beyond it, or to trade
+capability for memory, set `--work-rows`, `--tx-writes` and
+`--transaction-bytes` explicitly: each read worker holds a copy of the query
+workspace, and a 1,048,576-row workspace of the hosted profile is about
+4 GB. A rewrite of every row also needs about two row images per row in
+`--transaction-bytes`.
+
+## Build options
+
+Hosted release archives use the defaults below, plus `-Dtables=32
+-Dcolumns=9 -Dtext-bytes=200 -Dintegral-version-banks=true`. Change any of
+them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
+
+### Tables, values and statements
+
+| Option | Default | Bounds | At the limit |
+| --- | --- | --- | --- |
+| `-Dtables` | 8 (hosted 32; 1..255) | Tables, views, materialized views, partitions and every session's temporary relations, together | 54000 (TableCapacity) |
+| `-Dcolumns` | 8 (hosted 9; 1..255) | Stored columns per table, view, CTAS and VALUES row; ORDER BY / GROUP BY keys | 54000 (ColumnCapacity) |
+| `-Dprojection-columns` | 48 | SELECT result columns | 54000 |
+| `-Dtext-bytes` | 128 (hosted 200; 1..65,535) | Every text, varchar, json, jsonb, bytea and array value, including computed values and literals | 54000 (TextCapacity) |
+| `-Drelations` | 16 | FROM items per query block | 54001 |
+| `-Dsubqueries` | 32 | Query blocks per statement: subqueries, CTE bodies, 2 per UNION branch (so 16 branches) | 54001 |
+| `-Dctes` | 16 | CTEs per statement | 54001 |
+| `-Dpredicates` | 8 | Leaf predicates per WHERE, JOIN ON, MERGE ON and policy | 54000 |
+| `-Dexpr-nodes` | 16,384 (max 65,535) | Expression nodes per statement; a multi-row VALUES of about 4,000 three-column rows | 54001 |
+| `-Dexpr-depth` | 64 | Parser nesting depth | 54001 |
+| `-Dexpansion-bytes` | 32,768 | One view definition, and statement text plus every view expansion it reads | 54000 (TextCapacity) |
+| `-Dcopy-line-bytes` | max(8,192, a full-width row escaped) | One COPY FROM data row | 54000 |
+| `-Dnumeric-digits` | 64 (1..76) | NUMERIC significant digits; scale is at most 120 | 54000 |
+| `-Djson-depth` | 64 | JSON nesting | 54001 |
+| `-Djsonpath-nodes` / `-Djsonpath-items` | 512 / 512 | One jsonpath and its evaluation | 54001 / 54000 |
+
+### Catalog
+
+| Option | Default | Bounds | At the limit |
+| --- | --- | --- | --- |
+| `-Dschemas` | 64 (max 255) | User schemas | 54000 |
+| `-Dtable-indexes` | 8 (max 64) | Secondary indexes per table. Each binds index storage in every table slot: about 0.5 MB per index per slot at 8,192 versions | 54000 (IndexCapacity) |
+| `-Dtable-constraints` | 32 | CHECK, UNIQUE and composite PRIMARY KEY constraints per table | 54000 |
+| `-Dsequences` | 2 x tables, 64..255 (must be at least tables) | Sequences, including SERIAL and IDENTITY columns | 54000 |
+| `-Droutines` / `-Dtriggers` / `-Drules` / `-Dcasts` | 255 / 255 / 128 / 64 (max 255) | Function and procedure, trigger, rule and cast versions | 54000 |
+| `-Droutine-bytes` | 4,096 | A routine body, trigger WHEN or rule qualification. Stack use per nesting level scales with it | 54000 |
+| `-Droutine-depth` | 16 | Nested routine calls and trigger firings | 54001 |
+| `-Droutine-args` / `-Droutine-variables` | 16 / 32 | Arguments per routine; PL/pgSQL variables per frame | 54000 |
+| `-Dnested-statements` | 8 | Statements running inside a statement | 54001 |
+| `-Dcatalog-objects` | 512 | Roles, memberships, grants, owners, policies, comments, types and other catalog-object versions, including dead ones until reclaimed. Each one adds about 4 KiB to every client's result buffer and 12 KiB to its response buffer, so it stays modest | 54000 |
+| `-Dobject-text-bytes` | 1,024 | One catalog object's text: a policy's expressions, an enum's labels, a comment (a comment literal is also bounded by `-Dtext-bytes`) | 54000 |
+| `-Dpolicy-roles` | 16 | Roles one policy names | 54000 |
+| `-Dtemp-relations` | 16 | Temporary relations per session (they also use table slots) | 54000 |
+
+Every transaction slot (clients + 2) can hold a temporary schema, so idle
+pooled sessions never lock others out of temporary tables.
+
+### Sessions, locks and notifications
+
+| Option | Default | Bounds | At the limit |
+| --- | --- | --- | --- |
+| `-Dsavepoints` | 64 | Savepoints per transaction | 53200 |
+| `-Dconstraint-modes` | 32 | SET CONSTRAINTS names per transaction | 54000 |
+| `-Drow-locks` | 1,024 | Row locks of all transactions: FOR UPDATE / SHARE and foreign-key checks (a lookup scans the table) | 53200 (LockCapacity) |
+| `-Dshare-holders` | 32 | Holders of one locked row or advisory key, such as concurrent inserts under one parent row | 53200 / 54000 |
+| `-Dadvisory-locks` | 1,024 | Advisory-lock keys of all sessions | 54000 |
+| `-Dcursors` | 128 | Open cursors, all sessions, including PL/pgSQL FOR loops (their rows: `--cursor-rows`) | 54000 |
+| `-Dlisten-channels` | 64 | LISTEN channels per session | 54000 |
+| `-Dnotify-queue` / `-Dnotify-pending` | 1,024 / 256 | Committed notifications not yet read by every listener; uncommitted NOTIFYs | 54000 |
+| `-Dnotify-payload-bytes` | max(256, text-bytes), at most 8,000 | NOTIFY payload | 54000 |
+| `-Dpool-reserve-divisor` | 4 (0 disables) | Fair share of row locks, advisory locks and cursors, described below | the pool's error |
+
+**Fair shares.** Row locks, advisory locks and cursors are shared by every
+session. With `-Dpool-reserve-divisor=4`, a quarter of each pool is kept
+back. Once only that quarter is free, a transaction (row locks) or session
+(advisory locks, cursors and their rows) that already holds a quarter's worth
+is refused. A session holding less is never refused while reserved entries
+remain. One client can still take three quarters of a pool, but it cannot
+deny everyone.
+
+**Long snapshots.** A dead row version is reclaimed as soon as no live
+snapshot can see it, even while an older snapshot stays open. A REPEATABLE
+READ transaction (pg_dump, a long report) keeps only the versions it reads.
+Writers keep updating hot rows, and catalog-object churn (comments, grants)
+keeps working. A version that a snapshot can still see is kept: versions
+written before the snapshot and deleted after it fill the arena only when
+that many distinct rows change while the snapshot is open.
+
+### Compiled server profile
+
+| Option | Default | Bounds |
+| --- | --- | --- |
+| `-Dclients` | 16 | Default `--max-clients` |
+| `-Dhosted-client-ceiling` | 60 (or 128) | Largest `--max-clients`; transaction slots are the ceiling + 2 |
+| `-Drows` / `-Dversions` / `-Dwork-rows` / `-Dresult-rows` | 4,096 / 8,192 / 4,096 / 8,192 | Runtime defaults |
+| `-Dcursor-rows` | 4,096 | Smallest default `--cursor-rows` |
+| `-Dtx-writes` | 4,096 | Write-set entries every transaction slot owns |
+| `-Dtransaction-bytes` | 1 MiB | Smallest default change buffer |
+| `-Dtimezones` | 8 | Cached named time zones (16 KiB each) |
+| `-Dsummary-groups` | 64 | Exact group synopses per column; overflow falls back to scanning |
+| `-Dcompact-integral-scans` | true | Committed integer projection for narrow scans; needs 64 columns or fewer |
+
+## Fixed limits
+
+These are compiled constants with no option:
+
+| Limit | Value | At the limit |
 | --- | ---: | --- |
-| Stored rows per table | 4,096 | `--rows`, or per-slot `--table-rows n,n,...` |
-| Versions per table | 8,192 | `--versions` or `--table-versions n,n,...`; must exceed that slot's rows |
-| Returned rows per statement | 8,192 | Runtime `--result-rows`; separately page-backed per accepted client |
-| Query workspace rows | 4,096 | Runtime `--work-rows`; shared execution scratch, not disk-spilled or embedded in executable |
-| Tables | 32 in hosted packages, 8 in a default source build | Build `-Dtables` (SQL catalog maximum 255) |
-| Stored columns per table | 9 in hosted packages, 8 in a default source build | Build `-Dcolumns` (maximum 255) |
-| SELECT result columns | 48 | Build `-Dprojection-columns` (between the stored width and 255); wider results increase per-client result backing |
-| TEXT/JSON/encoded JSONB bytes | 200 in hosted packages, 128 in a default source build | Build `-Dtext-bytes` (1..65,535 bytes) |
-| Identifier bytes | 63 | Fixed server policy |
-| Client slots | 16 | Runtime `--max-clients` 1..60; build `-Dclients` changes the default |
-| Transaction slots | 62 | Maximum hosted clients + 2 |
-| Socket reactors | Automatic for PostgreSQL | `--workers auto\|N`, at most the runtime connection ceiling on supported Windows and no-libc Linux builds. PostgreSQL read sessions can overlap, and writes share one execution lane. |
-| Changes per transaction | 4,096 | Build `-Dtx-writes`; version/mark/catalog entries also consume budget |
-| Encoded change/recovery bytes | 1 MiB | Build `-Dtransaction-bytes`; minimum 65,540 |
-| Explicit row locks, server-wide | 256 | Build `-Drow-locks`; 8 SHARE holders per row remain fixed |
-| WHERE boolean leaf predicates | 8 | Build `-Dpredicates` |
-| Statement expression nodes | 8,192 | Build `-Dexpr-nodes`; parser depth remains 64 |
-| FROM items per query block | 8 | Build `-Drelations` |
-| Query blocks / CTEs per statement | 16 / 4 | Current SQL Config defaults, not server CLI controls |
-| Savepoints per transaction | 32 | Current SQL Config default |
-| Sequences | 16 | Current SQL Config default |
-| NUMERIC significant digits | 64 | Current SQL Config default; not PostgreSQL arbitrary precision |
-| JSON nesting | 64 | Current SQL Config default |
-| Named timezone cache | 8 x 16 KiB | Build `-Dtimezones` 1..256; active references prevent eviction |
-| Exact group synopsis entries/column | 64 | Build `-Dsummary-groups`; overflow falls back, not a group-count limit |
-| Compact integer projection | enabled | Build `-Dcompact-integral-scans=false` to disable; current external-storage implementation requires <=64 columns |
+| Identifier bytes | 63 | truncated with a NOTICE |
+| Index entry key and INCLUDE bytes | 2,704 (PostgreSQL's btree limit) | 54000 |
+| PostgreSQL message (packet) | 65,535 bytes; larger frames are drained up to 16 MiB | 54000 |
+| Prepared SQL source | 65,536 bytes | 54000 |
+| Named prepared statements / portals per session | 8 / 8 | 54000 |
+| Bound parameters (PostgreSQL and TDS) | 32 | 54000 |
+| SQL `PREPARE` | 1,024 bytes, 16 declared parameter types | 54000 |
+| Placeholder settings per session | 4, each 64 bytes (also `search_path`) | 54000 |
+| Notices per statement | 16; more are dropped | none |
+| Error text (message, DETAIL, HINT, CONTEXT) | 2,048 bytes, cut at a character boundary | none |
+| GRANT, REVOKE and DROP name lists | 8 | 54000 |
+| MERGE WHEN clauses | 8 | 54001 |
+| SET CONSTRAINTS names in one statement | 8 | 54000 |
+| Domain constraints | 16 | 54001 |
+| LIST partition bound values | 4; RANGE keys are one column | 54000 |
+| JSON_TABLE nesting | 8 | 54001 |
+| COLLATE names / catalog qualifiers in one statement | 16 / 8 | 54001 |
+| An IN list that still uses an index | 16 values; longer lists scan | none (slower) |
+| Large-object descriptors per transaction | 64 | 54000 |
+| Array dimensions | 6 (as PostgreSQL) | 54000 |
+| Reactor input buffer per connection | 65,536 bytes | backpressure |
+| MySQL / TDS request | 65,536 bytes | request refused |
+| `--stdin` line | 4,096 bytes | error |
 
-`-Drows` sets storage and workspace defaults unless workspace is supplied
-explicitly; the result default is independent. Hosted `--rows` changes stored rows only.
-Other SQL Config fields can be selected by embedded callers; editing a library
-Config is not a runtime tuning mechanism for a published server binary.
+## Memory per connection
 
-`native_workers_available` reports the exact binary's native thread support.
-Release builds use pinned Sig 0.6.5 build support to honor explicit no-libc
-cross targets and portable CPU baselines. macOS/native SB0 remain one worker. More reactors increase socket throughput in one checked workload but
-also increase CPU/query; this is not a parallel-query executor.
+Each accepted PostgreSQL client maps a result buffer and a response buffer
+sized for a full result: `result_rows x projection columns` cells plus the
+catalog value area. It also uses its client slot metadata. For the hosted
+profile at the default `--result-rows 8192`:
+
+| Part | Bytes per client |
+| --- | ---: |
+| `result_bytes_per_client` | 86,034,528 (82 MiB) |
+| `output_bytes_per_client` | 258,152,976 (246 MiB) |
+| client metadata (`client_metadata_bytes / max_clients`) | 1,314,000 |
+
+The result and response pages are mapped when a client is accepted and
+released when it disconnects. Lower `--result-rows` to admit more clients in
+less memory. Raising `--result-rows`, `-Dprojection-columns`,
+`-Dtext-bytes` or `-Dcatalog-objects` multiplies this cost. Each read worker
+adds `read_context_payload_bytes_per_worker` (one query workspace).
+
+Results are materialized in full: a SELECT or COPY TO returns at most
+`--result-rows` rows (54000 beyond, never truncated), and a portal does not
+stream past it. Bounded result streaming is in progress separately.
+
+## Fundamental limits of the fixed-memory design
+
+These cannot reach native values by raising an option:
+
+- **Value width** (`-Dtext-bytes`): every cell has room for the widest
+  value, so memory is `versions x columns x text-bytes`. PostgreSQL allows
+  1 GB values out of line. Large objects (`lo_*`) are the only out-of-line
+  storage today.
+- **Table slots** (`-Dtables`): every slot reserves its rows, versions and
+  indexes, views and temporary relations included. At most 255, because
+  change records store a one-byte slot. Use `--table-rows` to give small
+  tables small slots.
+- **Routines, triggers, rules, casts, schemas and sequences** are at most
+  255 each, because write-set entries store a one-byte slot.
+- **Result materialization**: see above.
+- **NUMERIC**: 76 significant digits at most (PostgreSQL: 131,072).
 
 ## Experimental integral version banks
 
@@ -72,39 +264,6 @@ Overlapping CREATE or DROP transactions, and CREATE while a dropped bank is
 still pinned by a snapshot, fail with SQLSTATE 40001. These restrictions apply
 even to dense tables while integral banks are bound.
 
-## Fixed protocol and input bounds
-
-| Resource | Bound |
-| --- | ---: |
-| Reactor input buffer per connection | 65,536 bytes |
-| PostgreSQL normally buffered packet | 65,535 bytes including length; framing overhead reduces SQL payload |
-| PostgreSQL prepared SQL source | 65,536 bytes; packet/framing bound applies first |
-| Named prepared statements / portals | 8 / 8 per PG session |
-| PG bound parameters / TDS RPC parameters | 32 / 32 |
-| MySQL/TDS assembled requests | 65,536 bytes, including their framing constraints |
-| Store statement buffer | 65,536 bytes; stricter codec bound can apply first |
-| COPY partial data row | 8,192 bytes |
-| `--stdin` line | 4,096 bytes; separate 128-row/8-column demo library profile |
-| User/zone label storage | 64 bytes; auth user and zone lookup have additional validation |
-| Process argument scratch / path buffers | 8,192 / 4,096 bytes |
-| Idle timeout | 30,000 ms default; `--idle-ms` must be positive |
-| Execution checkpoints | `--max-query-work`, 0 disables; not a latency guarantee |
-
-Response buffers are computed from the selected result/column/value profile;
-`output_bytes_per_client` reports the actual bound. Whole statements/results are
-bounded; portal suspension does not turn execution into an unbounded result
-stream. Authenticated SQL Q/P/B frames exceeding the buffer are drained with
-bounded storage up to 16 MiB, then return SQLSTATE 54000; simple queries remain
-usable and extended queries recover at Sync. Larger, malformed or unauthenticated
-frames can close with a protocol error. A full SQL pool returns PostgreSQL FATAL
-53300 through a separate bounded startup/cancel queue, including under
-simultaneous memory pressure. A free slot with insufficient memory returns
-53200. Saturating the startup/cancel queue can still cause connection rejection.
-Budget errors generally use SQLSTATE 54000/54001/53200. Overlong
-typed values may use their type-specific state. Statement rollback and ownership
-must remain intact on SQL errors. These limits can reject valid native-PostgreSQL
-workloads and are production blockers, not only documentation details.
-
 ## Runtime storage and memory
 
 `--large-object-pages N` enables a separate PostgreSQL sparse page arena
@@ -113,41 +272,23 @@ with capacity for N committed 2 KiB pages and twice as many version slots.
 The mapped region is included in `--memory-budget` admission. Use a
 sufficient page budget when reopening a WAL with large-object payloads.
 Standalone large-object SQL and libpq calls transfer data within the
-ordinary packet and response budgets. Each transaction can hold up to
-64 large-object descriptors. Transfer larger objects in chunks through
-a descriptor. Ordinary `bytea` cells retain the configured cell capacity.
+ordinary packet and response budgets. Transfer larger objects in chunks
+through a descriptor.
 
-Hosted rows must be positive and <=1,073,741,823; version/reference counts must
-fit <=2,147,483,647. Arithmetic, OS mappings and available memory impose lower
-practical ceilings. No tested capacity near these representational ceilings is
-claimed. All slots reserve their configured capacity. Per-table lists avoid
-giving every table the largest reservation, but this is not automatic elasticity.
-Lists must contain exactly one entry per compiled table slot; slot assignment
-follows CREATE TABLE order and should remain identical for WAL recovery.
-In asymmetric mode `rows_per_table`/`versions_per_table` report maxima; inspect
-`table_rows`/`table_versions` arrays for the actual layout.
+Hosted rows must be positive and at most 1,073,741,823; version and reference
+counts must fit 2,147,483,647. Arithmetic, OS mappings and available memory
+impose lower practical ceilings. No capacity near these ceilings has been
+tested. All slots reserve their configured capacity. Per-table lists avoid
+giving every table the largest reservation, but this is not automatic
+elasticity. Lists must contain exactly one entry per compiled table slot.
+Slot assignment follows CREATE TABLE order and must stay identical for WAL
+recovery. In asymmetric mode `rows_per_table` / `versions_per_table` report
+maxima; inspect `table_rows` / `table_versions` for the actual layout.
 
-Cells currently carry inline value storage. Versions, index arrays, per-client
-results/protocol buffers, transaction buffers and workspace can dominate memory.
-`backing_bytes`, `query_workspace_bytes`, `result_bytes_per_client`,
-`output_bytes_per_client` and `client_metadata_bytes` report separate costs.
-Result/response pages are mapped only for accepted clients, then released.
-Query scratch is one separate reservation; a million-row workspace no longer
-adds gigabytes to the executable. OS reservation/commit policy still applies.
-Increasing columns/text/results/clients together multiplies costs. Fixed process
-storage, stack, code, OS socket buffers and page alignment are **in addition** to
-the reported backing bytes. Debug/large profiles can also exceed platform stack
-or address-space budgets. Measure the exact profile with realistic queries.
+Fixed process storage, stack, code, OS socket buffers and page alignment come
+**in addition** to the reported bytes. The four-column compact integer
+projection adds about 41 backing bytes per row. Recovery and backup replay
+need enough capacity for historical peaks, not only the final row count. The
+WAL grows until a checkpoint generation replaces it.
 
-The four-column compact integer projection adds about 41 backing bytes per row
-plus alignment. It improves narrow scans by trading memory and publication work
-for locality. It is not compact general-purpose text/JSON storage. A group
-summary overflow falls back to scanning; workspace/result exhaustion still fails.
-
-COPY FROM is one transaction: row capacity, versions, write-set entries and
-encoded transaction bytes must all suffice. Long-held snapshots delay version
-reclamation. Recovery/backup replay needs enough capacity for historical peaks,
-not merely the final row count. WAL grows without checkpoint/compaction.
-
-For the production scaling plan and tests needed to replace fixed-budget failure
-with bounded streaming/admission control, see [ROADMAP.md](ROADMAP.md).
+For the production scaling plan, see [ROADMAP.md](ROADMAP.md).

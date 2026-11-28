@@ -30,7 +30,8 @@ which `tools/prepare_sig_runtime.py` verifies before every CI build
 | `test` (188) | step | 35 run steps: `contract-sql` (ZPM `tests/test_sql.sig`), `contract-backup`, `contract-persistence`, `contract-ramsql`, and 31 ZPM suites (265) |
 | `test-<name>` (189, 207, 219, 231, 276) | step | runs one contract alone, for example `test-postgres` |
 | `benchmark`, `benchmark-review`, `profile-reads` (255, 248, 262) | step | build and run one benchmark binary |
-| `-Dclients -Drows -Dtables -Dcolumns -Dresult-rows -Drow-locks -Dpredicates -Dexpr-nodes -Drelations -Dtext-bytes -Dtransaction-bytes -Dtx-writes -Dversions -Dtimezones -Dwork-rows -Dsummary-groups -Dcompact-integral-scans` (109-125) | options | validated at 126-127 and written to `.sig-cache/profile-<wyhash>.sig` (134-140) |
+| `-Dclients -Drows -Dtables -Dcolumns -Dresult-rows -Drow-locks -Dpredicates -Dexpr-nodes -Drelations -Dtext-bytes -Dtransaction-bytes -Dtx-writes -Dversions -Dtimezones -Dwork-rows -Dsummary-groups -Dcompact-integral-scans` | options | validated and written to `.sig-cache/profile-<wyhash>.sig` |
+| `sql_options` (`-Dsubqueries`, `-Dschemas`, `-Dtable-indexes`, `-Droutines` and 33 more SQL Config capacities) | options | each checked against its bounds and appended to the same profile; CAPACITY.md lists them (capacity lane, B12 wave 7) |
 | `-Dlink-libc` (49-50) | option | defaults to `false` for Linux and Windows targets |
 
 ## 3. Dependencies and layering
