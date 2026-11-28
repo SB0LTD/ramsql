@@ -1,5 +1,17 @@
 # RAMSQL gap-closing plan
 
+## Wave-5/6 dbMeter requalification — pending, 28 November 2026
+
+The candidate adopts ZPM `4a78bff9` after the latest merged SQL/planner,
+domain/routine, temporary-table, privilege and catalog work. The preceding
+`17f3301e`/`61f24e5e` reviewer run passed every original correctness/capacity
+check, but only 7/16 full performance gates without RAMSQL's application cache.
+Its evidence does not qualify this newer pin. See the
+[requirement-to-gate map](DBMETER_REQUIREMENTS.md). Fresh native/product,
+PG16/18 stock and original dbMeter CI are required; the 2x target and original
+SQL/data/expected results remain unchanged. Keep correctness, performance and
+production qualification distinct.
+
 ## Wave-4 integration — qualification pending, 27 November 2026
 
 The candidate also integrates main 08519544's copied-database state and index
