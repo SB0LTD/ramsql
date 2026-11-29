@@ -45,6 +45,9 @@ guarantee that every statement fits.
 | `--read-cache-bytes N` | 0 | Shared read-result cache | falls back to execution |
 | `--max-query-work N` | 0 (unlimited) | Execution checkpoints per statement | 54000 (QueryWorkLimit) |
 | `--idle-ms N` | 30,000 | Idle socket timeout | connection closed |
+| `--reactor-spin-us N` | 200 (0..100,000; 0 always sleeps) | How long a parallel reactor keeps probing its sockets after traffic before sleeping (adaptive, see OPERATIONS.md) | startup error |
+| `--no-huge-pages` | huge pages on (Linux) | Back the store (regions of 64 MiB or more whose budget covers them) with transparent huge pages via `MADV_HUGEPAGE`; this flag keeps 4 KiB pages | none |
+| `--reactor-stats` | off | One JSON line of socket/request counters per parallel reactor when it becomes idle (diagnostics, contracts) | none |
 | `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at startup or accept |
 
 Write sets: every transaction slot owns `-Dtx-writes` (4,096) entries of 12
@@ -98,8 +101,11 @@ scratch of the same size, charged to admission only while a statement uses
 it, like client results (`read_context_payload_bytes_per_worker` includes
 it). Every client's result region grows by `--max-value-bytes` and its
 response buffer by twice that (text output of bytea is twice its size);
-admission still charges the bounded working set, and the pages are returned
-once the response is sent. `--transaction-bytes` defaults to at least two
+admission charges the bounded working set. Pages a connection keeps resident
+beyond it are charged as a surplus grant while the connection is active, and
+returned, with the grant, once it has been idle for 250 ms (OPERATIONS.md,
+client memory admission). Each client and each read worker hold at most one
+such grant, so the ledger has three slots per client and per worker. `--transaction-bytes` defaults to at least two
 maximum values plus 64 KiB, because a change record carries every value a
 transaction writes; with the stock profile its default (4 MiB) is already
 larger. An explicit smaller `--transaction-bytes` lowers the default
@@ -260,6 +266,11 @@ profile at the default `--result-rows 8192`:
 | `result_bytes_per_client` | 87,083,104 (83 MiB) |
 | `output_bytes_per_client` | 260,250,128 (248 MiB) |
 | client metadata (`client_metadata_bytes / max_clients`) | 1,373,712 |
+
+Client metadata includes the connection's retained prepared PK plans (eight
+of them, each a bound plan plus up to 256 bytes of statement text). They let
+a client that cycles through its set of prepared lookups skip parsing and
+binding (OPERATIONS.md).
 
 The result region also holds `result_value_bytes_per_client`
 (`--max-value-bytes`) for the out-of-line values of one result, and the
