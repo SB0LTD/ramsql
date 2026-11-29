@@ -94,6 +94,11 @@ PARAMETERIZED = [
     ('SELECT id, val FROM f WHERE grp = %s AND val < %s ORDER BY id', [(3, 3000), (8, 900), (3, 3000)]),
     ('SELECT count(*) FROM d WHERE EXISTS (SELECT 1 FROM f WHERE f.k = d.id AND f.val > %s)', [(900000,), (999000,), (900000,)]),
     ('SELECT d.x, count(*) FROM f JOIN d ON d.id = f.k WHERE f.grp = %s GROUP BY d.x ORDER BY d.x', [(1,), (6,), (1,)]),
+    ('SELECT count(*) FROM f WHERE val > (SELECT max(val) FROM f WHERE grp = %s) - 5000', [(3,), (4,), (3,), (9,)]),
+    ('SELECT count(*) FROM f WHERE grp = %s AND val > (SELECT avg(val) FROM f WHERE grp = %s)', [(1, 1), (1, 2), (2, 1), (1, 1)]),
+    ('SELECT id, val FROM f WHERE id = (SELECT min(id) FROM f WHERE grp = %s AND val > %s)', [(3, 990000), (5, 10), (3, 990000)]),
+    ('SELECT DISTINCT grp FROM f WHERE val > %s ORDER BY grp', [(999000,), (999990,), (999000,)]),
+    ('SELECT id, val FROM f WHERE grp = %s ORDER BY val DESC, id LIMIT 5 OFFSET %s', [(3, 0), (3, 2), (7, 1), (3, 0)]),
 ]
 
 WRITES = [
