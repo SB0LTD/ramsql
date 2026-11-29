@@ -1,0 +1,45 @@
+name: ZPM stack gate for perf/pk-path (diagnostic)
+
+# Diagnostic branch only: never merged. Builds ZPM's large-object-pages and
+# routines contracts in Debug and ReleaseSafe and runs them under a 4 MiB
+# stack, as the wave stack gate does, for a ZPM revision named here.
+on:
+  push:
+    branches: ['bench/zpm-gate*']
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: [Debug, ReleaseSafe]
+    env:
+      ZPM_REVISION: b36931ff1b2f904357e185e82298410b81aff8e5
+      SIG_TAG: sig-0.6.6-zig0.17.0.a31d24c
+    steps:
+      - name: Install Sig 0.6.6
+        run: |
+          curl -fsSL -o sig.tar.xz "https://github.com/SB0LTD/sig/releases/download/$SIG_TAG/$SIG_TAG-x86_64-linux.tar.xz"
+          echo "f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          echo "SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)" >> "$GITHUB_ENV"
+      - name: Fetch ZPM revision
+        run: |
+          curl -fsSL -o zpm.tar.gz "https://github.com/SB0LTD/zpm/archive/$ZPM_REVISION.tar.gz"
+          sha256sum zpm.tar.gz
+          mkdir zpm && tar -xzf zpm.tar.gz -C zpm --strip-components=1
+      - name: Build and run under a 4 MiB stack
+        run: |
+          cd zpm
+          LIB=$(dirname "$(dirname "$SIG")")/lib
+          for c in sql-large-object-pages sql-routines sql-pk-path page_region; do
+            "$SIG" build contract-$c -Doptimize=${{ matrix.optimize }} --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1 || { echo "gate $c ${{ matrix.optimize }} BUILD FAILED"; tail -20 "$RUNNER_TEMP/$c.build.log"; exit 1; }
+            ( ulimit -s 4096; "$RUNNER_TEMP/out-$c/bin/contract-$c" > "$RUNNER_TEMP/$c.run.log" 2>&1 ); rc=$?
+            echo "gate $c ${{ matrix.optimize }} rc=$rc"; tail -2 "$RUNNER_TEMP/$c.run.log"
+            [ $rc -eq 0 ] || exit 1
+          done
