@@ -72,6 +72,12 @@ is still open.
     set by `SET ROLE`, `BEGIN` inside a multi-statement query, and blocks
     begun by JDBC's pipelined `BEGIN`, which take their slot at their first
     statement.
+  - **PK lookups.** A prepared PK lookup in a lazy block (pgjdbc's unnamed
+    Bind, Execute and Sync) takes the fused read that autocommit takes, at
+    the block's snapshot. The block keeps its unnamed portal, run to
+    completion, until the next Bind or the block's end, as in PostgreSQL. A
+    lazy `BEGIN` or `COMMIT` drops the unnamed statement and portal as every
+    simple Query does.
   - **Activity and limits.** pg_stat_activity shows lazy blocks with their
     state, xact_start and last statement.
     `idle_in_transaction_session_timeout` applies to them. If the

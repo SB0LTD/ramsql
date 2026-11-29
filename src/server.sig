@@ -975,8 +975,10 @@ const Client = struct {
         if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
         const input=self.input[self.input_start..][0..self.input_len];
+        // Autocommit or a lazy block (its fused read takes the block's
+        // snapshot and records the table for ACCESS SHARE).
         const key_exchange = if (store.max_query_work == 0 and self.connection.settings.statement_timeout_ms == 0 and
-            self.connection.transactionStatus() == 'I')
+            (self.connection.transactionStatus() == 'I' or self.connection.lazyReadable()))
             session.detachedKeyExchange(input)
         else
             null;
@@ -1002,15 +1004,12 @@ const Client = struct {
         } else {
             if(reader.context==null and monotonicClock()<reader.retry_at) return false;
             reader.provision() catch {reader.retry_at=monotonicClock()+1000000000;return false;};
-            // PERF-05 (not enabled): ZPM can run a read inside a READ COMMITTED
-            // block detached (shadow ACCESS SHARE), but BEGIN and COMMIT still
-            // take the exclusive lane, so each block would switch the gate
-            // writer -> reader -> writer. Measured at 16 clients: BEGIN;SELECT;
-            // COMMIT -10..14% (blocking) or -9% (try-lock), five reads per block
-            // +24% / -5%. Block reads stay serialized until BEGIN and COMMIT of
-            // read-only blocks leave the exclusive lane.
-            // Lazy transaction blocks (round 3) read here. A block that took
-            // a transaction slot keeps the serialized lane (PERF-05 above).
+            // Lazy transaction blocks (round 3) read here: their BEGIN and
+            // COMMIT are answered under the shared gate (dispatchLazyControl).
+            // A block that took a transaction slot keeps the serialized lane.
+            // PERF-05 measured reads of slotted blocks on this lane while
+            // BEGIN and COMMIT took the exclusive lane: each block switched
+            // the gate writer -> reader -> writer, -9..14% at 16 clients.
             if (self.connection.transactionStatus() != 'I' and !self.connection.lazyReadable()) return false;
             data_gate.lockRead();
         }
@@ -1022,7 +1021,7 @@ const Client = struct {
             // yields the gate at checkpoints) a lazy block reads serialized,
             // so its snapshot and ACCESS SHARE are registered before the
             // writer can reclaim versions or take ACCESS EXCLUSIVE.
-            if (prepared_only or !self.connection.lazyReadable() or writer_active.load(.acquire)) return false;
+            if (!self.connection.lazyReadable() or writer_active.load(.acquire)) return false;
         }
         const context=reader.context.?;
         // --reactor-stats: preparation, execution and encoding of the read.
