@@ -134,6 +134,8 @@ class AB:
     def postgres(self, start):
         if start:
             if not self.pg_created:
+                # A previous step of the same job leaves its stopped container behind.
+                subprocess.run(['docker', 'rm', '-f', 'anab-pg'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(['docker', 'create', '--name', 'anab-pg', '--network', 'host', '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
                                 '-e', f'PGPORT={PG_PORT}', PG_IMAGE, 'postgres', '-c', f'port={PG_PORT}',
                                 '-c', 'listen_addresses=127.0.0.1'], check=True, stdout=subprocess.DEVNULL)
