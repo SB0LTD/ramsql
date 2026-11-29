@@ -1,0 +1,41 @@
+name: Analytics fast checks (diagnostic)
+
+# Bench branches only, never merged: RAMSQL build plus the CLI, server and
+# worker suites on Linux for the analytics lane's candidate.
+on:
+  push:
+    branches: ['bench/analytics-checks*']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+      SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig and the no-libc runtime
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$RUNNER_TEMP/sig-runtime" --github-env "$GITHUB_ENV"
+      - name: Build RAMSQL (ReleaseSafe)
+        run: /usr/bin/time -v "$SIG" build -Doptimize=ReleaseSafe 2> "$RUNNER_TEMP/time.txt" || { tail -30 "$RUNNER_TEMP/time.txt"; exit 1; }; grep -E "Elapsed|Maximum resident" "$RUNNER_TEMP/time.txt"
+      - name: Test requirements
+        run: python -m pip install -q -r tools/requirements-test.txt
+      - name: test_cli
+        run: python tools/test_cli.py
+      - name: test_server
+        run: python tools/test_server.py
+      - name: test_workers
+        run: python tools/test_workers.py
