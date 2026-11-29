@@ -986,6 +986,12 @@ const Client = struct {
     fn receiveReady(self: *Client) !void {
         const empty = self.input_len == 0;
         try self.receive();
+        try self.dispatchReceived(empty);
+    }
+
+    /// The bounded protocol turn after a receive into a buffer that was
+    /// `empty` before it (receiveReady, or a reactor spin probe).
+    fn dispatchReceived(self: *Client, empty: bool) !void {
         if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
@@ -1865,13 +1871,14 @@ const Reactor = struct {
     reader:Reader=.{},
     index: usize = 0,
     idle_ms: u32 = 30000,
-    /// Spin-before-sleep: the configured bound, the adaptive
-    /// window, the last socket progress and whether the last wait probed.
+    /// Spin-before-sleep: the configured bound, the adaptive window and
+    /// the last socket progress. `received` reports a receive the spin
+    /// already performed for the single-socket probe.
     spin_limit_ns: i64 = 0,
     spin_window_ns: i64 = 0,
     last_io: i64 = 0,
-    probing: bool = false,
-    probe_empty: bool = false,
+    received: bool = false,
+    received_into_empty: bool = false,
 
     const min_spin_window_ns: i64 = 8000;
 
@@ -1885,27 +1892,54 @@ const Reactor = struct {
     /// starved peers. The window halves when traffic returns only after
     /// the reactor gave up and slept beyond the bound, so idle or sparse
     /// connections stop spinning; it doubles (up to the bound) when a
-    /// sleep ended within the bound. Requests, ordering and results are
-    /// unchanged: a probe is the same readiness test with a zero timeout.
+    /// sleep ended within the bound. A spin never outlasts `timeout_ms`,
+    /// which bounds admission, cancellation and timer latency as before.
+    /// Requests, ordering and results are unchanged: a probe is the same
+    /// readiness test with a zero timeout, or the receive itself.
     fn wait(self: *Reactor, owners: []const usize, sockets: []const tcp.Socket, readable: []bool, writable: []bool, timeout_ms: u32) !void {
-        self.probing = false;
-        if (timeout_ms != 0 and self.spin_window_ns != 0 and sig.os.clockMonotonicNs() - self.last_io < self.spin_window_ns) {
-            if (self.probe_empty) {
-                const before = sig.os.clockMonotonicNs();
-                yieldProcessor();
-                // Nothing else wanted this processor: pace the next probe
-                // with pause hints instead of back-to-back system calls,
-                // leaving a sibling hardware thread its execution units.
-                if (sig.os.clockMonotonicNs() - before < 2000) {
-                    for (0..32) |_| std.atomic.spinLoopHint();
-                }
-            }
-            self.probing = true;
+        self.received = false;
+        const start = sig.os.clockMonotonicNs();
+        if (timeout_ms != 0 and self.spin_window_ns != 0 and start - self.last_io < self.spin_window_ns) {
+            const until = @min(self.last_io + self.spin_window_ns, start + @as(i64, timeout_ms) * 1000000);
             // One plaintext socket that only reads: its receive attempt is
             // the probe (no separate readiness call before the data).
-            if (sockets.len == 1 and readable[0] and !writable[0] and clients[owners[0]].transport == null) return;
-            _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, 0);
-            return;
+            const single: ?*Client = if (sockets.len == 1 and readable[0] and !writable[0] and clients[owners[0]].transport == null) &clients[owners[0]] else null;
+            var want_read: [capacity]bool = undefined;
+            var want_write: [capacity]bool = undefined;
+            @memcpy(want_read[0..sockets.len], readable);
+            @memcpy(want_write[0..sockets.len], writable);
+            var first = true;
+            while (true) {
+                if (!first) {
+                    const before = sig.os.clockMonotonicNs();
+                    if (before >= until) break;
+                    yieldProcessor();
+                    // Nothing else wanted this processor: pace the next
+                    // probe with pause hints instead of back-to-back system
+                    // calls, leaving a sibling hardware thread its units.
+                    if (sig.os.clockMonotonicNs() - before < 2000) {
+                        for (0..32) |_| std.atomic.spinLoopHint();
+                    }
+                }
+                first = false;
+                if (single) |client| {
+                    const before = client.input_len;
+                    // A failed receive leaves the error to the reader pass.
+                    client.receive() catch return;
+                    if (client.input_len != before) {
+                        self.received = true;
+                        self.received_into_empty = before == 0;
+                        return;
+                    }
+                    continue;
+                }
+                @memcpy(readable, want_read[0..sockets.len]);
+                @memcpy(writable, want_write[0..sockets.len]);
+                _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, 0);
+                for (readable, writable) |r, w| if (r or w) return;
+            }
+            @memcpy(readable, want_read[0..sockets.len]);
+            @memcpy(writable, want_write[0..sockets.len]);
         }
         const idle_since = self.last_io;
         _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, timeout_ms);
@@ -2009,14 +2043,13 @@ const Reactor = struct {
                 const touched = client.touched;
                 if (can_write) client.flush() catch client.close();
                 if (!client.activeAfterService()) { progress = true; continue; }
-                if (can_read) client.receiveReady() catch {
+                if (can_read) (if (self.received) client.dispatchReceived(self.received_into_empty) else client.receiveReady()) catch {
                     client.close();
                     _ = client.activeAfterService();
                 };
-                if (client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
+                if (self.received or client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
             }
             if (progress) self.last_io = sig.os.clockMonotonicNs();
-            self.probe_empty = self.probing and !progress;
         }
     }
 };

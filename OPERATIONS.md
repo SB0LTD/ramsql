@@ -29,6 +29,20 @@ is still open.
   millisecond. Other writers, statements inside written transaction blocks and
   new connections still wait for it: there is one exclusive execution lane.
   `statement_timeout` and cancel requests are enforced inside such loops.
+- **Reactor spin window.** After socket traffic, a parallel reactor keeps
+  probing its sockets with zero-timeout readiness tests for up to
+  `--reactor-spin-us` (default 200 microseconds) before it sleeps in the
+  socket wait. A client that sends its next request within the window finds
+  the reactor awake, so neither side pays a scheduler wakeup, timer re-arm or
+  cross-processor interrupt for it. Between empty probes the reactor yields
+  its time slice, so other runnable threads (for example a co-located client)
+  keep their processor. The window adapts per reactor: it halves whenever
+  traffic returns only after a sleep longer than the bound and doubles back,
+  up to the bound, when a sleep ends within it. Idle servers and sparse
+  traffic therefore sleep almost at once. The cost is processor time while a
+  connection is active: up to one busy processor per reactor whose clients
+  send within the window. `--reactor-spin-us 0` restores always-sleeping
+  reactors. The single-reactor server (`--workers 1`) always sleeps.
 - **Pre-startup connections.** Connections that have not sent a startup packet
   wait in a bounded queue. A silent connection older than 50 ms is replaced
   when the queue is full. While nothing can be replaced, new connections wait in
