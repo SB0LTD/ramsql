@@ -513,7 +513,7 @@ var repeat: usize = 5;
 var only_buffer: [64]u8 = undefined;
 var only: []const u8 = "";
 fn want(name: []const u8) bool {
-    return only.len == 0 or std.mem.eql(u8, only, name);
+    return only.len == 0 or std.mem.eql(u8, only, "all") or std.mem.eql(u8, only, name);
 }
 
 /// Integers only (the runtime's formatter prints no floats): per-query
@@ -803,6 +803,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         @memcpy(only_buffer[0..n], text[0..n]);
         only = only_buffer[0..n];
     }
+    // Diagnostic (bench branch): the dense fold variant.
+    if (try args.next()) |text| sql.debug_exec.debug_fold_mode = try sig.fmt.parseInt(u8, text, 10);
     const facts: usize = if (full) 5_000_000 else 1_000_000;
     var budgets: [16]DB.TableBudget = @splat(.{ .rows = 1, .versions = 2 });
     budgets[0] = .{ .rows = facts + 64, .versions = facts + 65536, .integral_row_words = if (filtering) 0 else 6 };

@@ -1,0 +1,74 @@
+name: Oracle tool profile (diagnostic)
+
+# Bench branch only, never merged: builds the scan oracle tool against a ZPM
+# revision (path dependency) and profiles the executor next to the oracles.
+on:
+  push:
+    branches: ['bench/oracle-prof*']
+
+permissions:
+  contents: read
+
+jobs:
+  prof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4]
+    env:
+      SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+      SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig, perf and the ZPM revision
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
+          ref=$(cat .github/oracle-prof-zpm-ref)
+          git clone -q --filter=blob:none https://github.com/SB0LTD/zpm zpm-src && git -C zpm-src checkout -q "$ref"
+          git -C zpm-src log --oneline -1
+          python - <<'EOF'
+          import re
+          p = 'build.sig.zon'
+          s = open(p).read()
+          s = re.sub(r'\.zpm = \.\{[^}]*\}', '.zpm = .{ .path = "zpm-src" }', s, count=1, flags=re.S)
+          open(p, 'w').write(s)
+          EOF
+          grep -n zpm build.sig.zon
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" > /dev/null || sudo apt-get install -y -q linux-tools-generic > /dev/null
+          PERF=$(ls -d /usr/lib/linux-tools/*/perf | grep "$(uname -r)" | head -1)
+          [ -n "$PERF" ] || PERF=$(ls -d /usr/lib/linux-tools/*/perf | head -1)
+          echo "PERF=$PERF" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 > /dev/null
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+      - name: Build the oracle tool (ReleaseFast, hosted profile)
+        run: |
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
+          SIG_LIB_DIR="$PWD/prepared/lib" /usr/bin/time -v "$SIG" build ramsql-scan-oracle $flags --prefix "$RUNNER_TEMP/tools" 2> build.time || { tail -40 build.time; exit 1; }
+          grep -E 'Elapsed|Maximum resident' build.time
+      - name: Fold variants on this CPU and profiles
+        run: |
+          O="$RUNNER_TEMP/tools/bin/ramsql-scan-oracle"
+          lscpu | grep -E 'Model name'
+          for round in 1 2; do
+            for mode in 0 1 2; do
+              "$O" subset 10 all $mode | sed "s/^{/{\"fold_mode\":$mode,\"round\":$round,/" | grep -E 's2_|s4_|q1_|q2_|q4_|s1_|s3_'
+            done
+          done
+          for q in q1_region_month s4_segment_discount s2_category; do
+            for mode in 0 1; do
+              echo "== $q fold mode $mode"
+              "$PERF" record -q -F 9999 -o p.data -- "$O" subset 300 $q $mode > /dev/null
+              python .github/bench/ip_profile.py "$PERF" p.data "$O" 24
+            done
+          done
