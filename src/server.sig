@@ -306,6 +306,10 @@ const ReactorStats = struct {
     turns: u64 = 0,
     response_ns: u64 = 0,
     session_ns: u64 = 0,
+    /// Pages returned to the OS (PERF-16 idle release) and pages kept
+    /// resident beyond an admission charge, charged as a surplus grant.
+    pages_released: u64 = 0,
+    surplus_charges: u64 = 0,
 };
 /// Statements the reactor's read context parsed and bound, and requests it
 /// served from a retained PK plan, since its last report.
@@ -328,10 +332,10 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     reactor_stats = .{};
     const plans = readerCounts(reader);
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
-    var buffer: [640]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d}}}}}\n", .{
+    var buffer: [768]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d}}}}}\n", .{
         index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
-        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns,
+        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -508,6 +512,11 @@ const Reader=struct {
     retry_at:i64=0,
     /// Offset of the statement value scratch in `scratch` (0: none).
     value_offset:usize=0,
+    /// Largest value scratch use since the last release, when it happened,
+    /// and its charge beyond the reader's admission charge.
+    values_high:usize=0,
+    values_at:i64=0,
+    surplus:Surplus=.{},
     fn provision(self:*Reader) !void {
         if(self.context!=null) return;
         lockMemory();defer unlockMemory();
@@ -535,13 +544,32 @@ const Reader=struct {
     }
     /// After a read that built more than the response charge of large
     /// values, return those scratch pages (PERF-16).
+    /// With the idle rule (round 3): the pages stay while reads keep
+    /// building large values (charged as a surplus), and go once the
+    /// reactor has built none for idle_release_ns (releaseIdleValues).
     fn releaseValues(self:*Reader) void {
         const context=self.context orelse return;
-        if(self.value_offset==0 or context.workspace.query.values.used<=client_output_charge) return;
+        if(self.value_offset==0) return;
+        const used=context.workspace.query.values.used;
+        if(used<=client_output_charge) return;
+        self.values_high=@max(self.values_high,used);
+        self.values_at=activityClock();
+        if(!self.surplus.cover(self.values_high-client_output_charge)) self.releaseIdleValues(self.values_at+idle_release_ns);
+    }
+    /// Called every reactor pass: return the value pages once idle.
+    fn releaseIdleValues(self:*Reader,now:i64) void {
+        if(self.values_high==0 or now-self.values_at<idle_release_ns) return;
         const bytes=self.scratch.memory.bytes;
-        self.scratch.memory.discard(self.value_offset,bytes.len-self.value_offset) catch {};
+        if(self.value_offset!=0 and bytes.len>self.value_offset) {
+            self.scratch.memory.discard(self.value_offset,bytes.len-self.value_offset) catch {};
+            noteReleased(self.values_high);
+        }
+        self.values_high=0;
+        self.surplus.drop();
     }
     fn close(self:*Reader) void {
+        self.surplus.drop();
+        self.values_high=0;
         lockMemory();defer unlockMemory();
         self.context=null;
         self.value_offset=0;
@@ -588,6 +616,9 @@ const Client = struct {
     /// --reactor-stats: when the bytes of the request being answered
     /// arrived (0: none pending).
     request_at: i64 = 0,
+    /// Result and response pages kept resident beyond the admission charges
+    /// while the connection is active (PERF-16).
+    surplus: Surplus = .{},
     idle_transaction_deadline: ?i64 = null,
     idle_transaction_after_flush_ms: u32 = 0,
     output_len: usize = 0,
@@ -629,6 +660,7 @@ const Client = struct {
     }
 
     fn close(self: *Client) void {
+        self.surplus.drop();
         const active = self.state.load(.acquire) == 2;
         if (active) lockStore();
         self.cancel_key.store(0, .release);
@@ -1279,23 +1311,39 @@ const Client = struct {
     /// time per query, more than the query itself.
     fn releaseIdlePages(self: *Client) void {
         if (self.socket == tcp.invalid_socket or self.output_len != 0 or self.closing or self.blocked) return;
-        if (activityClock() - self.touched < idle_release_ns) return;
-        if (self.output_high > client_output_charge and self.output_region.memory.bytes.len > client_output_charge) {
-            const keep = client_output_charge;
-            self.output_region.memory.discard(keep, self.output_region.memory.bytes.len - keep) catch {};
-            self.output_high = 0;
-        }
+        const output_over = self.output_high > client_output_charge and self.output_region.memory.bytes.len > client_output_charge;
         // Large out-of-line values of a result live after its rows (value
         // heap lane): a result that used more than the response charge of
         // them returns those pages too.
-        if ((self.result_rows_high > client_result_charge_rows or self.result_values_high > client_output_charge) and
-            self.protocol == .postgres and self.session.postgres.resultStorageIdle())
-        {
+        const result_over = (self.result_rows_high > client_result_charge_rows or self.result_values_high > client_output_charge) and
+            self.protocol == .postgres and self.session.postgres.resultStorageIdle();
+        if (!output_over and !result_over) return;
+        // Active: keep the pages, charged to the ledger as a surplus.
+        if (activityClock() - self.touched < idle_release_ns and self.surplus.cover(self.residentSurplus())) return;
+        if (output_over) {
+            const keep = client_output_charge;
+            const len = self.output_region.memory.bytes.len - keep;
+            self.output_region.memory.discard(keep, len) catch {};
+            noteReleased(@min(len, self.output_high - keep));
+            self.output_high = 0;
+        }
+        if (result_over) {
             const keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
-            if (self.result_region.memory.bytes.len > keep) self.result_region.memory.discard(keep, self.result_region.memory.bytes.len - keep) catch {};
+            if (self.result_region.memory.bytes.len > keep) {
+                self.result_region.memory.discard(keep, self.result_region.memory.bytes.len - keep) catch {};
+                noteReleased(self.result_rows_high * @sizeOf(Raw.Result.ResultRow) -| keep + self.result_values_high);
+            }
             self.result_rows_high = 0;
             self.result_values_high = 0;
         }
+        self.surplus.drop();
+    }
+
+    /// Bytes of result and response pages resident beyond their charges.
+    fn residentSurplus(self: *const Client) u64 {
+        const result_keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
+        const rows = self.result_rows_high * @sizeOf(Raw.Result.ResultRow) + self.result_values_high;
+        return (rows -| result_keep) + (self.output_high -| client_output_charge);
     }
 };
 // The store, its persistence and the pre-startup queue live in all-zero
@@ -1511,7 +1559,7 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
 }
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
-var memory_slots:[capacity*2+max_reactors*2+4]resource_budget.Slot=undefined;
+var memory_slots:[capacity*3+max_reactors*3+4]resource_budget.Slot=undefined;
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
@@ -1551,6 +1599,45 @@ const client_result_charge_rows: usize = 64;
 /// A connection keeps the pages of its large results while it is active;
 /// they return to the OS once it has been idle this long (PERF-16).
 const idle_release_ns: i64 = 250 * 1000000;
+
+/// Resident pages an owner keeps beyond its region's admission charge
+/// (PERF-16 with the idle rule): charged to the memory ledger as one grant,
+/// resized upward as the resident high-water mark grows and released with
+/// the pages. If the ledger cannot grant it, the owner returns the pages at
+/// once instead, as before, so the ledger never undercounts.
+const Surplus = struct {
+    token: ?resource_budget.Token = null,
+    bytes: u64 = 0,
+
+    /// Cover `wanted` bytes (page-rounded); false when the ledger is full.
+    fn cover(self: *Surplus, wanted: u64) bool {
+        if (wanted <= self.bytes) return true;
+        const page: u64 = pages.pageSize();
+        const rounded = (wanted + page - 1) / page * page;
+        lockMemory();
+        defer unlockMemory();
+        const token = memory_ledger.acquire(rounded) catch return false;
+        if (self.token) |old| memory_ledger.release(old) catch @panic("lost surplus grant");
+        self.token = token;
+        self.bytes = rounded;
+        reactor_stats.surplus_charges += 1;
+        return true;
+    }
+
+    fn drop(self: *Surplus) void {
+        const token = self.token orelse return;
+        lockMemory();
+        defer unlockMemory();
+        memory_ledger.release(token) catch @panic("lost surplus grant");
+        self.token = null;
+        self.bytes = 0;
+    }
+};
+
+fn noteReleased(bytes: usize) void {
+    const page = pages.pageSize();
+    if (page != 0) reactor_stats.pages_released += (bytes + page - 1) / page;
+}
 const client_output_charge: usize = 1024 * 1024;
 
 fn clientResultCharge(rows: usize) !usize {
@@ -2311,6 +2398,7 @@ const Reactor = struct {
                     active += 1;
                 }
                 if (active == 0) { self.settled = false; reportReactorStats(self.index, &self.reader); self.reader.close();self.signal.wait(epoch, 100); continue; }
+                self.reader.releaseIdleValues(activityClock());
                 @memcpy(self.set_sockets[0..active], sockets[0..active]);
                 @memcpy(self.set_readable[0..active], readable[0..active]);
                 @memcpy(self.set_writable[0..active], writable[0..active]);

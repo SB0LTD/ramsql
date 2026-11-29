@@ -150,10 +150,28 @@ is still open.
 - **Client memory admission.** Each client reserves address space for its worst
   result (`--result-rows`). Admission charges it only a bounded working set
   (64 result rows and 1 MiB of response; `--capabilities` reports
-  `admission_bytes_per_client`). Larger results use resident memory only while
-  they run. The machine sampler sees that memory, and new admission stops while
-  it is in use. The pages are returned once the response is sent and nothing
-  else holds the result storage.
+  `admission_bytes_per_client`).
+  - **While active.** A connection keeps the pages of its larger results
+    resident. Their bytes beyond the working set are charged to the
+    admission ledger as a surplus grant that grows with the connection's
+    largest result, and new admission sees them as used. If the ledger
+    cannot grant the surplus, the pages are returned right after the
+    response instead.
+  - **Once idle for 250 ms.** The pages beyond the working set go back to
+    the OS and the surplus is released. An idle connection then holds its
+    working set: 64 result rows and 1 MiB of response, plus its client
+    metadata.
+  - **Read workers.** A read worker's value scratch follows the same rule
+    when it builds out-of-line values beyond 1 MiB.
+  - **Why.** Returning the pages after every response made each large query
+    fault them back in: about 2 MB and 1.3 ms of kernel time per
+    1,000-row query.
+  - **Assertion.** `--reactor-stats` counts `pages_released` and
+    `surplus_charges`. `tools/test_page_faults.py` runs a PK lookup, a
+    1,000-row filter, a top-N and a join a few thousand times each on one
+    connection and asserts that the server takes no page faults per
+    request in steady state and releases no pages while the connection is
+    active.
 
 ### Monitoring and backend signals
 

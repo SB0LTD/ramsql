@@ -101,8 +101,11 @@ scratch of the same size, charged to admission only while a statement uses
 it, like client results (`read_context_payload_bytes_per_worker` includes
 it). Every client's result region grows by `--max-value-bytes` and its
 response buffer by twice that (text output of bytea is twice its size);
-admission still charges the bounded working set, and the pages are returned
-once the response is sent. `--transaction-bytes` defaults to at least two
+admission charges the bounded working set. Pages a connection keeps resident
+beyond it are charged as a surplus grant while the connection is active, and
+returned, with the grant, once it has been idle for 250 ms (OPERATIONS.md,
+client memory admission). Each client and each read worker hold at most one
+such grant, so the ledger has three slots per client and per worker. `--transaction-bytes` defaults to at least two
 maximum values plus 64 KiB, because a change record carries every value a
 transaction writes; with the stock profile its default (4 MiB) is already
 larger. An explicit smaller `--transaction-bytes` lowers the default
