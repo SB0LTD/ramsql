@@ -114,6 +114,16 @@ jobs:
           python .github/bench/analytics_ab.py --dbmeter "$RUNNER_TEMP/dbMeter" --suite ${{ matrix.suite }} --cases '${{ matrix.cases }}' \
             --engine "candthp=$RUNNER_TEMP/eng-cand/bin/ramsql" --no-postgres $perq --trials 1 --ramp 5s --warmup 10s --duration 30s --out "$RUNNER_TEMP/ab/${{ matrix.suite }}-thp"
           { echo '```'; cat "$RUNNER_TEMP/ab/oracle-thp-${{ matrix.suite }}.jsonl"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Per-query perf profiles (round 1 and candidate, one client)
+        continue-on-error: true
+        run: |
+          sudo sh -c 'echo madvise > /sys/kernel/mm/transparent_hugepage/enabled'
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" > /dev/null || sudo apt-get install -y -q linux-tools-generic > /dev/null
+          PERF=$(ls -d /usr/lib/linux-tools/*/perf | grep "$(uname -r)" | head -1)
+          [ -n "$PERF" ] || PERF=$(ls -d /usr/lib/linux-tools/*/perf | head -1)
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 > /dev/null
+          python .github/bench/analytics_prof.py --dbmeter "$RUNNER_TEMP/dbMeter" --suite ${{ matrix.suite }} --perf "$PERF"             --engine "r1=$RUNNER_TEMP/eng-r1/bin/ramsql" --engine "cand=$RUNNER_TEMP/eng-cand/bin/ramsql" --out "$RUNNER_TEMP/ab/${{ matrix.suite }}-prof"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
