@@ -47,9 +47,8 @@ is still open.
   server, across databases in cluster mode: pid (the BackendKeyData pid),
   database, role, application_name, client_addr and client_port (the
   loopback peer), backend_start, xact_start, query_start, state_change,
-  state, lock waits and the running or last statement: its first
-  `-Dtext-bytes` bytes (PostgreSQL keeps 1 KiB; ZPM renders the column as
-  one inline value). Reads served
+  state, lock waits and the running or last statement (up to 1 KiB, as
+  PostgreSQL's track_activity_query_size). Reads served
   on the parallel read lane do not update query, query_start or state.
   pg_locks names the pid of each lock holder; pg_stat_database counts the
   database's sessions. MySQL and TDS clients are not listed.

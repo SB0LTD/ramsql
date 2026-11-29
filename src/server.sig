@@ -311,11 +311,6 @@ fn activitySessions(_: *anyopaque, visit: Raw.ActivityVisit) Raw.SqlError!void {
         session.client_addr = client.peer_address[0..client.peer_address_len];
         session.client_port = client.peer_port;
         session.backend_start_us = client.backend_start_us;
-        // ZPM renders pg_stat_activity.query as one inline text cell, so a
-        // statement longer than -Dtext-bytes would fail the whole view
-        // (54000). Like a smaller track_activity_query_size, show its first
-        // -Dtext-bytes bytes, cut on a UTF-8 boundary.
-        session.query = clipQuery(session.query, config.text_bytes);
         try visit.each(visit.context, &session);
     }
 }
@@ -355,13 +350,6 @@ fn activitySignal(_: *anyopaque, pid: i32, request: Raw.ActivitySignal) bool {
     }
     if (parallel) reactors[slot % reactor_count].signal.notify();
     return true;
-}
-
-fn clipQuery(text: []const u8, limit: usize) []const u8 {
-    if (text.len <= limit) return text;
-    var end = limit;
-    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
-    return text[0..end];
 }
 
 fn activityRegistry() Raw.ActivityRegistry {
@@ -453,7 +441,7 @@ const Reader=struct {
         // exclusive lane's (--value-scratch-bytes), not in the context's
         // small built-in area.
         if (selected_reader_value_bytes != 0)
-            contexts[0].workspace.query.value_region = self.scratch.memory.bytes[workspace..][0..selected_reader_value_bytes];
+            contexts[0].bindValueMemory(self.scratch.memory.bytes[workspace..][0..selected_reader_value_bytes], selected_max_value_bytes);
         self.value_offset=if (selected_reader_value_bytes != 0) workspace else 0;
         self.context=&contexts[0];
     }
@@ -464,7 +452,6 @@ const Reader=struct {
         if(self.value_offset==0 or context.workspace.query.values.used<=client_output_charge) return;
         const bytes=self.scratch.memory.bytes;
         self.scratch.memory.discard(self.value_offset,bytes.len-self.value_offset) catch {};
-        context.workspace.query.values.used=0;
     }
     fn close(self:*Reader) void {
         lockMemory();defer unlockMemory();
@@ -829,9 +816,6 @@ const Client = struct {
         // cache miss here hands off an ordinary Bind, which evaluates no SQL.
         const statement_us = if (key_exchange == null) wallClock() else null;
         context.session=self.connection.detachedReadSession(&self.connection.execution,statement_us);
-        // Bound value memory: computed values may go out of line into the
-        // worker's scratch (Reader.provision), as on the exclusive lane.
-        if (selected_reader_value_bytes != 0) context.session.max_value_bytes = selected_max_value_bytes;
         context.dialect=.postgres;
         const snapshot: Raw.Snapshot = .{.csn=store.database.csn};
         var prepared_primary_key = false;
