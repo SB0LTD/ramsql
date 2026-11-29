@@ -1,0 +1,46 @@
+name: Integration, selected ZPM contracts (diagnostic)
+
+# Diagnostic branch only: never merged. Builds and runs the ZPM contracts
+# named in .github/bench/integ_one.txt (line 1: ZPM revision, line 2:
+# contract names, line 3: optimize mode) for quick iteration.
+on:
+  push:
+    branches: ['bench/integ-one*']
+
+permissions:
+  contents: read
+
+jobs:
+  one:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SIG_TAG: sig-0.6.6-zig0.17.0.a31d24c
+      SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Sig 0.6.6
+        run: |
+          lscpu | grep -E 'Model name'
+          curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "https://github.com/SB0LTD/sig/releases/download/$SIG_TAG/$SIG_TAG-x86_64-linux.tar.xz"
+          echo "$SIG_SHA256  $RUNNER_TEMP/sig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk" && tar -xJf "$RUNNER_TEMP/sig.tar.xz" -C "$RUNNER_TEMP/sdk"
+          echo "SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)" >> "$GITHUB_ENV"
+      - name: Build and run
+        run: |
+          rev=$(sed -n 1p .github/bench/integ_one.txt); contracts=$(sed -n 2p .github/bench/integ_one.txt); optimize=$(sed -n 3p .github/bench/integ_one.txt)
+          echo "ZPM $rev: $contracts ($optimize)"
+          mkdir "$RUNNER_TEMP/zpm" && curl -fsSL "https://github.com/SB0LTD/zpm/archive/$rev.tar.gz" | tar -xz -C "$RUNNER_TEMP/zpm" --strip-components=1
+          cd "$RUNNER_TEMP/zpm"
+          LIB=$(dirname "$(dirname "$SIG")")/lib
+          failed=""
+          for c in $contracts; do
+            start=$(date +%s)
+            if ! "$SIG" build contract-$c -Doptimize=$optimize --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1; then
+              echo "::error::contract-$c BUILD FAILED"; tail -60 "$RUNNER_TEMP/$c.build.log"; failed="$failed $c(build)"; continue
+            fi
+            rc=0; "$RUNNER_TEMP/out-$c/bin/contract-$c" > "$RUNNER_TEMP/$c.run.log" 2>&1 || rc=$?
+            echo "contract-$c $optimize rc=$rc in $(( $(date +%s) - start )) s"; tail -30 "$RUNNER_TEMP/$c.run.log"
+            [ $rc -eq 0 ] || failed="$failed $c(run)"
+          done
+          [ -z "$failed" ] || { echo "FAILED:$failed"; exit 1; }
