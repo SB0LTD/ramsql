@@ -1,0 +1,100 @@
+name: Integration, ZPM contracts (diagnostic)
+
+# Diagnostic branch only: never merged. Builds and runs the ZPM contracts the
+# three performance lanes added or named, plus contract-sql and
+# contract-sql-features, for the ZPM revision this tree pins in
+# build.sig.zon (bench/integration), and the 4 MiB stack gate in Debug and
+# ReleaseSafe. Every contract runs even if an earlier one fails.
+on:
+  push:
+    branches: ['bench/integ-zpm*']
+
+permissions:
+  contents: read
+
+env:
+  SIG_TAG: sig-0.6.6-zig0.17.0.a31d24c
+  SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {group: base, optimize: ReleaseSafe, stack: 8192, contracts: 'sql sql-features'}
+          - {group: server-a, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-pk-path page_region tcp_server postgres db_store budgeted-region'}
+          - {group: server-b, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-parameterized-lookup sql-storage sql-integral-versions sql-mvcc'}
+          - {group: scan-a, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-narrow-scan lane-pool sql-scan-lanes parallel-read sql-projected-filter'}
+          - {group: scan-b, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-factor-join sql-dimension-group-ids sql-dimension-distinct sql-typed-multi-group sql-grouping-rollup'}
+          - {group: scan-c, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-factor-cte sql-block-presence sql-compact-scan sql-stream-prefix sql-numeric-functions numeric-digit-count'}
+          - {group: planner, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-decorrelate sql-equivalent-forms sql-executor sql-joined-projection sql-stream-group'}
+          - {group: stack-debug, optimize: Debug, stack: 4096, contracts: 'sql-large-object-pages sql-routines sql-pk-path page_region tcp_server'}
+          - {group: stack-safe, optimize: ReleaseSafe, stack: 4096, contracts: 'sql-large-object-pages sql-routines sql-pk-path page_region tcp_server'}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner identity
+        run: lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2
+      - name: Install Sig 0.6.6
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "https://github.com/SB0LTD/sig/releases/download/$SIG_TAG/$SIG_TAG-x86_64-linux.tar.xz"
+          echo "$SIG_SHA256  $RUNNER_TEMP/sig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk" && tar -xJf "$RUNNER_TEMP/sig.tar.xz" -C "$RUNNER_TEMP/sdk"
+          echo "SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)" >> "$GITHUB_ENV"
+      - name: Fetch the pinned ZPM revision
+        run: |
+          url=$(grep -o 'https://github.com/SB0LTD/zpm/archive/[0-9a-f]*\.tar\.gz' build.sig.zon)
+          hash=$(grep -o '\.hash = "[0-9a-f]*"' build.sig.zon | grep -o '[0-9a-f]\{64\}')
+          echo "ZPM $url"
+          curl -fsSL -o "$RUNNER_TEMP/zpm.tar.gz" "$url"
+          echo "$hash  $RUNNER_TEMP/zpm.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/zpm" && tar -xzf "$RUNNER_TEMP/zpm.tar.gz" -C "$RUNNER_TEMP/zpm" --strip-components=1
+      - name: Build and run (${{ matrix.optimize }}, ${{ matrix.stack }} KiB stack)
+        run: |
+          cd "$RUNNER_TEMP/zpm"
+          LIB=$(dirname "$(dirname "$SIG")")/lib
+          failed=""
+          for c in ${{ matrix.contracts }}; do
+            start=$(date +%s)
+            if ! /usr/bin/time -f "compile %e s, peak %M KiB" "$SIG" build contract-$c -Doptimize=${{ matrix.optimize }} --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1; then
+              echo "::error::contract-$c ${{ matrix.optimize }} BUILD FAILED"; tail -40 "$RUNNER_TEMP/$c.build.log"; failed="$failed $c(build)"; continue
+            fi
+            tail -1 "$RUNNER_TEMP/$c.build.log"
+            rc=0; ( ulimit -s ${{ matrix.stack }}; "$RUNNER_TEMP/out-$c/bin/contract-$c" > "$RUNNER_TEMP/$c.run.log" 2>&1 ) || rc=$?
+            echo "contract-$c ${{ matrix.optimize }} rc=$rc in $(( $(date +%s) - start )) s"; tail -3 "$RUNNER_TEMP/$c.run.log"
+            if [ $rc -ne 0 ]; then echo "::error::contract-$c ${{ matrix.optimize }} FAILED rc=$rc"; tail -60 "$RUNNER_TEMP/$c.run.log"; failed="$failed $c(run)"; fi
+            echo "| contract-$c | ${{ matrix.optimize }} | ${{ matrix.stack }} | rc=$rc | $(tail -1 "$RUNNER_TEMP/$c.run.log" | cut -c1-120) |" >> "$GITHUB_STEP_SUMMARY"
+            rm -rf "$RUNNER_TEMP/out-$c/bin/contract-$c"
+          done
+          [ -z "$failed" ] || { echo "FAILED:$failed"; exit 1; }
+      - name: Planner probe on the integrated engine (IN lists and OR of equalities on the typed scan)
+        if: matrix.group == 'planner'
+        run: |
+          cd "$RUNNER_TEMP/zpm"
+          LIB=$(dirname "$(dirname "$SIG")")/lib
+          "$SIG" build sql-planner-bench -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/out-bench" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/bench.build.log" 2>&1 || { tail -40 "$RUNNER_TEMP/bench.build.log"; exit 1; }
+          "$RUNNER_TEMP/out-bench/bin/sql-planner-bench" | tee "$RUNNER_TEMP/planner-bench-integration.txt"
+          { echo '### sql-planner-bench, integrated ZPM'; echo '```'; cat "$RUNNER_TEMP/planner-bench-integration.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: The same probe on perf/planner alone and perf/analytics alone (equivalent forms only)
+        if: matrix.group == 'planner'
+        continue-on-error: true
+        run: |
+          LIB=$(dirname "$(dirname "$SIG")")/lib
+          for spec in planner=8ffef10c207bee4100472fe56bd4cf87169422d5; do
+            label=${spec%%=*}; rev=${spec#*=}
+            mkdir "$RUNNER_TEMP/zpm-$label"
+            curl -fsSL "https://github.com/SB0LTD/zpm/archive/$rev.tar.gz" | tar -xz -C "$RUNNER_TEMP/zpm-$label" --strip-components=1
+            ( cd "$RUNNER_TEMP/zpm-$label" && "$SIG" build sql-planner-bench -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/out-bench-$label" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/bench-$label.build.log" 2>&1 ) || { tail -40 "$RUNNER_TEMP/bench-$label.build.log"; continue; }
+            for f in grp_ val_ pk_ topn; do "$RUNNER_TEMP/out-bench-$label/bin/sql-planner-bench" $f; done | tee "$RUNNER_TEMP/planner-bench-$label.txt"
+            { echo "### sql-planner-bench, $label alone ($rev)"; echo '```'; cat "$RUNNER_TEMP/planner-bench-$label.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integ-zpm-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/*.log
+            ${{ runner.temp }}/planner-bench-*.txt
+          retention-days: 14

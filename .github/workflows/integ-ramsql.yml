@@ -1,0 +1,89 @@
+name: Integration, RAMSQL fast checks (diagnostic)
+
+# Diagnostic branch only: never merged. The Linux fast checks for the
+# integrated candidate (perf/pk-lookup + perf/analytics on the integrated
+# ZPM pin): ReleaseSafe build, the CLI, server, worker, client and
+# authentication suites, and the lanes' new request-path contracts. Every
+# suite runs even if an earlier one fails.
+on:
+  push:
+    branches: ['bench/integ-ramsql*']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+      SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Runner identity
+        run: lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2; cat /sys/kernel/mm/transparent_hugepage/enabled
+      - name: Install Sig and the no-libc runtime
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "$SIG_URL"
+          echo "$SIG_SHA256  $RUNNER_TEMP/sig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk" && tar -xJf "$RUNNER_TEMP/sig.tar.xz" -C "$RUNNER_TEMP/sdk"
+          SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$RUNNER_TEMP/sig-runtime" --github-env "$GITHUB_ENV"
+      - name: Build RAMSQL (ReleaseSafe)
+        run: |
+          /usr/bin/time -v "$SIG" build -Doptimize=ReleaseSafe 2> "$RUNNER_TEMP/time.txt" || { tail -60 "$RUNNER_TEMP/time.txt"; exit 1; }
+          grep -E "Elapsed|Maximum resident" "$RUNNER_TEMP/time.txt"
+          git rev-parse HEAD; grep -o 'zpm/archive/[0-9a-f]*' build.sig.zon
+      - name: Test requirements
+        run: python -m pip install -q -r tools/requirements-test.txt
+      - name: test_cli
+        if: ${{ !cancelled() }}
+        run: python tools/test_cli.py
+      - name: test_server (1 worker)
+        if: ${{ !cancelled() }}
+        run: python tools/test_server.py
+      - name: test_server (4 workers)
+        if: ${{ !cancelled() }}
+        run: python tools/test_server.py --workers 4
+      - name: test_workers
+        if: ${{ !cancelled() }}
+        run: python tools/test_workers.py
+      - name: test_clients (1 and 4 workers)
+        if: ${{ !cancelled() }}
+        run: python tools/test_clients.py && python tools/test_clients.py --workers 4
+      - name: test_auth (1 and 4 workers)
+        if: ${{ !cancelled() }}
+        run: python tools/test_auth.py && python tools/test_auth.py --workers 4
+      - name: test_pk_path
+        if: ${{ !cancelled() }}
+        run: python tools/test_pk_path.py
+      - name: test_lazy_blocks
+        if: ${{ !cancelled() }}
+        run: python tools/test_lazy_blocks.py
+      - name: test_statement_reuse
+        if: ${{ !cancelled() }}
+        run: python tools/test_statement_reuse.py
+      - name: test_abandoned
+        if: ${{ !cancelled() }}
+        run: python tools/test_abandoned.py
+      - name: test_response_path
+        if: ${{ !cancelled() }}
+        run: python tools/test_response_path.py
+      - name: test_page_faults
+        if: ${{ !cancelled() }}
+        run: python tools/test_page_faults.py
+      - name: Session timers under the reused wait set (1 and 4 workers)
+        if: ${{ !cancelled() }}
+        run: |
+          python tools/test_pg_idle_transaction.py --binary sig-out/bin/ramsql --workers 1 4 --report "$RUNNER_TEMP/idle-transaction.json"
+          python tools/test_pg_transaction_timeout.py --binary sig-out/bin/ramsql --workers 1 4 --report "$RUNNER_TEMP/transaction-timeout.json"
+      - name: Debug workers smoke (4 MiB reactor stacks)
+        if: ${{ !cancelled() }}
+        run: |
+          "$SIG" build --prefix .sig-cache/debug-workers
+          python tools/test_workers.py --smoke --binary .sig-cache/debug-workers/bin/ramsql
