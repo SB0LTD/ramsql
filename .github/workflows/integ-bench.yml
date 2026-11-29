@@ -46,7 +46,8 @@ jobs:
           grep -E 'Elapsed|Maximum resident' "$RUNNER_TEMP/build.time"
           mkdir "$RUNNER_TEMP/binary" && cp "$RUNNER_TEMP/cand/bin/ramsql" "$RUNNER_TEMP/binary/ramsql"
           {
-            echo "ramsql $(git rev-parse HEAD)"
+            echo "ramsql $(sed -n 's/^ramsql //p' .github/bench/candidate.txt)"
+            echo "ci $(git rev-parse HEAD)"
             echo "zpm $(grep -o 'zpm/archive/[0-9a-f]*' build.sig.zon | cut -d/ -f3)"
             echo "flags $flags"
             echo "sha256 $(sha256sum "$RUNNER_TEMP/binary/ramsql" | cut -d' ' -f1)"
