@@ -325,6 +325,29 @@ fn oracleFilter(comptime G: usize, comptime V: usize, group: i64, floor: i64) vo
     }
 }
 
+/// ORDER BY val DESC LIMIT 10, ties by slot: a sorted array of the best ten
+/// (value, slot), entered only by a value strictly above the tenth.
+var top_values: [10]i64 = undefined;
+var top_slots: [10]u32 = undefined;
+var top_count: usize = 0;
+fn oracleTopN(comptime V: usize) void {
+    const t = &db.tables[0];
+    const val = Typed(TypeOf(V)).of(DB.scanColumn(t, 2));
+    top_count = 0;
+    for (0..fact_rows) |slot| {
+        const value = val.at(slot);
+        if (top_count == 10 and value <= top_values[9]) continue;
+        var at: usize = if (top_count < 10) top_count else 9;
+        while (at > 0 and top_values[at - 1] < value) : (at -= 1) {
+            top_values[at] = top_values[at - 1];
+            top_slots[at] = top_slots[at - 1];
+        }
+        top_values[at] = value;
+        top_slots[at] = @intCast(slot);
+        if (top_count < 10) top_count += 1;
+    }
+}
+
 // ---- checks of the SQL answers -------------------------------------------------
 
 fn checkRegion() !void {
@@ -462,6 +485,14 @@ fn checkStore() !void {
     try same(result.row_count == row);
 }
 
+fn checkTopN() !void {
+    const t = &db.tables[0];
+    try same(result.row_count == top_count);
+    for (result.rows[0..result.row_count], 0..) |row, rank| {
+        try same(integerOf(&row.cells[0]) == DB.scanValue(t, 0, top_slots[rank]) and integerOf(&row.cells[1]) == top_values[rank]);
+    }
+}
+
 fn checkFilter() !void {
     const t = &db.tables[0];
     try same(result.row_count == filter_count);
@@ -478,6 +509,12 @@ fn checkFilter() !void {
 // ---- timing --------------------------------------------------------------------
 
 var repeat: usize = 5;
+/// Optional third argument: run only the query of this name (profiles).
+var only_buffer: [64]u8 = undefined;
+var only: []const u8 = "";
+fn want(name: []const u8) bool {
+    return only.len == 0 or std.mem.eql(u8, only, name);
+}
 
 /// Integers only (the runtime's formatter prints no floats): per-query
 /// nanoseconds, picoseconds per row, scan bytes per row in hundredths and the
@@ -485,10 +522,10 @@ var repeat: usize = 5;
 fn report(name: []const u8, rows: usize, executor_ns: i64, executor_bytes: usize, oracle_ns: i64, oracle_bytes: usize) void {
     const per_query: u64 = @intCast(@divTrunc(executor_ns, @as(i64, @intCast(repeat))));
     const oracle_query: u64 = @intCast(@divTrunc(oracle_ns, @as(i64, @intCast(repeat))));
-    print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"executor_scan_bytes_per_row_x100\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"oracle_bytes_per_row_x100\":{d},\"executor_over_oracle_x100\":{d},\"projected_maps\":{d},\"narrow_folds\":{d},\"top_rows\":{d},\"checked\":true}}\n", .{
+    print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"executor_scan_bytes_per_row_x100\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"oracle_bytes_per_row_x100\":{d},\"executor_over_oracle_x100\":{d},\"projected_maps\":{d},\"narrow_folds\":{d},\"top_rows\":{d},\"compact_folds\":{d},\"checked\":true}}\n", .{
         name, rows, per_query, per_query * 1000 / rows, executor_bytes * 100 / rows, oracle_query, oracle_query * 1000 / rows,
         oracle_bytes * 100, per_query * 100 / @max(oracle_query, 1),
-        db.workspace.query.stream_stats.projected_maps, db.workspace.query.stream_stats.narrow_folds, db.workspace.query.stream_stats.top_rows,
+        db.workspace.query.stream_stats.projected_maps, db.workspace.query.stream_stats.narrow_folds, db.workspace.query.stream_stats.top_rows, db.workspace.query.stream_stats.compact_folds,
     });
 }
 
@@ -536,63 +573,85 @@ fn star(full: bool) !void {
     var ns: i64 = 0;
     var oracle: i64 = 0;
 
-    ns = try timeSql("SELECT r.name AS region, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id GROUP BY r.name ORDER BY region", &bytes);
-    oracle = timeOracle(oracleRegion, .{ S, Q, A });
-    try checkRegion();
-    report("s1_region", fact_rows, ns, bytes, oracle, S + Q + A);
+    if (want("s1_region")) {
+        ns = try timeSql("SELECT r.name AS region, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id GROUP BY r.name ORDER BY region", &bytes);
+        oracle = timeOracle(oracleRegion, .{ S, Q, A });
+        try checkRegion();
+        report("s1_region", fact_rows, ns, bytes, oracle, S + Q + A);
+    }
 
-    ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, COUNT(DISTINCT s.customer_id) AS customers, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id GROUP BY c.name ORDER BY c.name", &bytes);
-    oracle = timeOracle(oracleCategory, .{ P, C, A });
-    try checkCategory(false);
-    report("s2_category", fact_rows, ns, bytes, oracle, P + C + A);
+    if (want("s2_category")) {
+        ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, COUNT(DISTINCT s.customer_id) AS customers, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id GROUP BY c.name ORDER BY c.name", &bytes);
+        oracle = timeOracle(oracleCategory, .{ P, C, A });
+        try checkCategory(false);
+        report("s2_category", fact_rows, ns, bytes, oracle, P + C + A);
+    }
 
-    ns = try timeSql("WITH product_revenue AS (SELECT product_id, SUM(quantity) AS units, SUM(amount_cents) AS revenue_cents FROM sales GROUP BY product_id) SELECT product_id, units, revenue_cents FROM product_revenue ORDER BY revenue_cents DESC, product_id LIMIT 10", &bytes);
-    oracle = timeOracle(oracleProducts, .{ P, Q, A });
-    try checkProducts(false);
-    report("s3_top_products", fact_rows, ns, bytes, oracle, P + Q + A);
+    if (want("s3_top_products")) {
+        ns = try timeSql("WITH product_revenue AS (SELECT product_id, SUM(quantity) AS units, SUM(amount_cents) AS revenue_cents FROM sales GROUP BY product_id) SELECT product_id, units, revenue_cents FROM product_revenue ORDER BY revenue_cents DESC, product_id LIMIT 10", &bytes);
+        oracle = timeOracle(oracleProducts, .{ P, Q, A });
+        try checkProducts(false);
+        report("s3_top_products", fact_rows, ns, bytes, oracle, P + Q + A);
+    }
 
-    ns = try timeSql("SELECT cu.segment, s.discount_pct, COUNT(*) AS sales, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN customers cu ON cu.id = s.customer_id GROUP BY cu.segment, s.discount_pct ORDER BY cu.segment, s.discount_pct", &bytes);
-    oracle = timeOracle(oracleSegment, .{ C, X, A });
-    try checkSegment(false);
-    report("s4_segment_discount", fact_rows, ns, bytes, oracle, C + X + A);
+    if (want("s4_segment_discount")) {
+        ns = try timeSql("SELECT cu.segment, s.discount_pct, COUNT(*) AS sales, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN customers cu ON cu.id = s.customer_id GROUP BY cu.segment, s.discount_pct ORDER BY cu.segment, s.discount_pct", &bytes);
+        oracle = timeOracle(oracleSegment, .{ C, X, A });
+        try checkSegment(false);
+        report("s4_segment_discount", fact_rows, ns, bytes, oracle, C + X + A);
+    }
 
     const threshold: i128 = if (full) 1900000 else 380000;
     var text: [1024]u8 = undefined;
-    ns = try timeSql(try sig.fmt.bufPrint(&text, "WITH customer_totals AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total_cents FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*) AS customers, SUM(ct.sales) AS sales, MAX(ct.total_cents) AS max_total_cents FROM customer_totals ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.total_cents > {d} GROUP BY cu.segment ORDER BY cu.segment", .{threshold}), &bytes);
-    oracle = timeOracle(oracleCustomers, .{ C, A });
-    try checkHighValue(threshold, false);
-    report("s5_high_value_customers", fact_rows, ns, bytes, oracle, C + A);
+    if (want("s5_high_value_customers")) {
+        ns = try timeSql(try sig.fmt.bufPrint(&text, "WITH customer_totals AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total_cents FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*) AS customers, SUM(ct.sales) AS sales, MAX(ct.total_cents) AS max_total_cents FROM customer_totals ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.total_cents > {d} GROUP BY cu.segment ORDER BY cu.segment", .{threshold}), &bytes);
+        oracle = timeOracle(oracleCustomers, .{ C, A });
+        try checkHighValue(threshold, false);
+        report("s5_high_value_customers", fact_rows, ns, bytes, oracle, C + A);
+    }
 
-    ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id WHERE s.store_id = 17 AND s.sale_date BETWEEN DATE '2025-03-01' AND DATE '2025-08-31' GROUP BY c.name ORDER BY c.name", &bytes);
-    oracle = timeOracle(oracleStore, .{ S, D, P, Q, A, 17, day_base + 59, day_base + 242 });
-    try checkStore();
-    report("s6_store_category_mix", fact_rows, ns, bytes, oracle, S + D + P + Q + A);
+    if (want("s6_store_category_mix")) {
+        ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id WHERE s.store_id = 17 AND s.sale_date BETWEEN DATE '2025-03-01' AND DATE '2025-08-31' GROUP BY c.name ORDER BY c.name", &bytes);
+        oracle = timeOracle(oracleStore, .{ S, D, P, Q, A, 17, day_base + 59, day_base + 242 });
+        try checkStore();
+        report("s6_store_category_mix", fact_rows, ns, bytes, oracle, S + D + P + Q + A);
+    }
 
     // The full suite's six queries over the same facts.
-    ns = try timeSql("SELECT r.name AS region, to_char(s.sale_date, 'YYYY-MM') AS sale_month, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id GROUP BY r.name, to_char(s.sale_date, 'YYYY-MM') ORDER BY region, sale_month", &bytes);
-    oracle = timeOracle(oracleRegionMonthOnce, .{ S, D, Q, A, day_base });
-    try checkRegionMonth();
-    report("q1_region_month", fact_rows, ns, bytes, oracle, S + D + Q + A);
+    if (want("q1_region_month")) {
+        ns = try timeSql("SELECT r.name AS region, to_char(s.sale_date, 'YYYY-MM') AS sale_month, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id GROUP BY r.name, to_char(s.sale_date, 'YYYY-MM') ORDER BY region, sale_month", &bytes);
+        oracle = timeOracle(oracleRegionMonthOnce, .{ S, D, Q, A, day_base });
+        try checkRegionMonth();
+        report("q1_region_month", fact_rows, ns, bytes, oracle, S + D + Q + A);
+    }
 
-    ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, COUNT(DISTINCT s.customer_id) AS customers, SUM(s.amount_cents) AS revenue_cents, RANK() OVER (ORDER BY SUM(s.amount_cents) DESC) AS revenue_rank FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id GROUP BY c.name ORDER BY c.name", &bytes);
-    oracle = timeOracle(oracleCategory, .{ P, C, A });
-    try checkCategory(true);
-    report("q2_category_rank", fact_rows, ns, bytes, oracle, P + C + A);
+    if (want("q2_category_rank")) {
+        ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, COUNT(DISTINCT s.customer_id) AS customers, SUM(s.amount_cents) AS revenue_cents, RANK() OVER (ORDER BY SUM(s.amount_cents) DESC) AS revenue_rank FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id GROUP BY c.name ORDER BY c.name", &bytes);
+        oracle = timeOracle(oracleCategory, .{ P, C, A });
+        try checkCategory(true);
+        report("q2_category_rank", fact_rows, ns, bytes, oracle, P + C + A);
+    }
 
-    ns = try timeSql("WITH product_revenue AS (SELECT product_id, SUM(quantity) AS units, SUM(amount_cents) AS revenue_cents FROM sales GROUP BY product_id) SELECT product_id, units, revenue_cents, ROUND(100.0 * revenue_cents / SUM(revenue_cents) OVER (), 4) AS pct_of_total FROM product_revenue ORDER BY revenue_cents DESC, product_id LIMIT 10", &bytes);
-    oracle = timeOracle(oracleProducts, .{ P, Q, A });
-    try checkProducts(true);
-    report("q3_top_products", fact_rows, ns, bytes, oracle, P + Q + A);
+    if (want("q3_top_products")) {
+        ns = try timeSql("WITH product_revenue AS (SELECT product_id, SUM(quantity) AS units, SUM(amount_cents) AS revenue_cents FROM sales GROUP BY product_id) SELECT product_id, units, revenue_cents, ROUND(100.0 * revenue_cents / SUM(revenue_cents) OVER (), 4) AS pct_of_total FROM product_revenue ORDER BY revenue_cents DESC, product_id LIMIT 10", &bytes);
+        oracle = timeOracle(oracleProducts, .{ P, Q, A });
+        try checkProducts(true);
+        report("q3_top_products", fact_rows, ns, bytes, oracle, P + Q + A);
+    }
 
-    ns = try timeSql("SELECT cu.segment, s.discount_pct, COUNT(*) AS sales, SUM(s.amount_cents) AS revenue_cents, ROUND(AVG(s.amount_cents), 2) AS avg_sale_cents FROM sales s JOIN customers cu ON cu.id = s.customer_id GROUP BY ROLLUP (cu.segment, s.discount_pct) ORDER BY cu.segment NULLS LAST, s.discount_pct NULLS LAST", &bytes);
-    oracle = timeOracle(oracleSegment, .{ C, X, A });
-    try checkSegment(true);
-    report("q4_segment_discount_rollup", fact_rows, ns, bytes, oracle, C + X + A);
+    if (want("q4_segment_discount_rollup")) {
+        ns = try timeSql("SELECT cu.segment, s.discount_pct, COUNT(*) AS sales, SUM(s.amount_cents) AS revenue_cents, ROUND(AVG(s.amount_cents), 2) AS avg_sale_cents FROM sales s JOIN customers cu ON cu.id = s.customer_id GROUP BY ROLLUP (cu.segment, s.discount_pct) ORDER BY cu.segment NULLS LAST, s.discount_pct NULLS LAST", &bytes);
+        oracle = timeOracle(oracleSegment, .{ C, X, A });
+        try checkSegment(true);
+        report("q4_segment_discount_rollup", fact_rows, ns, bytes, oracle, C + X + A);
+    }
 
-    ns = try timeSql(try sig.fmt.bufPrint(&text, "WITH customer_totals AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total_cents FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*) AS customers, SUM(ct.sales) AS sales, MAX(ct.total_cents) AS max_total_cents, ROUND(AVG(ct.total_cents), 2) AS avg_total_cents FROM customer_totals ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.total_cents > {d} GROUP BY cu.segment ORDER BY cu.segment", .{threshold}), &bytes);
-    oracle = timeOracle(oracleCustomers, .{ C, A });
-    try checkHighValue(threshold, true);
-    report("q5_high_value_customers", fact_rows, ns, bytes, oracle, C + A);
+    if (want("q5_high_value_customers")) {
+        ns = try timeSql(try sig.fmt.bufPrint(&text, "WITH customer_totals AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total_cents FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*) AS customers, SUM(ct.sales) AS sales, MAX(ct.total_cents) AS max_total_cents, ROUND(AVG(ct.total_cents), 2) AS avg_total_cents FROM customer_totals ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.total_cents > {d} GROUP BY cu.segment ORDER BY cu.segment", .{threshold}), &bytes);
+        oracle = timeOracle(oracleCustomers, .{ C, A });
+        try checkHighValue(threshold, true);
+        report("q5_high_value_customers", fact_rows, ns, bytes, oracle, C + A);
+    }
 }
 
 fn oracleRegionMonthOnce(comptime S: usize, comptime D: usize, comptime Q: usize, comptime A: usize, day_base: i64) void {
@@ -610,11 +669,19 @@ fn filter() !void {
     print("{{\"suite\":\"size-scaling\",\"rows\":{d},\"widths\":[{d},{d},{d}]}}\n", .{ fact_rows, t.scan_codec[0].width, t.scan_codec[1].width, t.scan_codec[2].width });
     if (t.scan_codec[1].width != G or t.scan_codec[2].width != V) return error.UnexpectedWidths;
     var bytes: usize = 0;
-    const ns = try timeSql("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", &bytes);
-    const oracle = timeOracle(oracleFilter, .{ G, V, 3, 990000 });
-    try checkFilter();
-    // Information floor: val (4 bytes) everywhere, grp only where val passed.
-    report("s1000000_filter", fact_rows, ns, bytes, oracle, V + G);
+    if (want("s1000000_filter")) {
+        const ns = try timeSql("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", &bytes);
+        const oracle = timeOracle(oracleFilter, .{ G, V, 3, 990000 });
+        try checkFilter();
+        // Information floor: val (4 bytes) everywhere, grp only where val passed.
+        report("s1000000_filter", fact_rows, ns, bytes, oracle, V + G);
+    }
+    if (want("s1000000_topn")) {
+        const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
+        const topn_oracle = timeOracle(oracleTopN, .{V});
+        try checkTopN();
+        report("s1000000_topn", fact_rows, topn_ns, bytes, topn_oracle, V);
+    }
     try resultPath();
 }
 
@@ -731,6 +798,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const full = std.mem.eql(u8, mode, "full");
     const filtering = std.mem.eql(u8, mode, "filter");
     if (try args.next()) |text| repeat = try sig.fmt.parseInt(usize, text, 10);
+    if (try args.next()) |text| {
+        const n = @min(text.len, only_buffer.len);
+        @memcpy(only_buffer[0..n], text[0..n]);
+        only = only_buffer[0..n];
+    }
     const facts: usize = if (full) 5_000_000 else 1_000_000;
     var budgets: [16]DB.TableBudget = @splat(.{ .rows = 1, .versions = 2 });
     budgets[0] = .{ .rows = facts + 64, .versions = facts + 65536, .integral_row_words = if (filtering) 0 else 6 };

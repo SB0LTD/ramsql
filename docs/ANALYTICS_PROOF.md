@@ -46,12 +46,17 @@ Both are `sig build` steps; neither is part of the default build.
   on one thread, runs a hand-written loop over the same committed narrow
   columns (width-typed, no decode buffer, no SQL machinery), checks both give
   the same answer, and prints ns/row, scan bytes/row and their ratio:
-  `ramsql-scan-oracle subset|full|filter [repeat]`.
+  `ramsql-scan-oracle subset|full|filter [repeat] [query]`. The filter mode
+  also times the size suite's top-N and the result path in process (a wire
+  session without sockets: server and DataRow-encode nanoseconds per
+  returned row). A query name runs that query alone, for profiles.
 
 ZPM's `contract-sql-narrow-scan` asserts the deterministic counters: each
 dense kernel reads exactly `rows x (sum of its narrow widths)` bytes of scan
-columns and visits every row once, and the oracle answers equal the SQL
-answers before and after deletes.
+columns and visits every row once, the dense DISTINCT fold runs in per-lane
+compact arrays, the top-K reads `rows x width`, a projected filter writes 16
+bytes per returned cell, and the oracle answers equal the SQL answers before
+and after deletes.
 
 The diagnostic hosted workflow (bench branches only) runs these tools, a
 round-1/candidate/PostgreSQL rotation with dbMeter's unchanged client and
