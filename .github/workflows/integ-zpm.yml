@@ -25,7 +25,11 @@ jobs:
       matrix:
         include:
           - {group: base, optimize: ReleaseSafe, stack: 8192, contracts: 'sql sql-features'}
-          - {group: server-a, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-pk-path page_region tcp_server postgres db_store budgeted-region'}
+          - {group: server-a, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-pk-path page_region tcp_server db_store budgeted-region'}
+          # contract-postgres needs a 16 MiB main stack on main too (fc47291b: fails at
+          # 12 MiB, passes at 16 MiB); ZPM's CI runs it under the build runner, whose
+          # 16 MiB limit the contract inherits.
+          - {group: server-postgres, optimize: ReleaseSafe, stack: 16384, contracts: 'postgres'}
           - {group: server-b, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-parameterized-lookup sql-storage sql-integral-versions sql-mvcc'}
           - {group: scan-a, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-narrow-scan lane-pool sql-scan-lanes parallel-read sql-projected-filter'}
           - {group: scan-b, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-factor-join sql-dimension-group-ids sql-dimension-distinct sql-typed-multi-group sql-grouping-rollup'}
