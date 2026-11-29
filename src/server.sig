@@ -240,6 +240,44 @@ fn wallClock() ?i64 {
     const unix_us = wall_clock.nowUs() catch return null;
     return sql.temporal.fromUnixUs(unix_us);
 }
+/// Store.entropy (ZPM functions lane): the operating system's CSPRNG for
+/// gen_random_uuid, uuidv7, pgcrypto's random functions and random()'s
+/// first seed. Without it those functions raise XX000.
+fn entropySource(out: []u8) bool {
+    entropy.fill(out) catch return false;
+    return true;
+}
+
+var sleep_word: std.atomic.Value(u32) = .init(0);
+const DarwinSleep = struct {
+    extern "c" fn usleep(microseconds: c_uint) c_int;
+};
+
+/// The execution control of the statement this thread runs (dispatch and
+/// dispatchRead set it), for the sleep hook.
+threadlocal var running_control: ?*Raw.ExecutionControl = null;
+
+/// Store.sleep (pg_sleep): ZPM sleeps in steps of at most 10 ms with one
+/// execution checkpoint per step. Without this hook it would spin on the
+/// wall clock for the whole sleep.
+fn sleepMicroseconds(microseconds: u64) void {
+    const target = @import("builtin");
+    const bounded: u64 = @max(@min(microseconds, 1000000), 1);
+    if (target.os.tag == .linux) {
+        const request: std.os.linux.timespec = .{ .sec = @intCast(bounded / 1000000), .nsec = @intCast((bounded % 1000000) * 1000) };
+        _ = std.os.linux.nanosleep(&request, null);
+    } else if (target.os.tag == .macos) {
+        _ = DarwinSleep.usleep(@intCast(bounded));
+    } else {
+        // Nothing wakes this word: a bounded wait of at least 1 ms.
+        threads.waitForChange(&sleep_word, 0, @intCast(@max(bounded / 1000, 1)));
+    }
+    // A checkpoint polls for cancel requests and statement_timeout only
+    // every poll_interval (256) checkpoints, which would be 2.56 s of
+    // sleep: poll at the next one, so both take effect within one step.
+    if (running_control) |control| control.until_poll = 0;
+}
+
 const PG = pg.SessionWithAdmission(DB, true);
 const MySQL = mysql.Session(DB);
 const TDS = tds.Session(DB);
@@ -442,6 +480,7 @@ const Client = struct {
             store.interrupt_context = self;
             pollWorkerInterrupts(self, self.connection.id);
         }
+        running_control = &self.connection.execution;
         const required = switch (self.session) {
             .postgres => |*session| try session.requiredCapacity(),
             .mysql => |*session| try session.requiredCapacity(),
@@ -579,6 +618,7 @@ const Client = struct {
         self.cancel_request.store(0,.release);
         self.connection.execution.reset(store.max_query_work);
         self.connection.execution.context=self;self.connection.execution.poll=pollRead;
+        running_control = &self.connection.execution;
         self.read_deadline=if(self.connection.settings.statement_timeout_ms==0) null else monotonicClock()+@as(i64,self.connection.settings.statement_timeout_ms)*1000000;
         // The retained key projection contains only direct columns. Even a
         // cache miss here hands off an ordinary Bind, which evaluates no SQL.
@@ -2341,6 +2381,8 @@ fn configureStore(target: *Store, options: Options) void {
     target.prepared_limit = options.max_prepared_transactions;
     target.interrupt_poll = if (parallel) &pollWorkerExecution else &pollInterrupts;
     target.zone_provider = .{ .context = @ptrCast(&zones), .lookup = &Zones.lookup };
+    target.entropy = &entropySource;
+    target.sleep = &sleepMicroseconds;
     target.database.setLargeObjectFiles(sql.LargeObjectFiles.native(disk.StreamFile));
     if (options.database_cluster) {
         target.prepared_check = &checkClusterPrepared;

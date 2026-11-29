@@ -857,6 +857,45 @@ def test_integral_version_banks(binary):
             second.ok("SELECT COUNT(*) FROM labels", [["2"]])
 
 
+def startup_key(messages):
+    keys = [struct.unpack("!II", body) for tag, body in messages if tag == b"K"]
+    check(len(keys) == 1, "missing BackendKeyData")
+    return keys[0]
+
+
+def test_random_and_sleep(server):
+    """Store.entropy and Store.sleep (ZPM functions lane)."""
+    pg = PG(server.raw())
+    try:
+        key = startup_key(pg.startup())
+        pg.ok("SELECT gen_random_uuid() <> gen_random_uuid(), uuid_extract_version(gen_random_uuid()), "
+              "uuid_extract_version(uuidv7()), random() >= 0", [["t", "4", "7", "t"]])
+        pg.ok("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+        pg.ok("SELECT length(encode(gen_random_bytes(16), 'hex')), gen_salt('bf') LIKE '$2a$06$%'", [["32", "t"]])
+        started = time.monotonic()
+        pg.ok("SELECT pg_sleep(0.2)", [[""]])
+        elapsed = time.monotonic() - started
+        check(0.19 <= elapsed < 3, f"pg_sleep(0.2) took {elapsed:.3f} s")
+        pg.ok("SET statement_timeout = 100")
+        started = time.monotonic()
+        expect_error(pg.query("SELECT pg_sleep(10)"), "57014")
+        elapsed = time.monotonic() - started
+        check(elapsed < 1, f"statement_timeout stopped pg_sleep after {elapsed:.3f} s")
+        pg.ok("SET statement_timeout = 0")
+        # A CancelRequest interrupts a sleeping statement within a step.
+        pg.sock.sendall(query_packet("SELECT pg_sleep(10)"))
+        time.sleep(0.1)
+        started = time.monotonic()
+        with server.raw() as cancel:
+            cancel.sendall(struct.pack("!IIII", 16, 80877102, *key))
+            expect_closed(PG(cancel))
+        expect_error(pg.ready(), "57014")
+        elapsed = time.monotonic() - started
+        check(elapsed < 1, f"CancelRequest stopped pg_sleep after {elapsed:.3f} s")
+        pg.ok("SELECT 1", [["1"]])
+    finally:
+        pg.close()
+
 def main():
     global cases
     parser = argparse.ArgumentParser(description=__doc__)
@@ -873,7 +912,7 @@ def main():
                      test_fragmented_and_coalesced, test_ssl_negotiation,
                      test_half_close_and_partial_reads,
                      test_protocol_errors, test_fatal_frames, test_truncated_disconnect,
-                     test_transactions_and_disconnect, test_slow_reader_fairness):
+                     test_transactions_and_disconnect, test_slow_reader_fairness, test_random_and_sleep):
             test(server)
             check(server.process.poll() is None, f"server exited after {test.__name__}: {list(server.errors)!r}")
             cases += 1
