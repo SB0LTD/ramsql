@@ -389,7 +389,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addCompileStep(.{
         .source_path = "src/scan_oracle.sig", .output_name = "ramsql-scan-oracle",
         .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
-        .imports = &.{ importEntry("sql", sql_path), importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("profile", profile_path) }, .compiler_path = "",
+        .imports = &.{ importEntry("sql", sql_path), importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("profile", profile_path), importEntry("postgres", pg_path) }, .compiler_path = "",
     });
     _ = try ctx.addCompileStep(.{
         .source_path = "src/scan_bandwidth.sig", .output_name = "ramsql-scan-bandwidth",

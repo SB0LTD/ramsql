@@ -13,6 +13,7 @@ const std = @import("std");
 const sql = @import("sql");
 const sig = @import("sig");
 const pages = @import("page_region");
+const pg = @import("postgres");
 const p = @import("profile");
 
 const DB = sql.Database(.{
@@ -614,6 +615,111 @@ fn filter() !void {
     try checkFilter();
     // Information floor: val (4 bytes) everywhere, grp only where val passed.
     report("s1000000_filter", fact_rows, ns, bytes, oracle, V + G);
+    try resultPath();
+}
+
+/// The PostgreSQL wire session over this database, without sockets: the
+/// server-side cost of a query and of its returned rows (executor result
+/// rows plus DataRow encoding into the send buffer).
+const WireDb = struct {
+    pub const Result = DB.Result;
+    status: u8 = 'I',
+    pub fn execute(self: *WireDb, source: []const u8, out: *Result) !void {
+        _ = self;
+        try db.execute(source, out);
+    }
+    pub fn beginTransaction(self: *WireDb) !void {
+        self.status = 'T';
+    }
+    pub fn commitTransaction(self: *WireDb) !void {
+        self.status = 'I';
+    }
+    pub fn rollbackTransaction(self: *WireDb) !void {
+        self.status = 'I';
+    }
+    pub fn failTransaction(self: *WireDb) void {
+        if (self.status == 'T') self.status = 'E';
+    }
+    pub fn transactionStatus(self: *WireDb) u8 {
+        return self.status;
+    }
+};
+const Wire = pg.Session(WireDb);
+var wire_db: WireDb = .{};
+var wire: Wire = .{};
+
+fn packet(out: []u8, tag: u8, body: []const u8) []const u8 {
+    out[0] = tag;
+    std.mem.writeInt(u32, out[1..5], @intCast(body.len + 4), .big);
+    @memcpy(out[5..][0..body.len], body);
+    return out[0 .. 5 + body.len];
+}
+
+/// Server time of one simple Query, best of `repeat` (after one warm run).
+fn wireQuery(source: []const u8, output: []u8, rows: *usize, bytes: *usize) !u64 {
+    var message: [512]u8 = undefined;
+    var body: [480]u8 = undefined;
+    @memcpy(body[0..source.len], source);
+    body[source.len] = 0;
+    const frame = packet(&message, 'Q', body[0 .. source.len + 1]);
+    var best: u64 = ~@as(u64, 0);
+    for (0..repeat + 1) |round| {
+        const began = sig.os.clockMonotonicNs();
+        const reply = try wire.handle(&wire_db, frame, output);
+        const elapsed: u64 = @intCast(sig.os.clockMonotonicNs() - began);
+        if (reply.consumed != frame.len or reply.close) return error.WireFailed;
+        var count: usize = 0;
+        var at: usize = 0;
+        while (at + 5 <= reply.written) {
+            if (output[at] == 'D') count += 1;
+            if (output[at] == 'E') return error.WireFailed;
+            at += 1 + std.mem.readInt(u32, output[at + 1 ..][0..4], .big);
+        }
+        rows.* = count;
+        bytes.* = reply.written;
+        if (round != 0) best = @min(best, elapsed);
+    }
+    return best;
+}
+
+fn resultPath() !void {
+    var output_region = try pages.reserve(try Wire.responseCapacityFor(4096));
+    defer output_region.close();
+    var result_region = try pages.reserve(try DB.Result.rowBytes(4096));
+    defer result_region.close();
+    try wire.result.bindMemory(result_region.bytes, 4096);
+    var startup: [64]u8 = undefined;
+    const fields = "user\x00bench\x00\x00";
+    std.mem.writeInt(u32, startup[0..4], @intCast(8 + fields.len), .big);
+    std.mem.writeInt(u32, startup[4..8], 196608, .big);
+    @memcpy(startup[8..][0..fields.len], fields);
+    const ready = try wire.handle(&wire_db, startup[0 .. 8 + fields.len], output_region.bytes);
+    if (ready.close) return error.WireFailed;
+    var rows: usize = 0;
+    var bytes: usize = 0;
+    // The same scan returning ~1,000 rows, one row, and 2,000 rows.
+    const listed = try wireQuery("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", output_region.bytes, &rows, &bytes);
+    const listed_rows = rows;
+    const listed_bytes = bytes;
+    const counted = try wireQuery("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000", output_region.bytes, &rows, &bytes);
+    const executor_listed = try timeSqlBest("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000");
+    const executor_counted = try timeSqlBest("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000");
+    const per_row = (listed -| counted) / @max(listed_rows - 1, 1);
+    const encode_per_row = ((listed -| executor_listed) -| (counted -| executor_counted)) / @max(listed_rows - 1, 1);
+    print("{{\"result_path\":\"s1000000_filter\",\"rows\":{d},\"wire_bytes\":{d},\"server_ns\":{d},\"count_server_ns\":{d},\"executor_ns\":{d},\"count_executor_ns\":{d},\"server_ns_per_returned_row\":{d},\"encode_ns_per_returned_row\":{d}}}\n", .{
+        listed_rows, listed_bytes, listed, counted, executor_listed, executor_counted, per_row, encode_per_row });
+}
+
+/// Best single execution of `repeat` (after one warm run).
+fn timeSqlBest(source: []const u8) !u64 {
+    try exec(source);
+    var best: u64 = ~@as(u64, 0);
+    for (0..repeat) |_| {
+        const began = sig.os.clockMonotonicNs();
+        try db.execute(source, &result);
+        best = @min(best, @as(u64, @intCast(sig.os.clockMonotonicNs() - began)));
+    }
+    return best;
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {

@@ -80,8 +80,8 @@ jobs:
           echo "zpm=$ZPM profile=$PROFILE"
           for cpu in x86_64 x86_64_v3 x86_64_v4; do
             out="$RUNNER_TEMP/tools/bin/ramsql-scan-oracle-$cpu"
-            /usr/bin/time -v "$SIG" build-exe -OReleaseFast -target x86_64-linux-musl -mcpu=$cpu --dep sql --dep sig --dep page_region --dep profile \
-              -Mroot=src/scan_oracle.sig -Msql="$ZPM/src/core/sql.sig" -Msig="$LIB/sig/sig.sig" -Mpage_region="$ZPM/src/platform/page_region.sig" \
+            /usr/bin/time -v "$SIG" build-exe -OReleaseFast -target x86_64-linux-musl -mcpu=$cpu --dep sql --dep sig --dep page_region --dep profile --dep postgres \
+              -Mroot=src/scan_oracle.sig --dep scram --dep sql -Mpostgres="$ZPM/src/db/postgres.sig" -Mscram="$ZPM/src/db/scram.sig" -Msql="$ZPM/src/core/sql.sig" -Msig="$LIB/sig/sig.sig" -Mpage_region="$ZPM/src/platform/page_region.sig" \
               -Mprofile="$PROFILE" --cache-dir "$RUNNER_TEMP/cache-$cpu" --global-cache-dir "$HOME/.cache/sig" --Sig-lib-dir "$LIB" -femit-bin="$out" 2> "$RUNNER_TEMP/ab/oracle-build-$cpu.time" || { tail -20 "$RUNNER_TEMP/ab/oracle-build-$cpu.time"; continue; }
             grep -E 'Elapsed|Maximum resident' "$RUNNER_TEMP/ab/oracle-build-$cpu.time"
             "$out" $mode 5 | sed "s/^{/{\"cpu\":\"$cpu\",/" | tee -a "$RUNNER_TEMP/ab/oracle-cpu-${{ matrix.suite }}.jsonl" || echo "{\"cpu\":\"$cpu\",\"failed\":true}"
