@@ -113,7 +113,14 @@ jobs:
 
       - name: Test allocator-free database and library
         run: |
-          $arguments = @('build', 'test', '-Doptimize=ReleaseSafe')
+          # The contracts build without debug information. Each one is a
+          # separate ReleaseSafe compile of whole SQL engine instances (one
+          # per configuration it declares), and LLVM's debug information is
+          # over half of a compile's resident memory: four concurrent compiles
+          # oversubscribed the 16 GiB runners (swap; the arm64 runner was shut
+          # down). Panics still print their message; reproduce locally for a
+          # symbolized trace. The RAMSQL binary keeps its debug information.
+          $arguments = @('build', 'test', '-Doptimize=ReleaseSafe', '-Dstrip=true')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

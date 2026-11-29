@@ -30,7 +30,9 @@ CI does not publish anything and has no write permissions.
 
 Steps of `native`, in order: install Sig (`:44-76`), prepare the runtime
 (`:78-79`), 5 tooling unit tests (`:81-92`), build ReleaseSafe (`:94-99`),
-`sig build test` ReleaseSafe (`:101-106`), `--demo` (`:108-111`), 12 integration
+`sig build test` ReleaseSafe without debug information (`-Dstrip=true`, which
+halves each contract compile's resident memory; see
+[build-graph.md](build-graph.md) §10) (`:101-106`), `--demo` (`:108-111`), 12 integration
 scripts (`:113-147`), benchmark smoke ReleaseFast (`:149-154`), production
 replay (`:156-164`), `profile-reads` build (`:166-171`), and a wide-profile
 libpq test (`:173-181`).

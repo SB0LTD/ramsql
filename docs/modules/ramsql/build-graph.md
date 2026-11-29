@@ -142,8 +142,29 @@ of `packed_integer` was not in the extract (unverified).
 ## 10. Benchmarks
 
 Build cost matters for TST-02: peak RSS and wall time of `sig build test` by
-job count. This is not measured today. METHODOLOGY's S1 instruction-count gate
-uses `sig build benchmark`.
+job count. METHODOLOGY's S1 instruction-count gate uses `sig build benchmark`.
+
+Measured 2026-11-29 (one compiler process at a time, ReleaseSafe, Sig 0.6.6,
+x86-64 Windows host; peak working set, machine code = `.text`). About 95% of a
+ReleaseSafe compile is LLVM (`--time-report`: 225 of 238 s for contract-sql;
+semantic analysis 11 s), so time and memory follow the machine code emitted.
+Every SQL engine configuration a contract or binary declares is a full copy of
+the engine; `ramsql` itself carries two (the server profile and
+`DefaultDatabase` for `--demo`/`--stdin`).
+
+| Compile | ZPM 61f24e5e (main) | ZPM fc47291b | fc47291b, `-Dstrip=true` |
+| --- | --- | --- | --- |
+| `ramsql` (2 engines) | 7.6 MB code, 109 s, 2.3 GB | 11.6 MB, 167 s, 3.4 GB | 11.3 MB, 144 s, 1.6 GB |
+| contract-sql (3) | 8.1 MB, 131 s, 2.2 GB | 12.9 MB, 211 s, 3.9 GB | 12.7 MB, 193 s, 1.8 GB |
+| contract-sql_mvcc (1) | 4.0 MB, 56 s, 1.2 GB | 6.0 MB, 88 s, 1.9 GB | 5.7 MB, 0.9 GB |
+| contract-sql_stream_group (7) | 16.4 MB, 4.7 GB | 27.0 MB, 419 s, 8.2 GB | 26.7 MB, 3.6 GB |
+
+The 1.5-1.6x growth is engine code added by ZPM waves 5 to 7, spread over
+the merges (no single pattern); the production capacity profile does not
+change it (`ramsql` with main's capacities: 11.6 MB, 162 s, 3.5 GB).
+Debug information is over half of a compile's resident memory, so CI builds
+the contracts stripped (`ci.yml`); with debug information, four concurrent
+compiles that include contract-sql_stream_group exceed a 16 GiB runner.
 
 ## 11. Open questions
 
