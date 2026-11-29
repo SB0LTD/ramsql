@@ -229,6 +229,12 @@ class AB:
             if r.returncode:
                 raise RuntimeError(r.stderr.decode()[-2000:])
         loaded = time.monotonic() - t0
+        try:
+            rollup = Path(f'/proc/{child.pid}/smaps_rollup').read_text()
+            huge = [l.split() for l in rollup.splitlines() if l.startswith(('Rss:', 'AnonHugePages:'))]
+            print(f'{label}: ' + ', '.join(f'{k} {v} kB' for k, v, *_ in huge), flush=True)
+        except OSError:
+            pass
         selected = []
         if self.a.suite == 'size-scaling':
             # The original correctness checks; the capability probes are reported by dbMeter separately.

@@ -66,8 +66,27 @@ jobs:
           flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
           SIG_LIB_DIR="$PWD/prepared/lib" "$SIG" build ramsql-scan-oracle ramsql-scan-bandwidth $flags --prefix "$RUNNER_TEMP/tools"
           mode=filter; [ "${{ matrix.suite }}" = sales-subset ] && mode=subset; [ "${{ matrix.suite }}" = sales-full ] && mode=full
+          echo "mode=$mode" >> "$GITHUB_ENV"
+          cat /sys/kernel/mm/transparent_hugepage/enabled
           ( "$RUNNER_TEMP/tools/bin/ramsql-scan-bandwidth"; "$RUNNER_TEMP/tools/bin/ramsql-scan-oracle" $mode 5 ) | tee "$RUNNER_TEMP/ab/oracle-${{ matrix.suite }}.jsonl"
           { echo '```'; cat "$RUNNER_TEMP/ab/oracle-${{ matrix.suite }}.jsonl"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Oracle kernels and executor at x86_64 baseline, v3 and v4 (build-exe -mcpu)
+        continue-on-error: true
+        run: |
+          grep -o -m1 -E 'avx512[a-z]*|avx2' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+          LIB="$PWD/prepared/lib"
+          ZPM=$(find "$HOME/.cache/sig/p" -maxdepth 2 -type d -name 'zpm-*' | head -1)
+          PROFILE=$(ls -t .sig-cache/profile-*.sig | head -1)
+          echo "zpm=$ZPM profile=$PROFILE"
+          for cpu in x86_64 x86_64_v3 x86_64_v4; do
+            out="$RUNNER_TEMP/tools/bin/ramsql-scan-oracle-$cpu"
+            /usr/bin/time -v "$SIG" build-exe -OReleaseFast -target x86_64-linux-musl -mcpu=$cpu --dep sql --dep sig --dep page_region --dep profile \
+              -Mroot=src/scan_oracle.sig -Msql="$ZPM/src/core/sql.sig" -Msig="$LIB/sig/sig.sig" -Mpage_region="$ZPM/src/platform/page_region.sig" \
+              -Mprofile="$PROFILE" --cache-dir "$RUNNER_TEMP/cache-$cpu" --global-cache-dir "$HOME/.cache/sig" --Sig-lib-dir "$LIB" -femit-bin="$out" 2> "$RUNNER_TEMP/ab/oracle-build-$cpu.time" || { tail -20 "$RUNNER_TEMP/ab/oracle-build-$cpu.time"; continue; }
+            grep -E 'Elapsed|Maximum resident' "$RUNNER_TEMP/ab/oracle-build-$cpu.time"
+            "$out" $mode 5 | sed "s/^{/{\"cpu\":\"$cpu\",/" | tee -a "$RUNNER_TEMP/ab/oracle-cpu-${{ matrix.suite }}.jsonl" || echo "{\"cpu\":\"$cpu\",\"failed\":true}"
+          done
+          { echo '```'; cat "$RUNNER_TEMP/ab/oracle-cpu-${{ matrix.suite }}.jsonl"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Build the unchanged reviewer dbMeter
         run: |
           git clone -q https://github.com/benor1470/dbMeter "$RUNNER_TEMP/dbMeter"
@@ -85,6 +104,16 @@ jobs:
           python .github/bench/analytics_ab.py --dbmeter "$RUNNER_TEMP/dbMeter" --suite ${{ matrix.suite }} --cases '${{ matrix.cases }}' \
             "${args[@]}" $perq --trials 2 --ramp 5s --warmup 10s --duration 30s --out "$RUNNER_TEMP/ab/${{ matrix.suite }}"
           cat "$RUNNER_TEMP/ab/builds.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Transparent huge pages always, the candidate once more
+        continue-on-error: true
+        run: |
+          sudo sh -c 'echo always > /sys/kernel/mm/transparent_hugepage/enabled'
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          "$RUNNER_TEMP/tools/bin/ramsql-scan-oracle" $mode 5 | sed 's/^{/{"thp":"always",/' | tee "$RUNNER_TEMP/ab/oracle-thp-${{ matrix.suite }}.jsonl"
+          perq=""; [ "${{ matrix.suite }}" != size-scaling ] && perq="--perquery"
+          python .github/bench/analytics_ab.py --dbmeter "$RUNNER_TEMP/dbMeter" --suite ${{ matrix.suite }} --cases '${{ matrix.cases }}' \
+            --engine "candthp=$RUNNER_TEMP/eng-cand/bin/ramsql" --no-postgres $perq --trials 1 --ramp 5s --warmup 10s --duration 30s --out "$RUNNER_TEMP/ab/${{ matrix.suite }}-thp"
+          { echo '```'; cat "$RUNNER_TEMP/ab/oracle-thp-${{ matrix.suite }}.jsonl"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
