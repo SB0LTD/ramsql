@@ -1,0 +1,72 @@
+name: PK transport floor (diagnostic)
+
+# Diagnostic branch only: never merged. Measures PostgreSQL, the zero-engine
+# transport floor server per I/O strategy and RAMSQL on the same runner with
+# dbMeter's unchanged JDBC client. Several identical jobs sample the hosted
+# runner types (EPYC 7763, Xeon 6975P-C, EPYC 9V45, ...).
+on:
+  push:
+    branches: ['bench/pk-floor*']
+
+permissions:
+  contents: read
+
+jobs:
+  floor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3, 4, 5]
+    env:
+      SIG_TAG: sig-0.6.6-zig0.17.0.a31d24c
+      DBMETER_REVISION: 630fbb13be21bd4bbdf7afe4b438ce771a8b3fc0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Runner identity
+        run: lscpu | head -20; uname -r
+      - name: Install Sig 0.6.6 and the no-libc runtime
+        run: |
+          base=https://github.com/SB0LTD/sig/releases/download/$SIG_TAG
+          curl -fsSL -o sig.tar.xz "$base/$SIG_TAG-x86_64-linux.tar.xz"
+          curl -fsSL -o SHA256SUMS.txt "$base/SHA256SUMS.txt"
+          grep "$SIG_TAG-x86_64-linux.tar.xz" SHA256SUMS.txt | sed 's/ \*\?[^ ]*$/  sig.tar.xz/' | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
+      - name: Build the floor server and RAMSQL (dbMeter's ReleaseFast flags)
+        run: |
+          (cd tools && "$SIG" build-exe -OReleaseFast transport_floor.sig -femit-bin="$RUNNER_TEMP/transport_floor")
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
+          SIG_LIB_DIR="$PWD/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/candidate"
+          git rev-parse HEAD
+      - name: Build the unchanged reviewer dbMeter
+        run: |
+          git clone -q https://github.com/benor1470/dbMeter "$RUNNER_TEMP/dbMeter"
+          cd "$RUNNER_TEMP/dbMeter" && git checkout -q "$DBMETER_REVISION"
+          mkdir -p drivers && curl -fsSL -o drivers/postgresql-42.7.4.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar
+          echo "188976721ead8e8627eb6d8389d500dccc0c9bebd885268a3047180274a6031e  drivers/postgresql-42.7.4.jar" | sha256sum -c -
+          sh build.sh
+          python -I examples/size-scaling/gen.py
+          docker pull -q postgres:18.3-bookworm@sha256:80630f83606d8db77d30b3851b16a9f78be2d0d4dda6f7b82a1fdca5ebe3acba
+      - name: Floor matrix (PostgreSQL, floor per strategy, RAMSQL), 2 trials of 20 s
+        run: |
+          C="$RUNNER_TEMP/candidate/bin/ramsql"
+          python .github/bench/floor_matrix.py --dbmeter "$RUNNER_TEMP/dbMeter" --floor "$RUNNER_TEMP/transport_floor" \
+            --ramsql "ramsql-block=$C:--reactor-spin-us 0" --ramsql "ramsql-spin=$C" \
+            --trials 2 --duration 20s --out "$RUNNER_TEMP/floor"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: floor-${{ matrix.rep }}
+          path: ${{ runner.temp }}/floor/
+          retention-days: 14
