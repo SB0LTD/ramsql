@@ -1,0 +1,65 @@
+name: Integration, stack need of ZPM contracts per revision (diagnostic)
+
+# Diagnostic branch only: never merged. For each ZPM revision in the matrix,
+# builds the contracts named in .github/bench/integ_stack.txt (line 1:
+# contract names, line 2: optimize mode) once and runs each under a ladder
+# of stack limits, to attribute a stack overflow to a lane or to the merge.
+on:
+  push:
+    branches: ['bench/integ-stack*']
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          rows = [l.split() for l in open('.github/bench/integ_stack_revisions.txt') if l.strip() and not l.startswith('#')]
+          print('matrix=' + json.dumps({'include': [{'label': r[0], 'revision': r[1]} for r in rows]}))
+          PY
+  stack:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      SIG_TAG: sig-0.6.6-zig0.17.0.a31d24c
+      SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Sig 0.6.6
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "https://github.com/SB0LTD/sig/releases/download/$SIG_TAG/$SIG_TAG-x86_64-linux.tar.xz"
+          echo "$SIG_SHA256  $RUNNER_TEMP/sig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk" && tar -xJf "$RUNNER_TEMP/sig.tar.xz" -C "$RUNNER_TEMP/sdk"
+          echo "SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)" >> "$GITHUB_ENV"
+      - name: Stack ladder for ${{ matrix.label }} (${{ matrix.revision }})
+        run: |
+          contracts=$(sed -n 1p .github/bench/integ_stack.txt); optimize=$(sed -n 2p .github/bench/integ_stack.txt)
+          mkdir "$RUNNER_TEMP/zpm" && curl -fsSL "https://github.com/SB0LTD/zpm/archive/${{ matrix.revision }}.tar.gz" | tar -xz -C "$RUNNER_TEMP/zpm" --strip-components=1
+          cd "$RUNNER_TEMP/zpm"
+          LIB=$(dirname "$(dirname "$SIG")")/lib
+          ulimit -c 0
+          for c in $contracts; do
+            if ! "$SIG" build contract-$c -Doptimize=$optimize --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1; then
+              echo "${{ matrix.label }} contract-$c $optimize BUILD FAILED"; tail -30 "$RUNNER_TEMP/$c.build.log"; continue
+            fi
+            need=none
+            for kib in 1024 2048 3072 4096 6144 8192 12288 16384 24576 32768 65536 131072; do
+              rc=0; ( ulimit -s $kib; "$RUNNER_TEMP/out-$c/bin/contract-$c" > "$RUNNER_TEMP/$c.run.log" 2>&1 ) || rc=$?
+              echo "${{ matrix.label }} contract-$c $optimize stack ${kib} KiB rc=$rc $(tail -1 "$RUNNER_TEMP/$c.run.log" | cut -c1-100)"
+              if [ $rc -eq 0 ]; then need=$kib; break; fi
+            done
+            echo "RESULT ${{ matrix.label }} ${{ matrix.revision }} contract-$c $optimize passes from ${need} KiB"
+            echo "| ${{ matrix.label }} | ${{ matrix.revision }} | contract-$c | $optimize | $need |" >> "$GITHUB_STEP_SUMMARY"
+          done
