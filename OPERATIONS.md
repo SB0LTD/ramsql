@@ -58,7 +58,10 @@ is still open.
   boundary and is advised `MADV_HUGEPAGE`, so under the usual distribution
   THP mode (`/sys/kernel/mm/transparent_hugepage/enabled` = `madvise`) the
   kernel backs it with 2 MiB pages without any privilege. Random point reads
-  over a multi-gigabyte store then take far fewer TLB misses. The alignment
+  over a multi-gigabyte store then take far fewer TLB misses: with dbMeter's
+  six size tables loaded (2.4 GiB, all of it backed by huge pages, resident
+  memory +1%), eight-client primary-key lookups on GitHub-hosted Xeon
+  runners used 10-17% less server user time per query. The alignment
   slack is unmapped at once: the region keeps exactly its reserved length
   and its resident memory never exceeds its budget charge, but each touched
   2 MiB extent becomes resident as a whole. With THP `never` the advice does
