@@ -18,9 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {size: 100000, kind: ab}
-          - {size: 1000000, kind: ab}
-          - {size: 100000, kind: profile}
+          - {size: 100000, kind: tune}
     env:
       SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.5-zig0.17.0.3c72687/sig-0.6.5-zig0.17.0.3c72687-x86_64-linux.tar.xz
       SIG_SHA256: 179094228e2e6b0db3a5a1e01a8a57e8e91db6aa3b5ca80094ca22d870cc373a
@@ -77,6 +75,12 @@ jobs:
         run: |
           lscpu | head -20
           python .github/bench/pk_prof.py --dbmeter "$RUNNER_TEMP/dbMeter" --perf "$PERF"             --engine base="$RUNNER_TEMP/base/bin/ramsql" --engine candidate="$RUNNER_TEMP/candidate/bin/ramsql"             --engine spin0="$RUNNER_TEMP/candidate/bin/ramsql:--reactor-spin-us 0" --out "$RUNNER_TEMP/pk-ab"
+      - name: Spin pacing variants (diagnostic knobs on this branch only)
+        if: matrix.kind == 'tune'
+        run: |
+          lscpu | head -20
+          C="$RUNNER_TEMP/candidate/bin/ramsql"
+          python .github/bench/pk_ab.py --dbmeter "$RUNNER_TEMP/dbMeter" --size 100000 --small             --engine base="$RUNNER_TEMP/base/bin/ramsql" --engine pause32="$C"             --engine pause0="$C:--reactor-spin-pause 0" --engine pause128="$C:--reactor-spin-pause 128"             --engine pause512="$C:--reactor-spin-pause 512" --engine noyield="$C:--reactor-spin-yield 0"             --engine spin50="$C:--reactor-spin-us 50"             --trials 2 --ramp 2s --warmup 8s --duration 30s --out "$RUNNER_TEMP/pk-ab"
       - name: A/B/PostgreSQL rotation, three trials of 5 s ramp, 15 s warmup, 60 s
         if: matrix.kind == 'ab'
         run: |

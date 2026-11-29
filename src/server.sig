@@ -69,6 +69,8 @@ pub const Options = struct {
     /// Upper bound of a reactor's spin-before-sleep window in microseconds
     /// (Reactor.wait); zero always blocks in the socket wait.
     reactor_spin_us: u32 = default_reactor_spin_us,
+    reactor_spin_pause: u32 = 32,
+    reactor_spin_yield: bool = true,
     /// Execution checkpoints per statement; zero disables the work limit.
     max_query_work: u64 = 0,
     /// Caller-selected budget for shared PostgreSQL read results.
@@ -1880,6 +1882,8 @@ const Reactor = struct {
     received: bool = false,
     received_into_empty: bool = false,
 
+    spin_pause: u32 = 32,
+    spin_yield: bool = true,
     const min_spin_window_ns: i64 = 8000;
 
     /// Socket readiness for one reactor pass. After socket progress the
@@ -1913,12 +1917,12 @@ const Reactor = struct {
                 if (!first) {
                     const before = sig.os.clockMonotonicNs();
                     if (before >= until) break;
-                    yieldProcessor();
+                    if (self.spin_yield) yieldProcessor();
                     // Nothing else wanted this processor: pace the next
                     // probe with pause hints instead of back-to-back system
                     // calls, leaving a sibling hardware thread its units.
                     if (sig.os.clockMonotonicNs() - before < 2000) {
-                        for (0..32) |_| std.atomic.spinLoopHint();
+                        for (0..self.spin_pause) |_| std.atomic.spinLoopHint();
                     }
                 }
                 first = false;
@@ -2064,7 +2068,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         for (reactors[0..started]) |*reactor| reactor.thread.join() catch @panic("cannot release live reactor ownership");
     }
     for (reactors[0..reactor_count], 0..) |*reactor, index| {
-        reactor.* = .{ .index = index, .idle_ms = options.idle_ms, .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000, .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000 };
+        reactor.* = .{ .index = index, .idle_ms = options.idle_ms, .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000, .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000, .spin_pause = options.reactor_spin_pause, .spin_yield = options.reactor_spin_yield };
     }
     for (reactors[0..reactor_count]) |*reactor| {
         try reactor.thread.start(&Reactor.entry, reactor);

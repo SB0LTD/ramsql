@@ -164,7 +164,7 @@ class AB:
                     finally:
                         self.postgres(False)
                 else:
-                    child, log = self.ramsql(self.engines[label], self.extras[label])
+                    child, log = self.ramsql(self.engines[label], self.extras[label], all_tables=not self.a.small)
                     try:
                         results += [self.load('ramsql', label, c, n, trial) for c, n in cases]
                     finally:
@@ -202,5 +202,6 @@ if __name__ == '__main__':
     p.add_argument('--ramp', default='5s')
     p.add_argument('--warmup', default='15s')
     p.add_argument('--duration', default='60s')
+    p.add_argument('--small', action='store_true', help='load only tables up to --size (diagnostic tuning)')
     p.add_argument('--out', required=True)
     AB(p.parse_args()).run()
