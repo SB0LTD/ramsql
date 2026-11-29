@@ -446,7 +446,7 @@ const Reader=struct {
         try self.scratch.reserveCharged(&memory_ledger,try readerScratchBytes(workspace,selected_reader_value_bytes),workspace);
         errdefer self.scratch.close() catch @panic("lost failed reader scratch");
         const contexts=try self.metadata.memory.view(Raw.ReadContext,0,1);
-        contexts[0]=.{};
+        contexts[0].initInPlace();
         try contexts[0].bindMemoryFor(self.scratch.memory.bytes[0..workspace],selected_work_rows,selected_read_refs);
         // Value heap lane: a parallel read builds its computed out-of-line
         // values in this worker's own statement scratch, sized as the
@@ -1081,18 +1081,18 @@ const Client = struct {
         }
     }
 };
-// The store and its persistence start in .bss and get their defaults at
-// startup (resetGlobals): an initialized global would put a second ~20 MiB
-// default image in the executable beside the one the cluster databases'
-// in-place initialization already needs (test_reviewer_runtime).
+// The store, its persistence and the pre-startup queue start in .bss and get
+// their defaults in place at startup (resetGlobals, ZPM mem_init): `.{}`
+// would embed each type's default image in the executable
+// (test_reviewer_runtime).
 var store: Store = undefined;
 var persistence: Persistence = undefined;
 
-/// Defaults of the large globals, without an initialized-data image.
+/// Defaults of the large globals, without a default image.
 fn resetGlobals() void {
-    store = .{};
-    persistence = .{};
-    for (&overflow_cancels) |*pending| pending.* = .{};
+    store.initInPlace();
+    Store.mem_init.initInPlace(Persistence, &persistence);
+    for (&overflow_cancels) |*pending| Store.mem_init.initInPlace(OverflowCancel, pending);
 }
 var checkpoint_every: u64 = 0;
 var last_checkpoint_attempt: u64 = 0;
@@ -1681,15 +1681,25 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.idle_transaction_after_flush_ms = 0;
     client.output = &.{};
     client.blocked = false;
-    client.connection = .{ .store = &store, .id = next_id };
+    client.connection.initInPlace(&store, next_id);
     next_id +%= 1;
     if (next_id == 0) next_id = 1;
-    // Each branch initializes the union in place (a switch expression would
-    // build a full-size temporary per branch in Debug builds).
+    // Each branch selects the union member, then initializes it in place:
+    // `.{}` would embed the session's default image, and a switch
+    // expression a full-size temporary per branch in Debug builds.
     switch (protocol) {
-        .postgres => client.session = .{ .postgres = .{} },
-        .mysql => client.session = .{ .mysql = .{} },
-        .mssql => client.session = .{ .mssql = .{} },
+        .postgres => {
+            client.session = .{ .postgres = undefined };
+            client.session.postgres.initInPlace();
+        },
+        .mysql => {
+            client.session = .{ .mysql = undefined };
+            client.session.mysql.initInPlace();
+        },
+        .mssql => {
+            client.session = .{ .mssql = undefined };
+            client.session.mssql.initInPlace();
+        },
     }
     client.protocol = protocol;
     // The accept/admission queue retains the socket on setup failure so it can
@@ -2496,10 +2506,8 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: 
     try slot.metadata.reserve(&memory_ledger, @sizeOf(ClusterStore));
     const objects = try slot.metadata.memory.view(ClusterStore, 0, 1);
     const database = &objects[0];
-    // Field by field: `Store` and `Persistence` share their default images
-    // with resetGlobals; a whole-struct default would embed a third one.
-    database.store = .{};
-    database.persistence = .{};
+    // In place: `.{}` would embed ClusterStore's whole default image.
+    Store.mem_init.initInPlace(ClusterStore, database);
     slot.database = database;
     try slot.backing.reserve(&memory_ledger, plan.bytes);
     try bindStoragePlan(&database.store.database, &database.persistence.replay_scratch, &plan, slot.backing.memory.bytes);

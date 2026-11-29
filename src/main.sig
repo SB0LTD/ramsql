@@ -7,8 +7,15 @@ const io = sig.io;
 const fmt = sig.fmt;
 const process = sig.process;
 
-var database: ram.DefaultDatabase = .{};
-var result: ram.DefaultDatabase.Result = .{};
+// .bss, given their defaults in place by initDatabase (ZPM mem_init): a
+// `.{}` initializer would embed the database's default image.
+var database: ram.DefaultDatabase = undefined;
+var result: ram.DefaultDatabase.Result = undefined;
+
+fn initDatabase() void {
+    database.initInPlace();
+    result.initInPlace();
+}
 
 fn write(bytes: []const u8) !void {
     try io.File.stdout().writeStreamingAll(.{}, bytes);
@@ -82,6 +89,7 @@ fn blank(line: []const u8) bool {
 }
 
 fn stdin() !bool {
+    initDatabase();
     var reader = io.File.stdin().reader(.{}, &.{});
     var input: [512]u8 = undefined;
     var line: [4096]u8 = undefined;
@@ -125,6 +133,7 @@ fn stdin() !bool {
 }
 
 fn demo() !void {
+    initDatabase();
     try execute("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN)");
     try execute("INSERT INTO projects VALUES (1, 'ramsql', TRUE)");
     try execute("INSERT INTO projects VALUES (2, 'sig', TRUE)");
