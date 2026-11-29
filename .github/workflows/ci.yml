@@ -106,14 +106,16 @@ jobs:
 
       - name: Build RAMSQL
         run: |
-          $arguments = @('build', '-Doptimize=ReleaseSafe')
+          $arguments = @('build', '-Doptimize=ReleaseSafe', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test allocator-free database and library
         run: |
-          $arguments = @('build', 'test', '-Doptimize=ReleaseSafe')
+          # Each cold SQL contract compiler consumes several GiB. Bound peak
+          # compiler memory on hosted ARM runners; keep the complete test graph.
+          $arguments = @('build', 'test', '-Doptimize=ReleaseSafe', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -198,7 +200,7 @@ jobs:
       - name: Require native workers to serve queries in a Debug build
         if: runner.os != 'macOS'
         run: |
-          & $env:SIG build --prefix .sig-cache/debug-workers
+          & $env:SIG build -j2 --prefix .sig-cache/debug-workers
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $binary = if ($env:RUNNER_OS -eq "Windows") { ".sig-cache/debug-workers/bin/ramsql.exe" } else { ".sig-cache/debug-workers/bin/ramsql" }
           python tools/test_workers.py --smoke --binary $binary
@@ -226,14 +228,14 @@ jobs:
 
       - name: Build and run native performance smoke benchmark
         run: |
-          $arguments = @('build', 'benchmark', '-Doptimize=ReleaseFast')
+          $arguments = @('build', 'benchmark', '-Doptimize=ReleaseFast', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate production trace replay and corrupt input rejection
         run: |
-          $arguments = @('build', 'ramsql-production-bench', '-Doptimize=ReleaseSafe', '-Dwork-rows=2048')
+          $arguments = @('build', 'ramsql-production-bench', '-Doptimize=ReleaseSafe', '-Dwork-rows=2048', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -243,14 +245,14 @@ jobs:
 
       - name: Validate native read-phase profiler correctness
         run: |
-          $arguments = @('build', 'profile-reads', '-Doptimize=ReleaseFast')
+          $arguments = @('build', 'profile-reads', '-Doptimize=ReleaseFast', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Require configurable columns, returned rows and text through libpq
         run: |
-          $arguments = @('build', '-Doptimize=ReleaseSafe', '-Dcolumns=16', '-Dresult-rows=1024', '-Dwork-rows=1024', '-Drows=1024', '-Dtext-bytes=256', '-Dclients=4', '-Dtables=4', '--prefix', '.sig-cache/beta-wide')
+          $arguments = @('build', '-Doptimize=ReleaseSafe', '-Dcolumns=16', '-Dresult-rows=1024', '-Dwork-rows=1024', '-Drows=1024', '-Dtext-bytes=256', '-Dclients=4', '-Dtables=4', '-j2', '--prefix', '.sig-cache/beta-wide')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
