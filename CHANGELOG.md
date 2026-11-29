@@ -6,6 +6,16 @@ later binary.
 
 ## Unreleased
 
+- Parallel reactors spin briefly before sleeping in the socket wait
+  (`--reactor-spin-us`, default 200, adaptive; 0 restores always-sleeping
+  reactors; OPERATIONS.md). A synchronous client's next request no longer
+  pays a scheduler wakeup on the server, and a lone socket is probed by its
+  receive. dbMeter's prepared PK lookups at one client on GitHub-hosted
+  4-vCPU runners, same-runner A/B against native PostgreSQL 18.3: AMD EPYC
+  7763 19.9k -> 26.9k q/s (1.5x -> 2.0x), Xeon 6975P-C 45k -> 74-77k
+  (1.3x -> 2.2x, profiled), EPYC 9V45 33.5k -> 42.8k (1.15x -> 1.5x,
+  profiled). Eight clients on four vCPUs gain 1-10% (1.2-1.8x): the
+  co-located JDBC client and loopback TCP dominate there.
 - Integrate ZPM wave 7 (B12 production readiness). gen_random_uuid, uuidv7
   and pgcrypto read the OS CSPRNG; pg_sleep sleeps instead of spinning and
   stops within 10 ms on cancel or statement_timeout. pg_stat_activity lists
