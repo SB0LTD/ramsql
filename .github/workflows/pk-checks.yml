@@ -32,7 +32,8 @@ jobs:
           python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
           echo "SIG_LIB_DIR=$PWD/prepared/lib" >> "$GITHUB_ENV"
       - name: Build RAMSQL (ReleaseSafe)
-        run: "$SIG" build -Doptimize=ReleaseSafe
+        run: |
+          "$SIG" build -Doptimize=ReleaseSafe
       - name: PK path contract (one receive, one send, fused read)
         run: python tools/test_pk_path.py
       - name: Command line
@@ -46,7 +47,8 @@ jobs:
       - name: Native workers
         run: python tools/test_workers.py
       - name: Unit tests (ReleaseSafe)
-        run: "$SIG" build test -Doptimize=ReleaseSafe
+        run: |
+          "$SIG" build test -Doptimize=ReleaseSafe
       - name: Debug workers smoke (4 MiB reactor stacks)
         run: |
           "$SIG" build --prefix .sig-cache/debug-workers
