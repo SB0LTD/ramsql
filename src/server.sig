@@ -296,16 +296,28 @@ const ReactorStats = struct {
     exclusive: u64 = 0,
     lazy: u64 = 0,
 };
+/// Statements the reactor's read context parsed and bound, and requests it
+/// served from a retained PK plan, since its last report.
+const PlanCounts = struct { prepares: u64 = 0, plan_hits: u64 = 0 };
+fn readerCounts(reader: *Reader) PlanCounts {
+    if (comptime !@hasField(Raw.ReadContext, "prepare_count")) return .{};
+    const context = reader.context orelse return .{};
+    const counts: PlanCounts = .{ .prepares = context.prepare_count, .plan_hits = context.primary_key_cache_hits };
+    context.prepare_count = 0;
+    context.primary_key_cache_hits = 0;
+    return counts;
+}
 threadlocal var reactor_stats: ReactorStats = .{};
 var reactor_stats_enabled = false;
 
-fn reportReactorStats(index: usize) void {
+fn reportReactorStats(index: usize, reader: *Reader) void {
     const s = reactor_stats;
     reactor_stats = .{};
+    const plans = readerCounts(reader);
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
-    var buffer: [384]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d}}}}}\n", .{
-        index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy,
+    var buffer: [448]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d}}}}}\n", .{
+        index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -946,9 +958,12 @@ const Client = struct {
             if (prepared_only or !self.connection.lazyReadable() or writer_active.load(.acquire)) return false;
         }
         const context=reader.context.?;
+        // The connection lends its retained PK plans for this request.
+        if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = self.connection.primaryKeyPlans();
         // Protocol Describe may lend stack-local interpolation text. No plan
         // or source reference survives the complete codec call or worker reuse.
-        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();}
+        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();
+            if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = null;}
         self.cancel_request.store(0,.release);
         self.connection.execution.reset(store.max_query_work);
         self.connection.execution.context=self;self.connection.execution.poll=pollRead;
@@ -994,6 +1009,10 @@ const Client = struct {
         if (prepared_only and fused_reply == null) return false;
         const reply = if (fused_reply) |completed| completed else if (prepared_primary_key)
             try session.handleDetachedExecuteSync(&self.connection, input, output)
+        else if (candidate == .describe and comptime @hasDecl(PG, "handleDetachedDescribeExecuteSync"))
+            // Describe, Execute and Sync of one portal share the plan bound
+            // above: Describe copies its row description (round 3).
+            try session.handleDetachedDescribeExecuteSync(&self.connection, input, output)
         else
             try session.handle(&self.connection, input, output);
         if(reply.consumed>self.input_len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
@@ -2234,7 +2253,7 @@ const Reactor = struct {
                     owners[active] = slot;
                     active += 1;
                 }
-                if (active == 0) { self.settled = false; reportReactorStats(self.index); self.reader.close();self.signal.wait(epoch, 100); continue; }
+                if (active == 0) { self.settled = false; reportReactorStats(self.index, &self.reader); self.reader.close();self.signal.wait(epoch, 100); continue; }
                 @memcpy(self.set_sockets[0..active], sockets[0..active]);
                 @memcpy(self.set_readable[0..active], readable[0..active]);
                 @memcpy(self.set_writable[0..active], writable[0..active]);

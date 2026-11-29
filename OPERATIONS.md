@@ -19,6 +19,20 @@ is still open.
   change `LISTEN` state, keep `WITH HOLD` cursors or use `SERIALIZABLE`, and
   `COMMIT` inside procedures, keep the synchronous flush. With one worker,
   every commit flushes synchronously. Linux uses `fdatasync`.
+- **Prepared reads.**
+  - **Retained PK plans.** A connection keeps the bound plans of its last
+    eight prepared primary-key lookups, so a client that cycles through
+    several of them (an ORM's statement set) stays on the fused read path
+    without parsing or binding. A plan is checked on every use and bound
+    again after any commit, a schema change, or a change of role or
+    `search_path`.
+  - **Describe.** Describe of a portal (or of a statement without
+    parameters) on the read lane copies the row description of the plan
+    the reactor bound for it. Its Execute and Sync, sent in the same write
+    (psycopg's shape for a statement's first executions), run on that same
+    plan, so one request parses and binds once.
+  - **Assertion.** `--reactor-stats` reports `prepares` and `plan_hits`;
+    `tools/test_statement_reuse.py` asserts both cases.
 - **Readers under write load.** Autocommit reads run on the parallel read
   lane. Writers hold the exclusive lane only while executing, not while
   flushing, so reads keep their throughput under durable write load.

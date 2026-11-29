@@ -6,6 +6,14 @@ later binary.
 
 ## Unreleased
 
+- Prepared reads skip repeated parsing.
+  - A connection retains the bound plans of eight prepared PK lookups, so
+    clients cycling through several statements stay on the fused path.
+  - A detached Describe copies the row description of the request's bound
+    plan, which its Execute then runs: psycopg's Parse/Bind/Describe/Execute
+    is parsed and bound once instead of three times.
+  - `--reactor-stats` adds `prepares` and `plan_hits`, which
+    `tools/test_statement_reuse.py` asserts.
 - Read-only transaction blocks run on the parallel read lane, so psycopg's
   default mode and ORMs scale like autocommit (ZPM lazy transaction blocks,
   OPERATIONS.md).

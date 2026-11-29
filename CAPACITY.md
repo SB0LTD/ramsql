@@ -264,6 +264,11 @@ profile at the default `--result-rows 8192`:
 | `output_bytes_per_client` | 260,250,128 (248 MiB) |
 | client metadata (`client_metadata_bytes / max_clients`) | 1,373,712 |
 
+Client metadata includes the connection's retained prepared PK plans (eight
+of them, each a bound plan plus up to 256 bytes of statement text). They let
+a client that cycles through its set of prepared lookups skip parsing and
+binding (OPERATIONS.md).
+
 The result region also holds `result_value_bytes_per_client`
 (`--max-value-bytes`) for the out-of-line values of one result, and the
 response buffer twice that; both are included in the two figures above.
