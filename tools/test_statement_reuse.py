@@ -117,8 +117,49 @@ def test_reuse(binary, exchanges):
                 check(tags == [b"1", b"2", b"T", b"D", b"C", b"Z"], f"Describe/Execute replies {tags!r}")
                 check(text_rows(messages) == [[str(ROWS // 10)]], f"count {text_rows(messages)!r}")
         describe = session(server, described)
-        check(describe["prepares"] == requests, f"{requests} described requests parsed and bound {describe['prepares']} times: {describe!r}")
-        return dict(reuse=reuse, describe=describe)
+        # Bound once: Describe copies the plan's row description, Execute
+        # runs it, and later requests for the same text run the retained plan.
+        check(describe["prepares"] == 1, f"{requests} described requests parsed and bound {describe['prepares']} times: {describe!r}")
+        check(describe["plan_hits"] >= requests - 1, f"retained plan served {describe['plan_hits']} of {requests}: {describe!r}")
+
+        # Cheap statements run their retained plan; a commit, a new
+        # statement text or a session-relevant change binds again, and
+        # clocks are read at run time.
+        def cheap(pg):
+            for _ in range(requests):
+                pg.ok("SELECT 1", [["1"]])
+            for _ in range(requests):
+                pg.ok("SELECT COUNT(*) FROM reuse_t", [[str(ROWS)]])
+            other = PG(server.raw())
+            other.startup()
+            other.ok(f"INSERT INTO reuse_t VALUES ({ROWS + 1}, 1, 7, 'late')")
+            other.close()
+            pg.ok("SELECT COUNT(*) FROM reuse_t", [[str(ROWS + 1)]])
+            pg.ok("SELECT COUNT(*) FROM reuse_t", [[str(ROWS + 1)]])
+            first = test_server.rows(pg.query("SELECT clock_timestamp() < statement_timestamp() + interval '1 hour', statement_timestamp()"))
+            time.sleep(0.05)
+            second = test_server.rows(pg.query("SELECT clock_timestamp() < statement_timestamp() + interval '1 hour', statement_timestamp()"))
+            check(first[0][1] != second[0][1], f"a retained plan reused a statement clock: {first!r} {second!r}")
+        before = len(reports(server))
+        sock = server.raw()
+        sock.settimeout(10)
+        pg = PG(sock)
+        pg.startup()
+        cheap(pg)
+        time.sleep(0.5)  # the writer's reactor reports when its connection is gone
+        mark = len(reports(server))
+        pg.close()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and len(reports(server)) <= mark:
+            time.sleep(0.05)
+        cheap_stats = reports(server)[before:]
+        prepares = sum(r["prepares"] for r in cheap_stats)
+        hits = sum(r["plan_hits"] for r in cheap_stats)
+        # SELECT 1, COUNT(*) (twice: before and after the commit) and the two
+        # clock reads; the writer's INSERT runs serialized.
+        check(prepares <= 6, f"cheap statements parsed and bound {prepares} times: {cheap_stats!r}")
+        check(hits >= 2 * requests - 2, f"retained plan served {hits} of {2 * requests} cheap statements: {cheap_stats!r}")
+        return dict(reuse=reuse, describe=describe, cheap=dict(prepares=prepares, plan_hits=hits))
 
 
 def main():

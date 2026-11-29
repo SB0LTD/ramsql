@@ -295,6 +295,17 @@ const ReactorStats = struct {
     /// statements of lazy blocks answered under the shared gate.
     exclusive: u64 = 0,
     lazy: u64 = 0,
+    /// Response path: bytes the kernel accepted, sends that left bytes for
+    /// a later writable pass, responses fully handed to the kernel, serve
+    /// turns, and (sums, ns) the wall time from a request's arrival to its
+    /// last byte handed to the kernel against the time spent inside the
+    /// protocol session (execution and encoding).
+    send_bytes: u64 = 0,
+    partial_sends: u64 = 0,
+    responses: u64 = 0,
+    turns: u64 = 0,
+    response_ns: u64 = 0,
+    session_ns: u64 = 0,
 };
 /// Statements the reactor's read context parsed and bound, and requests it
 /// served from a retained PK plan, since its last report.
@@ -302,9 +313,11 @@ const PlanCounts = struct { prepares: u64 = 0, plan_hits: u64 = 0 };
 fn readerCounts(reader: *Reader) PlanCounts {
     if (comptime !@hasField(Raw.ReadContext, "prepare_count")) return .{};
     const context = reader.context orelse return .{};
-    const counts: PlanCounts = .{ .prepares = context.prepare_count, .plan_hits = context.primary_key_cache_hits };
+    const reuses: u64 = if (comptime @hasField(Raw.ReadContext, "plan_reuses")) context.plan_reuses else 0;
+    const counts: PlanCounts = .{ .prepares = context.prepare_count, .plan_hits = context.primary_key_cache_hits + reuses };
     context.prepare_count = 0;
     context.primary_key_cache_hits = 0;
+    if (comptime @hasField(Raw.ReadContext, "plan_reuses")) context.plan_reuses = 0;
     return counts;
 }
 threadlocal var reactor_stats: ReactorStats = .{};
@@ -315,9 +328,10 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     reactor_stats = .{};
     const plans = readerCounts(reader);
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
-    var buffer: [448]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d}}}}}\n", .{
+    var buffer: [640]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d}}}}}\n", .{
         index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
+        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -565,9 +579,15 @@ const Client = struct {
     database_binding: ?ClusterRegistry.Binding = null,
     reader:?*Reader=null,
     read_deadline:?i64=null,
+    /// Storage for the connection's retained prepared PK plans (round 3).
+    pk_plans: if (@hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) DB.PrimaryKeyPlanStorage else void =
+        if (@hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) .{} else {},
     /// Next execution checkpoint at which the running statement asks the
     /// socket whether its client has gone (peerGone).
     peer_check_at: i64 = 0,
+    /// --reactor-stats: when the bytes of the request being answered
+    /// arrived (0: none pending).
+    request_at: i64 = 0,
     idle_transaction_deadline: ?i64 = null,
     idle_transaction_after_flush_ms: u32 = 0,
     output_len: usize = 0,
@@ -769,6 +789,10 @@ const Client = struct {
         const input = self.input[self.input_start..][0..self.input_len];
         const output = self.output[self.output_len..];
         self.connection.store.now_ns = sig.os.clockMonotonicNs();
+        const session_start = if (reactor_stats_enabled) monotonicClock() else 0;
+        defer if (reactor_stats_enabled) {
+            reactor_stats.session_ns += @intCast(@max(monotonicClock() - session_start, 0));
+        };
         const reply: Reply = switch (self.session) {
             .postgres => |*session| blk: {
                 const r = try session.handle(&self.connection, input, output);
@@ -958,6 +982,11 @@ const Client = struct {
             if (prepared_only or !self.connection.lazyReadable() or writer_active.load(.acquire)) return false;
         }
         const context=reader.context.?;
+        // --reactor-stats: preparation, execution and encoding of the read.
+        const session_start = if (reactor_stats_enabled) monotonicClock() else 0;
+        defer if (reactor_stats_enabled) {
+            reactor_stats.session_ns += @intCast(@max(monotonicClock() - session_start, 0));
+        };
         // The connection lends its retained PK plans for this request.
         if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = self.connection.primaryKeyPlans();
         // Protocol Describe may lend stack-local interpolation text. No plan
@@ -1057,14 +1086,19 @@ const Client = struct {
         }
         if (self.output_len != 0) {
             reactor_stats.sends += 1;
-            const sent = try tcp.send(self.socket, self.output[self.output_sent..self.output_len]) orelse return;
+            const sent = try tcp.send(self.socket, self.output[self.output_sent..self.output_len]) orelse {
+                reactor_stats.partial_sends += 1;
+                return;
+            };
             if (sent == 0) return error.SendFailed;
             self.output_sent += sent;
+            reactor_stats.send_bytes += sent;
             self.touched = activityClock();
             if (self.output_sent == self.output_len) {
                 self.output_len = 0;
                 self.output_sent = 0;
-            }
+                if (reactor_stats_enabled) self.noteResponse();
+            } else reactor_stats.partial_sends += 1;
         }
         if (self.output_len != 0) return;
         if (self.closing) {
@@ -1073,6 +1107,17 @@ const Client = struct {
         }
         // ReadyForQuery enters the idle read phase only once output drains.
         self.armIdleTimeoutAfterFlush();
+    }
+
+    /// --reactor-stats: a response's last byte reached the kernel.
+    fn noteResponse(self: *Client) void {
+        reactor_stats.responses += 1;
+        if (self.request_at != 0) {
+            const now = monotonicClock();
+            reactor_stats.response_ns += @intCast(@max(now - self.request_at, 0));
+            // Pipelined requests still buffered start their clock now.
+            self.request_at = if (self.input_len != 0) now else 0;
+        }
     }
 
     fn pullTls(self: *Client, transport: *postgres_tls.Transport) !void {
@@ -1126,6 +1171,7 @@ const Client = struct {
             self.input_len += received;
             self.touched = activityClock();
             reactor_stats.recv_data += 1;
+            if (reactor_stats_enabled and self.request_at == 0) self.request_at = monotonicClock();
         } else reactor_stats.recv_empty += 1;
     }
 
@@ -1162,6 +1208,7 @@ const Client = struct {
             }
         }
         if (!self.closing and self.terminateRequested()) self.applyTerminate(self.output_len);
+        reactor_stats.turns += 1;
         var frames: usize = 0;
         while (frames < 32) : (frames += 1) {
             if (self.sessionDeadline() != null) self.expireSessionTimeout(monotonicClock());
@@ -1225,8 +1272,14 @@ const Client = struct {
     /// result storage again before rewriting it, return the pages beyond the
     /// admission charge to the OS. Idle pooled connections then stay near
     /// their charge instead of ratcheting to their largest result.
+    /// Only after the connection has been idle for idle_release_ns (round 3):
+    /// releasing right after every response made each large query fault its
+    /// result pages back in. A 1,000-row result of dbMeter's filter case is
+    /// about 2 MB of result rows, and refaulting it cost ~1.3 ms of kernel
+    /// time per query, more than the query itself.
     fn releaseIdlePages(self: *Client) void {
         if (self.socket == tcp.invalid_socket or self.output_len != 0 or self.closing or self.blocked) return;
+        if (activityClock() - self.touched < idle_release_ns) return;
         if (self.output_high > client_output_charge and self.output_region.memory.bytes.len > client_output_charge) {
             const keep = client_output_charge;
             self.output_region.memory.discard(keep, self.output_region.memory.bytes.len - keep) catch {};
@@ -1495,6 +1548,9 @@ fn refreshMemoryBudget() !void {
 /// is sent (PERF-16). So `--max-clients` is the limit on small hosts, not
 /// free memory / worst-case result.
 const client_result_charge_rows: usize = 64;
+/// A connection keeps the pages of its large results while it is active;
+/// they return to the OS once it has been idle this long (PERF-16).
+const idle_release_ns: i64 = 250 * 1000000;
 const client_output_charge: usize = 1024 * 1024;
 
 fn clientResultCharge(rows: usize) !usize {
@@ -1916,6 +1972,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.output = &.{};
     client.blocked = false;
     client.connection.initInPlace(store, next_id);
+    if (comptime @hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) client.connection.bindPrimaryKeyPlans(&client.pk_plans);
     next_id +%= 1;
     if (next_id == 0) next_id = 1;
     // Each branch selects the union member, then initializes it in place:

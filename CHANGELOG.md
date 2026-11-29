@@ -12,8 +12,21 @@ later binary.
   - A detached Describe copies the row description of the request's bound
     plan, which its Execute then runs: psycopg's Parse/Bind/Describe/Execute
     is parsed and bound once instead of three times.
+  - Each read context keeps its last bound plan, so a repeated `SELECT 1`,
+    small scan or `COUNT(*)` skips parsing and binding until the next
+    commit or session change.
+  - A statement with one integer parameter that is not a PK lookup is
+    remembered as such: dbMeter's filter case parses and binds once per
+    request instead of three times.
   - `--reactor-stats` adds `prepares` and `plan_hits`, which
     `tools/test_statement_reuse.py` asserts.
+- The response path is pinned and measured:
+  - `--reactor-stats` adds send bytes, partial sends, responses, serve
+    turns, request-to-last-byte wall time and session time.
+    `tools/test_response_path.py` pins a 1,000-row response at one send and
+    one serve turn.
+  - `tools/transport_floor.sig` answers dbMeter's filter and top-N cases
+    with canned rows.
 - Read-only transaction blocks run on the parallel read lane, so psycopg's
   default mode and ORMs scale like autocommit (ZPM lazy transaction blocks,
   OPERATIONS.md).

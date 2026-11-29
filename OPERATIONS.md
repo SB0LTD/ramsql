@@ -31,8 +31,19 @@ is still open.
     the reactor bound for it. Its Execute and Sync, sent in the same write
     (psycopg's shape for a statement's first executions), run on that same
     plan, so one request parses and binds once.
-  - **Assertion.** `--reactor-stats` reports `prepares` and `plan_hits`;
-    `tools/test_statement_reuse.py` asserts both cases.
+  - **Retained plan.** Each reactor's read context keeps the last plan it
+    bound. A request for the same text runs that plan again without parsing
+    or binding, as long as nothing has committed since, the snapshot is the
+    same, and the session values that binding reads are unchanged (role,
+    time zone, public schema visibility, row security, XML options).
+    Binding any other statement drops it. Primary-key plans and statements
+    over views are never retained. A client repeating `SELECT 1`, a small
+    scan or `COUNT(*)` parses once. Clocks are read when the plan runs, so a
+    reused plan still sees the statement's own `now()`.
+  - **Assertion.** `--reactor-stats` reports `prepares` and `plan_hits`.
+    `tools/test_statement_reuse.py` asserts the PK cycle, the Describe case
+    and the cheap statements, including that a commit binds again.
+    ZPM's `contract-sql-pk-path` asserts the same rules in-process.
 - **Readers under write load.** Autocommit reads run on the parallel read
   lane. Writers hold the exclusive lane only while executing, not while
   flushing, so reads keep their throughput under durable write load.
@@ -98,6 +109,23 @@ is still open.
   counters (one JSON line on stderr when it becomes idle);
   `tools/test_pk_path.py` uses them to keep a prepared primary-key request at
   exactly one receive and one send.
+- **Response path.** A response is encoded once into the client's response
+  buffer and handed to the kernel in one send, in the same serve turn that
+  read its request. The buffer is sized for a full result, so a reply of
+  any size within `--result-rows` takes one send unless the socket's send
+  buffer is full; a partial send waits for writability.
+  - `--reactor-stats` counts the bytes the kernel accepted, partial sends,
+    responses, serve turns, and two sums: the wall time from a request's
+    arrival to its last byte in the kernel, and the time inside the
+    protocol session (parse, bind, execution, encoding).
+  - A prepared statement with one integer parameter that is not a primary
+    key lookup is remembered as such, so its requests parse and bind once,
+    not three times.
+  - `tools/test_response_path.py` pins a 1,000-row response (23 KB,
+    dbMeter's filter shape) at one send, one serve turn, and one parse and
+    bind per request.
+  - `tools/transport_floor.sig` answers dbMeter's filter and top-N cases with
+    canned rows, which measures the transport floor for multi-row results.
 - **Huge pages (Linux).** The store's backing region (and any other region
   of 64 MiB or more whose budget charge covers it) starts on a 2 MiB
   boundary and is advised `MADV_HUGEPAGE`, so under the usual distribution
