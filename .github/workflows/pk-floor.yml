@@ -37,8 +37,7 @@ jobs:
         run: |
           base=https://github.com/SB0LTD/sig/releases/download/$SIG_TAG
           curl -fsSL -o sig.tar.xz "$base/$SIG_TAG-x86_64-linux.tar.xz"
-          curl -fsSL -o SHA256SUMS.txt "$base/SHA256SUMS.txt"
-          grep "$SIG_TAG-x86_64-linux.tar.xz" SHA256SUMS.txt | sed 's/ \*\?[^ ]*$/  sig.tar.xz/' | sha256sum -c -
+          echo "f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc  sig.tar.xz" | sha256sum -c -
           mkdir sdk && tar -xJf sig.tar.xz -C sdk
           SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
           echo "SIG=$SIG" >> "$GITHUB_ENV"
