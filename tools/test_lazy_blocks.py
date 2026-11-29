@@ -177,6 +177,29 @@ def test_visibility(binary):
             reader.ok("COMMIT")
             writer.ok("ALTER TABLE vis ADD COLUMN extra INT")
             writer.ok("SET lock_timeout = 0")
+            # A named prepared PK lookup with a binary parameter (pgjdbc after
+            # its prepare threshold) inside lazy blocks, under a writer.
+            reader.sock.sendall(packet(b"P", cstr("pk") + cstr("SELECT val FROM vis WHERE id = $1") + U16.pack(1) + U32.pack(23)) + packet(b"S"))
+            reader.ready()
+
+            def pk(key, status=b"T"):
+                bind = packet(b"B", cstr("") + cstr("pk") + U16.pack(1) + U16.pack(1) + U16.pack(1) + U32.pack(4) + struct.pack("!i", key) + U16.pack(0))
+                reader.sock.sendall(bind + packet(b"E", cstr("") + U32.pack(0)) + packet(b"S"))
+                messages = reader.ready()
+                check(not errors(messages) and messages[-1] == (b"Z", status), f"prepared PK lookup in a block: {messages!r}")
+                return rows(messages)
+
+            start = int(pk(1, b"I")[0][0])
+            reader.ok("BEGIN ISOLATION LEVEL REPEATABLE READ", status=b"T")
+            check(pk(1) == [[str(start)]], "prepared PK lookup at the block snapshot")
+            writer.ok("UPDATE vis SET val = val + 1 WHERE id = 1")
+            check(pk(1) == [[str(start)]], "a REPEATABLE READ block keeps its snapshot for prepared PK lookups")
+            reader.ok("COMMIT")
+            reader.ok("BEGIN", status=b"T")
+            check(pk(1) == [[str(start + 1)]], "READ COMMITTED sees the latest commit")
+            writer.ok("UPDATE vis SET val = val + 1 WHERE id = 1")
+            check(pk(1) == [[str(start + 2)]], "READ COMMITTED takes a snapshot per statement")
+            reader.ok("COMMIT")
             # A failed lazy block: its error, 25P02, then COMMIT reports ROLLBACK.
             reader.ok("BEGIN", status=b"T")
             messages = reader.query("SELECT 1 / (val - val) FROM vis WHERE id = 1")
