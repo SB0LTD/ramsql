@@ -278,6 +278,134 @@ fn sleepMicroseconds(microseconds: u64) void {
     if (running_control) |control| control.until_poll = 0;
 }
 
+/// pg_stat_activity, pg_locks and the backend signal functions see every
+/// established PostgreSQL client of every database (ZPM activity registry,
+/// B12 wave 7). The engine calls these hooks while it executes a statement,
+/// so under the store lock.
+fn activityVisible(client: *const Client) bool {
+    if (client.state.load(.acquire) != 2 or client.protocol != .postgres or client.connection.id == 0) return false;
+    if (client.cancel_key.load(.acquire) == 0) return false;
+    if (cluster_options.database_cluster and client.database_binding == null) return false;
+    const session = &client.session.postgres;
+    if (!session.startup) return false;
+    if (session.authentication) |*auth| if (auth.state != .complete) return false;
+    return true;
+}
+
+fn activitySessions(_: *anyopaque, visit: Raw.ActivityVisit) Raw.SqlError!void {
+    for (clients, 0..) |*client, slot| {
+        if (!activityVisible(client)) continue;
+        var session: Raw.ActivitySession = .{};
+        client.connection.activitySession(&session);
+        // BackendKeyData pid = slot + 1 (also before the first statement).
+        session.pid = @intCast(slot + 1);
+        session.client_addr = client.peer_address[0..client.peer_address_len];
+        session.client_port = client.peer_port;
+        session.backend_start_us = client.backend_start_us;
+        // ZPM renders pg_stat_activity.query as one inline text cell, so a
+        // statement longer than -Dtext-bytes would fail the whole view
+        // (54000). Like a smaller track_activity_query_size, show its first
+        // -Dtext-bytes bytes, cut on a UTF-8 boundary.
+        session.query = clipQuery(session.query, config.text_bytes);
+        try visit.each(visit.context, &session);
+    }
+}
+
+/// pg_cancel_backend / pg_terminate_backend (the engine checked the
+/// caller's privileges). Delivery follows the CancelRequest path: a parked
+/// or running statement observes the cancel at its next checkpoint (57014).
+/// A terminate is applied by the target's own reactor before it serves the
+/// connection again: its transaction is rolled back, a reply its
+/// interrupted request produced is dropped and the session ends with FATAL
+/// 57P01, as PostgreSQL's does.
+fn activitySignal(_: *anyopaque, pid: i32, request: Raw.ActivitySignal) bool {
+    if (pid <= 0 or pid > clients.len) return false;
+    const slot: usize = @intCast(pid - 1);
+    const target = &clients[slot];
+    if (!activityVisible(target)) return false;
+    const key = target.cancel_key.load(.acquire);
+    switch (request) {
+        .cancel => {
+            const own = if (parallel) store.interrupt_context == @as(?*anyopaque, @ptrCast(target)) else running_control == &target.connection.execution;
+            if (parallel) target.cancel_request.store(key, .release);
+            // This statement's own session (its thread holds the lane), or
+            // any session of the single reactor: set the flag now. Its own
+            // statement then fails at its next checkpoint (57014), as
+            // PostgreSQL's does.
+            if (own or !parallel) target.connection.requestCancel();
+            if (own) if (running_control) |control| {
+                control.until_poll = 0;
+            };
+        },
+        .terminate => {
+            target.terminate_request.store(key, .release);
+            // Interrupts a running parallel read; a parked statement is
+            // woken and then terminated before it runs again.
+            if (parallel) target.cancel_request.store(key, .release);
+        },
+    }
+    if (parallel) reactors[slot % reactor_count].signal.notify();
+    return true;
+}
+
+fn clipQuery(text: []const u8, limit: usize) []const u8 {
+    if (text.len <= limit) return text;
+    var end = limit;
+    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    return text[0..end];
+}
+
+fn activityRegistry() Raw.ActivityRegistry {
+    return .{ .ptr = @ptrCast(&clients), .sessions = &activitySessions, .signal = &activitySignal };
+}
+
+/// PostgreSQL's reply to pg_terminate_backend (ProcessInterrupts): FATAL
+/// 57P01 "terminating connection due to administrator command".
+fn adminTerminateError(output: []u8) error{BufferTooSmall}!usize {
+    const fields = "SFATAL\x00VFATAL\x00C57P01\x00Mterminating connection due to administrator command\x00\x00";
+    const total = 5 + fields.len;
+    if (output.len < total) return error.BufferTooSmall;
+    output[0] = 'E';
+    std.mem.writeInt(u32, output[1..5], @intCast(4 + fields.len), .big);
+    @memcpy(output[5..total], fields);
+    return total;
+}
+
+/// The connected peer's IPv4 address and port (pg_stat_activity
+/// client_addr / client_port). Listeners are IPv4; on failure both stay
+/// unknown (NULL).
+const WinPeer = struct {
+    extern "ws2_32" fn getpeername(socket: tcp.Socket, name: *anyopaque, length: *c_int) callconv(.winapi) c_int;
+};
+fn notePeer(client: *Client) void {
+    const target = @import("builtin");
+    client.peer_address_len = 0;
+    client.peer_port = null;
+    var octets: [4]u8 = undefined;
+    var port_be: u16 = 0;
+    if (target.os.tag == .windows) {
+        var address: std.os.windows.ws2_32.sockaddr.in = .{ .port = 0, .addr = 0 };
+        var length: c_int = @sizeOf(@TypeOf(address));
+        if (WinPeer.getpeername(client.socket, @ptrCast(&address), &length) != 0 or address.family != std.os.windows.ws2_32.AF.INET) return;
+        octets = @bitCast(address.addr);
+        port_be = address.port;
+    } else if (target.os.tag == .linux) {
+        var address: std.os.linux.sockaddr.in = .{ .port = 0, .addr = 0 };
+        var length: std.os.linux.socklen_t = @sizeOf(@TypeOf(address));
+        if (std.os.linux.errno(std.os.linux.getpeername(client.socket, @ptrCast(&address), &length)) != .SUCCESS or address.family != std.os.linux.AF.INET) return;
+        octets = @bitCast(address.addr);
+        port_be = address.port;
+    } else if (target.os.tag == .macos) {
+        var address: std.c.sockaddr.in = .{ .port = 0, .addr = 0 };
+        var length: std.c.socklen_t = @sizeOf(@TypeOf(address));
+        if (std.c.getpeername(client.socket, @ptrCast(&address), &length) != 0 or address.family != std.c.AF.INET) return;
+        octets = @bitCast(address.addr);
+        port_be = address.port;
+    } else return;
+    const text = std.fmt.bufPrint(&client.peer_address, "{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] }) catch return;
+    client.peer_address_len = @intCast(text.len);
+    client.peer_port = std.mem.bigToNative(u16, port_be);
+}
 const PG = pg.SessionWithAdmission(DB, true);
 const MySQL = mysql.Session(DB);
 const TDS = tds.Session(DB);
@@ -322,6 +450,9 @@ const Client = struct {
     state: std.atomic.Value(u32) = .init(0),
     cancel_key: std.atomic.Value(u64) = .init(0),
     cancel_request: std.atomic.Value(u64) = .init(0),
+    /// pg_terminate_backend of this session: the cancel key it was aimed at
+    /// (0: none), so a request never spills into a reused slot.
+    terminate_request: std.atomic.Value(u64) = .init(0),
     socket: tcp.Socket = tcp.invalid_socket,
     connection: DB = .{ .store = &store, .id = 0 },
     /// The active member of `session`. Tag tests read this field: comparing
@@ -355,6 +486,11 @@ const Client = struct {
     /// High-water marks since the last page release (PERF-16).
     result_rows_high: usize = 0,
     output_high: usize = 0,
+    /// pg_stat_activity: peer address text, port and connection start.
+    peer_address: [15]u8 = undefined,
+    peer_address_len: u8 = 0,
+    peer_port: ?i32 = null,
+    backend_start_us: ?i64 = null,
 
     /// PostgreSQL sends NotificationResponse to an idle LISTEN session
     /// without waiting for its next query. A statement that commits NOTIFY
@@ -378,6 +514,7 @@ const Client = struct {
         const active = self.state.load(.acquire) == 2;
         if (active) lockStore();
         self.cancel_key.store(0, .release);
+        self.terminate_request.store(0, .release);
         if (active) self.connection.disconnect();
         if (self.database_binding) |binding| {
             cluster_registry.release(binding.lease) catch @panic("lost database lease");
@@ -454,6 +591,40 @@ const Client = struct {
             return;
         };
         self.output_len += written;
+    }
+
+    fn terminateRequested(self: *const Client) bool {
+        const requested = self.terminate_request.load(.acquire);
+        return requested != 0 and requested == self.cancel_key.load(.acquire);
+    }
+
+    /// pg_terminate_backend (activitySignal), applied by this client's
+    /// reactor between requests: the session's transaction is rolled back
+    /// and its locks released, output up to `keep` (whole replies of earlier
+    /// requests) stays queued, anything the interrupted request wrote after
+    /// it is dropped, and FATAL 57P01 ends the connection.
+    fn applyTerminate(self: *Client, keep: usize) void {
+        self.terminate_request.store(0, .release);
+        self.cancel_key.store(0, .release);
+        self.idle_transaction_deadline = null;
+        self.idle_transaction_after_flush_ms = 0;
+        self.closing = true;
+        self.blocked = false;
+        self.touched = monotonicClock();
+        lockStore();
+        self.connection.terminateTimedOut();
+        unlockStore();
+        self.output_len = @max(@min(keep, self.output_len), self.output_sent);
+        if (self.output_sent != 0) {
+            const unsent = self.output[self.output_sent..self.output_len];
+            std.mem.copyForwards(u8, self.output, unsent);
+            self.output_len = unsent.len;
+            self.output_sent = 0;
+        }
+        self.output_len += adminTerminateError(self.output[self.output_len..]) catch {
+            self.close();
+            return;
+        };
     }
 
     fn queuedSimpleQuery(self: *const Client) bool {
@@ -773,7 +944,10 @@ const Client = struct {
         if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
-        if (try self.dispatchRead(true)) try self.flush();
+        if (try self.dispatchRead(true)) {
+            if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
+            try self.flush();
+        }
     }
 
     /// Dispatches at most 32 buffered packets, then flushes. Returns true
@@ -786,6 +960,7 @@ const Client = struct {
                 return self.socket != tcp.invalid_socket and transport.more and !transport.needsWrite();
             }
         }
+        if (!self.closing and self.terminateRequested()) self.applyTerminate(self.output_len);
         var frames: usize = 0;
         while (frames < 32) : (frames += 1) {
             if (self.sessionDeadline() != null) self.expireSessionTimeout(monotonicClock());
@@ -796,6 +971,10 @@ const Client = struct {
                 self.close();
                 return false;
             };
+            if (!self.closing and self.terminateRequested()) {
+                self.applyTerminate(previous_output);
+                break;
+            }
             self.noteUsage();
             if (self.blocked or (before == self.input_len and previous_output == self.output_len) or self.closing) break;
         }
@@ -1397,7 +1576,10 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.state.store(1, .release);
     client.cancel_key.store(0, .release);
     client.cancel_request.store(0, .release);
+    client.terminate_request.store(0, .release);
     client.socket = socket;
+    notePeer(client);
+    client.backend_start_us = wallClock();
     client.result_region = .{};
     client.output_region = .{};
     client.startup_region = .{};
@@ -2390,6 +2572,8 @@ fn configureStore(target: *Store, options: Options) void {
     } else {
         target.database.setDatabaseCatalog(.{ .capacity = 1, .row = &standaloneDatabaseCatalogRow, .use_session_database_name = true });
     }
+    // pg_stat_activity and the backend signal functions see every client.
+    target.database.activity_registry = activityRegistry();
 }
 
 fn readCredentialFile(path: []const u8, buffer: []u8) ![]u8 {
@@ -2629,6 +2813,8 @@ pub fn run(requested: Options) !void {
         timeout = overflowTimeout(poll_now, timeout);
         for (clients[0..options.max_clients]) |*client| {
             if (client.socket == tcp.invalid_socket) continue;
+            // pg_terminate_backend of a client this loop already passed.
+            if (!client.closing and client.terminateRequested()) timeout = 0;
             if (client.sessionDeadline()) |due| timeout = deadlinePollMs(poll_now, due, timeout);
             if (!client.blocked) continue;
             if (client.connection.wakeReady()) {

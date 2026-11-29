@@ -863,6 +863,48 @@ def startup_key(messages):
     return keys[0]
 
 
+def notices(messages):
+    return [body for tag, body in messages if tag == b"N"]
+
+
+def expect_terminated(pg):
+    """FATAL 57P01 as PostgreSQL's pg_terminate_backend sends it, then EOF."""
+    messages = []
+    try:
+        while True:
+            messages.append(pg.message())
+    except (EOFError, ConnectionResetError, ConnectionAbortedError):
+        pass
+    found = errors(messages)
+    check(len(found) == 1 and found[0]["C"] == "57P01" and found[0]["S"] == "FATAL" and
+          found[0]["M"] == "terminating connection due to administrator command", f"expected FATAL 57P01, got {messages!r}")
+    check(not rows(messages) and all(tag != b"Z" for tag, _ in messages), f"terminated session replied: {messages!r}")
+
+
+def wait_rows(pg, sql, expected, status=b"I", timeout=3):
+    deadline = time.monotonic() + timeout
+    while True:
+        observed = rows(pg.ok(sql, status=status))
+        if observed == expected or time.monotonic() >= deadline:
+            check(observed == expected, f"{sql!r}: got {observed!r}, expected {expected!r}")
+            return
+        time.sleep(0.02)
+
+
+def test_activity_and_signals(binary):
+    """pg_stat_activity, pg_cancel_backend and pg_terminate_backend through the
+    server's activity registry (ZPM B12 wave 7), as PostgreSQL 18.7 does them."""
+    with Server(binary, max_clients=6) as server:
+        clients = []
+        try:
+            def open_client(name):
+                pg = PG(server.raw())
+                clients.append(pg)
+                pid = startup_key(pg.startup())[0]
+                pg.ok(f"SET application_name = '{name}'")
+                return pg, pid, pg.sock.getsockname()[1]
+
+
 def test_random_and_sleep(server):
     """Store.entropy and Store.sleep (ZPM functions lane)."""
     pg = PG(server.raw())
@@ -927,6 +969,8 @@ def main():
     test_temporal_read_routing(binary)
     cases += 1
     test_running_query_controls(binary)
+    cases += 1
+    test_activity_and_signals(binary)
     cases += 1
     if args.workers > 1:
         test_read_cache(binary)

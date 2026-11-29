@@ -41,6 +41,41 @@ is still open.
   it is in use. The pages are returned once the response is sent and nothing
   else holds the result storage.
 
+### Monitoring and backend signals
+
+- **pg_stat_activity** lists every established PostgreSQL client of the
+  server, across databases in cluster mode: pid (the BackendKeyData pid),
+  database, role, application_name, client_addr and client_port (the
+  loopback peer), backend_start, xact_start, query_start, state_change,
+  state, lock waits and the running or last statement: its first
+  `-Dtext-bytes` bytes (PostgreSQL keeps 1 KiB; ZPM renders the column as
+  one inline value). Reads served
+  on the parallel read lane do not update query, query_start or state.
+  pg_locks names the pid of each lock holder; pg_stat_database counts the
+  database's sessions. MySQL and TDS clients are not listed.
+- **pg_cancel_backend(pid)** delivers a cancel like a CancelRequest: a
+  statement parked on a lock, a parallel read or the caller's own statement
+  ends with 57014. **pg_terminate_backend(pid)** rolls back the session's
+  transaction, releases its locks and closes it with FATAL 57P01
+  ("terminating connection due to administrator command"); a reply the
+  interrupted request had not sent is dropped. An unknown pid returns false
+  with a WARNING. Superuser, role membership and pg_signal_backend rules are
+  PostgreSQL's.
+- **One exclusive SQL lane.** Both functions run as statements on the
+  exclusive lane, so they wait for a statement that holds it: they cannot
+  interrupt another session's running `pg_sleep`, long scan or routine
+  loop in the exclusive lane, nor a long read on the parallel lane, which
+  holds the data gate the lane needs. Use the protocol CancelRequest
+  (libpq `PQcancel`, psycopg `cancel()`), `statement_timeout` or
+  `--max-query-work` for those; they are delivered while the statement
+  runs. `pg_sleep` sleeps in steps of at most 10 ms and checks for
+  cancellation and `statement_timeout` after each step, so both stop it
+  within about 10 ms; a sleeping statement holds the lane, as any
+  statement does.
+- **Random values.** gen_random_uuid, uuidv7, pgcrypto's gen_random_bytes
+  and gen_salt, and random()'s first seed read the operating system's
+  CSPRNG (getrandom on Linux, BCryptGenRandom on Windows).
+
 PostgreSQL simple Query messages can carry multiple supported SQL commands.
 The server checks the entire frame before running its first command and
 streams one command's response at a time. Implicit segments commit at the end
