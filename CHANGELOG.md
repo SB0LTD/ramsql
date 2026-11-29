@@ -6,6 +6,15 @@ later binary.
 
 ## Unreleased
 
+- Qualify the merged ZPM wave through `fc47291b` together with bounded
+  PostgreSQL direct-projection streaming. The candidate preserves MVCC snapshots
+  across owned result batches and portal suspension, and releases held resources
+  on cancellation/timeout even when a client stops reading. Add real libpq and
+  socket tests with three result rows/four workspace rows to native CI. Original
+  JDBC fetch-all through 1M and all 24 size checks pass locally with one and four
+  workers at unchanged benchmark budgets. PG16/18 stock archives and hosted
+  performance qualification are pending; this is not a release or speed claim.
+
 - Deparse view/materialized-view `_RETURN` rules in pure Sig ZPM,
   reusing real view definitions and caller-owned wide output. Stock PG16/18
   deparsed-action checks and archive round trips pass both directions. The full

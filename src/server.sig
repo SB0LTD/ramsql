@@ -324,9 +324,22 @@ const Client = struct {
         // timeout delivery until input or a parked COPY row resumes.
         const transaction = if (self.session.postgres.waitingForCopyInput()) null else self.connection.transactionDeadline();
         // A simple Query still running against socket backpressure is active.
-        if (self.session.postgres.continuingSimpleQuery()) return transaction;
+        if (self.session.postgres.continuingResponse()) {
+            const statement = self.connection.resultStreamDeadline() orelse return transaction;
+            return if (transaction) |at| @min(at, statement) else statement;
+        }
         const idle = self.idle_transaction_deadline orelse return transaction;
         return if (transaction) |at| @min(at, idle) else idle;
+    }
+
+    fn pollResultStream(self: *Client, now: i64) void {
+        if (self.protocol != .postgres or !self.connection.resultStreamActive() or
+            !self.session.postgres.continuingResponse()) return;
+        lockStore();
+        defer unlockStore();
+        self.connection.store.now_ns = now;
+        if (parallel) self.connection.store.interrupt_context = self;
+        self.connection.pollResultStream();
     }
 
     fn expireSessionTimeout(self: *Client, now: i64) void {
@@ -499,6 +512,9 @@ const Client = struct {
             error.QueryCanceled,error.QueryWorkLimit=>{prepared=false;},
             else=>return false,
         };
+        // Responses spanning socket drains need a transaction-owned snapshot.
+        // Detached contexts are borrowed only for the current codec call.
+        if (prepared and context.requiresResultStreaming(session.result.rows.len)) return false;
         // Dynamic named-zone resolution retains the existing serialized cache
         // ownership. Typed temporal values use the immutable session zone.
         if(source!=null and prepared and !prepared_primary_key and context.needsZoneResolver()) return false;
@@ -528,7 +544,7 @@ const Client = struct {
 
     fn armIdleTimeoutAfterFlush(self: *Client) void {
         if (self.closing or self.idle_transaction_after_flush_ms == 0 or
-            (self.protocol == .postgres and self.session.postgres.continuingSimpleQuery())) return;
+            (self.protocol == .postgres and self.session.postgres.continuingResponse())) return;
         self.idle_transaction_deadline = monotonicClock() +|
             (@as(i64, self.idle_transaction_after_flush_ms) * 1000000);
         self.idle_transaction_after_flush_ms = 0;
@@ -666,7 +682,7 @@ const Client = struct {
                 if (transport.more and self.input_len < self.input.len) return true;
             }
         }
-        const continuing_query = self.protocol == .postgres and self.session.postgres.continuingSimpleQuery();
+        const continuing_query = self.protocol == .postgres and self.session.postgres.continuingResponse();
         const more_input = (frames == 32 or continuing_query) and self.input_len != 0;
         return !self.blocked and self.output_len == 0 and (more_input or self.queuedSimpleQuery());
     }
@@ -1261,6 +1277,7 @@ const Reactor = struct {
             while (slot < clients.len) : (slot += reactor_count) {
                 const client = &clients[slot];
                 if (!client.activeAfterService()) continue;
+                client.pollResultStream(now);
                 client.expireSessionTimeout(now);
                 if (!client.activeAfterService()) continue;
                 if (client.blocked) client.touched = now;
@@ -2169,6 +2186,7 @@ pub fn run(requested: Options) !void {
         }
         for (clients[0..options.max_clients], 0..) |*client, index| {
             if (client.socket == tcp.invalid_socket) continue;
+            client.pollResultStream(now);
             client.expireSessionTimeout(now);
             if (client.socket == tcp.invalid_socket) continue;
             // The idle timeout does not apply while a statement waits.

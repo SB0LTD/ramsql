@@ -11,7 +11,7 @@ query planner, RSS forecast or admission guarantee for every SQL statement.
 | --- | ---: | --- |
 | Stored rows per table | 4,096 | `--rows`, or per-slot `--table-rows n,n,...` |
 | Versions per table | 8,192 | `--versions` or `--table-versions n,n,...`; must exceed that slot's rows |
-| Returned rows per statement | 8,192 | Runtime `--result-rows`; separately page-backed per accepted client |
+| Result buffer rows | 8,192 | Runtime `--result-rows`; separately page-backed per accepted client. Eligible PostgreSQL direct projections reuse this buffer in batches in the development streaming candidate; other statements retain a materialized result limit. |
 | Query workspace rows | 4,096 | Runtime `--work-rows`; shared execution scratch, not disk-spilled or embedded in executable |
 | Tables | 32 in hosted packages, 8 in a default source build | Build `-Dtables` (SQL catalog maximum 255) |
 | Stored columns per table | 9 in hosted packages, 8 in a default source build | Build `-Dcolumns` (maximum 255) |
@@ -40,6 +40,14 @@ query planner, RSS forecast or admission guarantee for every SQL statement.
 explicitly; the result default is independent. Hosted `--rows` changes stored rows only.
 Other SQL Config fields can be selected by embedded callers; editing a library
 Config is not a runtime tuning mechanism for a published server binary.
+
+The development streaming path covers simple direct column projections from one
+physical table, including text/binary extended Execute and Simple Query batches.
+It retains a statement snapshot until completion or abandonment, with one scan
+per connection. Sorts, joins, filters, expression projections and SQL cursors do
+not gain resumable results through this path. Current candidate qualification is
+tracked in ZPM `docs/SQL_RESULT_STREAMING.md`; historical releases keep their
+original behavior.
 
 `native_workers_available` reports the exact binary's native thread support.
 Release builds use pinned Sig 0.6.5 build support to honor explicit no-libc

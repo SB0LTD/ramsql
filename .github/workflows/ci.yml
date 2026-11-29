@@ -150,6 +150,20 @@ jobs:
       - name: Test SCRAM authentication with independent clients
         run: python tools/test_auth.py
 
+      - name: Test bounded PostgreSQL results, snapshots and stalled readers
+        run: |
+          $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
+          [int[]]$workers = if ($env:RUNNER_OS -eq 'macOS') { @(1) } else { @(1, 4) }
+          python tools/test_result_streaming.py --binary $binary --report sig-out/result-streaming.json --workers @workers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload bounded PostgreSQL result qualification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-streaming-${{ matrix.os }}
+          path: sig-out/result-streaming.json
+
       - name: Test PostgreSQL TLS with stock clients and multiple workers
         if: runner.os == 'Linux'
         shell: bash

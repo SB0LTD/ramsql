@@ -272,19 +272,43 @@ high-cardinality groups retain their existing bounded paths; physical SQL storag
 is still inline. Neither this test nor the packed-column tests demonstrate a
 100M-row SQL server or a PostgreSQL/IRDB win.
 
+## Bounded PostgreSQL fetch-all results in development
+
+The current development candidate streams direct column projections from a
+physical table through bounded result batches, including PostgreSQL Simple Query
+and extended text/binary Execute. It pins the statement snapshot while the
+response drains, so concurrent writes cannot change the remaining rows. Limited
+Execute can suspend and resume; cancellation, timeout, Close and disconnect
+release the snapshot, including a client that stops reading.
+
+This targets the original dbMeter fetch-all failures at 10K, 100K and 1M without
+rewriting SQL or enlarging the benchmark's workspace/result budgets. All six
+original JDBC fetch-all sizes through 1M and the original 24 size checks pass
+locally with one and four workers; fresh hosted qualification is pending. See
+the [candidate evidence](benchmarks/dbmeter-wave7-20261129/REPORT.md). The previously
+published preview does not contain this change. Run
+`python tools/test_result_streaming.py --binary /path/to/ramsql
+--workers 1 4 --report result-streaming.json` for stock libpq and live socket
+correctness checks with a three-row result buffer and four-row workspace.
+
+Sorts, joins, DISTINCT, aggregates, filtered/expression projections, SQL cursors
+and MySQL/TDS retain their existing execution paths and budgets. Only one
+streaming database scan is active per connection.
+
 ## Inspect capacity before loading
 
 Allocator-free means explicit owned storage, not unlimited RAM. **Stored rows
 are not permanently limited to 512:** hosted `--rows`/`--versions` bind larger
 OS page buffers; checked benchmarks store one million rows. The stock binary
-defaults to **4,096 stored rows/table, 8,192 returned rows/statement, 4,096 workspace
+defaults to **4,096 stored rows/table, an 8,192-row result buffer, 4,096 workspace
 rows and 16 clients**. Hosted release archives support 32 tables, 9 stored columns
 per table and 200 bytes per text value. Use `--work-rows`, `--result-rows`
 and `--max-clients` (up to 60) without rebuilding. `--table-rows n,n,...` and
 `--table-versions n,n,...` assign independent budgets to table slots in creation
 order; supply one value for each compiled table slot. `--rows` is the uniform
 fallback. Text/schema/parser limits still require a build profile. There is no automatic
-disk spill or arbitrarily large result stream.
+disk spill. Eligible development PostgreSQL projections reuse their result
+buffer for successive batches; other queries still materialize bounded results.
 
 ```sh
 ./ramsql --capabilities --work-rows 8192 --result-rows 4096 --max-clients 32
