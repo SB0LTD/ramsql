@@ -53,6 +53,20 @@ is still open.
   counters (one JSON line on stderr when it becomes idle);
   `tools/test_pk_path.py` uses them to keep a prepared primary-key request at
   exactly one receive and one send.
+- **Huge pages (Linux).** The store's backing region (and any other region
+  of 64 MiB or more whose budget charge covers it) starts on a 2 MiB
+  boundary and is advised `MADV_HUGEPAGE`, so under the usual distribution
+  THP mode (`/sys/kernel/mm/transparent_hugepage/enabled` = `madvise`) the
+  kernel backs it with 2 MiB pages without any privilege. Random point reads
+  over a multi-gigabyte store then take far fewer TLB misses. The alignment
+  slack is unmapped at once: the region keeps exactly its reserved length
+  and its resident memory never exceeds its budget charge, but each touched
+  2 MiB extent becomes resident as a whole. With THP `never` the advice does
+  nothing; with `defrag` = `madvise` a first touch may compact memory.
+  Lazily charged regions (client results, worker scratch) keep 4 KiB pages.
+  `--no-huge-pages` keeps the store on 4 KiB pages. Windows and macOS have no
+  unprivileged equivalent and are unchanged. `grep AnonHugePages
+  /proc/<pid>/smaps_rollup` shows how much of the store is backed.
 - **Pre-startup connections.** Connections that have not sent a startup packet
   wait in a bounded queue. A silent connection older than 50 ms is replaced
   when the queue is full. While nothing can be replaced, new connections wait in

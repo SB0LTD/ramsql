@@ -72,6 +72,9 @@ pub const Options = struct {
     /// Print each reactor's socket/request counters (one JSON line on
     /// stderr) whenever it becomes idle (diagnostics and contracts).
     reactor_stats: bool = false,
+    /// Linux: back large fully charged regions (the store) with transparent
+    /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
+    huge_pages: bool = true,
     /// Execution checkpoints per statement; zero disables the work limit.
     max_query_work: u64 = 0,
     /// Caller-selected budget for shared PostgreSQL read results.
@@ -3041,6 +3044,7 @@ fn loadAuthentication(options: Options) !void {
 }
 
 pub fn run(requested: Options) !void {
+    pages.transparent_huge_pages = requested.huge_pages;
     resetGlobals();
     var options = requested;
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
