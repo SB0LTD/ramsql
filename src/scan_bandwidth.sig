@@ -63,7 +63,6 @@ pub fn main() !void {
             if (sum != expected) return error.BandwidthSumMismatch;
             best = @min(best, elapsed);
         }
-        const gbps = @as(f64, @floatFromInt(total_bytes)) / @as(f64, @floatFromInt(best));
-        try write(try sig.fmt.bufPrint(&buffer, "{{\"probe\":\"sequential_read\",\"bytes\":{d},\"threads\":{d},\"best_ns\":{d},\"gb_per_s\":{d:.2}}}\n", .{ total_bytes, count, best, gbps }));
+        try write(try sig.fmt.bufPrint(&buffer, "{{\"probe\":\"sequential_read\",\"bytes\":{d},\"threads\":{d},\"best_ns\":{d},\"mb_per_s\":{d}}}\n", .{ total_bytes, count, best, total_bytes * 1000 / best }));
     }
 }
