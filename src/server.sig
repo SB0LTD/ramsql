@@ -474,7 +474,7 @@ const Client = struct {
     /// (0: none), so a request never spills into a reused slot.
     terminate_request: std.atomic.Value(u64) = .init(0),
     socket: tcp.Socket = tcp.invalid_socket,
-    connection: DB = .{ .store = &store, .id = 0 },
+    connection: DB = .{ .store = store, .id = 0 },
     /// The active member of `session`. Tag tests read this field: comparing
     /// the union by value (`session == .postgres`) copies the whole
     /// ~1.1 MiB session into the frame in Debug builds, which overflowed
@@ -1066,12 +1066,17 @@ const Client = struct {
         }
     }
 };
-// The store, its persistence and the pre-startup queue start in .bss and get
-// their defaults at startup (resetGlobals, ZPM mem_init): `.{}` would embed
-// each type's default image in the executable (test_reviewer_runtime), and
-// a zero fill would make all of the store resident at once.
-var store: Store = undefined;
-var persistence: Persistence = undefined;
+// The store, its persistence and the pre-startup queue live in all-zero
+// backing (.bss in every build mode; `undefined` would be 0xaa bytes in
+// Debug) and get their defaults at startup (resetGlobals, ZPM mem_init):
+// `.{}` would embed each type's default image in the executable
+// (test_reviewer_runtime), and a zero fill would make all of the store
+// resident at once.
+var store_memory: [@sizeOf(Store)]u8 align(@alignOf(Store)) = @splat(0);
+var persistence_memory: [@sizeOf(Persistence)]u8 align(@alignOf(Persistence)) = @splat(0);
+var overflow_memory: [@sizeOf([capacity + 4]OverflowCancel)]u8 align(@alignOf(OverflowCancel)) = @splat(0);
+const store: *Store = @ptrCast(&store_memory);
+const persistence: *Persistence = @ptrCast(&persistence_memory);
 var globals_fresh = true;
 
 /// Defaults of the large globals, without a default image. The first call
@@ -1080,12 +1085,12 @@ var globals_fresh = true;
 fn resetGlobals() void {
     if (globals_fresh) {
         store.initFresh();
-        Store.mem_init.initFresh(Persistence, &persistence);
-        for (&overflow_cancels) |*pending| Store.mem_init.initFresh(OverflowCancel, pending);
+        Store.mem_init.initFresh(Persistence, persistence);
+        for (overflow_cancels) |*pending| Store.mem_init.initFresh(OverflowCancel, pending);
     } else {
         store.initInPlace();
-        Store.mem_init.initInPlace(Persistence, &persistence);
-        for (&overflow_cancels) |*pending| Store.mem_init.initInPlace(OverflowCancel, pending);
+        Store.mem_init.initInPlace(Persistence, persistence);
+        for (overflow_cancels) |*pending| Store.mem_init.initInPlace(OverflowCancel, pending);
     }
     globals_fresh = false;
 }
@@ -1497,8 +1502,8 @@ const OverflowCancel = struct {
         }
     }
 };
-// resetGlobals sets the defaults (.bss, not a 4 MiB initialized image).
-var overflow_cancels: [capacity + 4]OverflowCancel = undefined;
+// In overflow_memory; resetGlobals sets the defaults (no 4 MiB image).
+const overflow_cancels: *[capacity + 4]OverflowCancel = @ptrCast(&overflow_memory);
 /// A pre-startup socket that has sent nothing for this long may be replaced
 /// by a new connection when the queue is full (RB-22). Clients send their
 /// SSLRequest or StartupMessage immediately, so silent sockets cannot crowd
@@ -1510,7 +1515,7 @@ const silent_admission_grace_ns: i64 = 50 * 1000000;
 /// silent socket past its grace when the queue is full.
 fn overflowSlot(now: i64, evict: bool) ?*OverflowCancel {
     var oldest: ?*OverflowCancel = null;
-    for (&overflow_cancels) |*pending| {
+    for (overflow_cancels) |*pending| {
         if (pending.socket == tcp.invalid_socket) return pending;
         if (pending.active or pending.output_len != 0 or now - pending.accepted < silent_admission_grace_ns) continue;
         if (oldest == null or pending.accepted < oldest.?.accepted) oldest = pending;
@@ -1537,7 +1542,7 @@ fn queueOverflowCancel(socket: tcp.Socket) bool {
 /// negotiation round trip is served when its bytes arrive, not on the next tick.
 fn overflowWaitSet(sockets: []tcp.Socket, readable: []bool, writable: []bool) usize {
     var count: usize = 0;
-    for (&overflow_cancels) |*pending| {
+    for (overflow_cancels) |*pending| {
         if (pending.socket == tcp.invalid_socket or count == sockets.len) continue;
         sockets[count] = pending.socket;
         writable[count] = pending.output_sent < pending.output_len;
@@ -1550,7 +1555,7 @@ fn overflowWaitSet(sockets: []tcp.Socket, readable: []bool, writable: []bool) us
 /// Wait time bounded by the nearest pre-startup deadline or eviction grace.
 fn overflowTimeout(now: i64, ceiling: u32) u32 {
     var timeout = ceiling;
-    for (&overflow_cancels) |*pending| {
+    for (overflow_cancels) |*pending| {
         if (pending.socket == tcp.invalid_socket) continue;
         timeout = deadlinePollMs(now, pending.deadline, timeout);
         if (!pending.active) timeout = deadlinePollMs(now, pending.accepted + silent_admission_grace_ns, timeout);
@@ -1559,7 +1564,7 @@ fn overflowTimeout(now: i64, ceiling: u32) u32 {
 }
 
 fn pollOverflowCancels(now: i64) void {
-    for (&overflow_cancels) |*pending| pending.poll(now);
+    for (overflow_cancels) |*pending| pending.poll(now);
 }
 
 /// Execution hook: bounded nonblocking control I/O, at most once per millisecond.
@@ -1676,7 +1681,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.idle_transaction_after_flush_ms = 0;
     client.output = &.{};
     client.blocked = false;
-    client.connection.initInPlace(&store, next_id);
+    client.connection.initInPlace(store, next_id);
     next_id +%= 1;
     if (next_id == 0) next_id = 1;
     // Each branch selects the union member, then initializes it in place:
@@ -2298,7 +2303,7 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
         break :blk try std.math.mul(u64, worker.rounded, options.workers);
     };
     const fixed = try machine_capacity.startupCharges(&.{
-        @sizeOf(Store), @sizeOf(Persistence), plan.transaction_bytes, @sizeOf(@TypeOf(overflow_cancels)),
+        @sizeOf(Store), @sizeOf(Persistence), plan.transaction_bytes, @sizeOf(@TypeOf(overflow_cancels.*)),
         @sizeOf(@TypeOf(reactors)), @sizeOf(@TypeOf(memory_slots)),
     }, 0);
     const live_regions = try std.math.add(u64, client_total, worker_total);
@@ -2432,7 +2437,7 @@ fn checkpointIdentity(options: Options) @import("persistence.sig").CheckpointIde
 
 fn openData(options: Options) !void {
     if (options.checkpoint_stem) |stem| {
-        _ = try persistence.initCheckpoint(stem, checkpointIdentity(options), &store, recovery_buffer);
+        _ = try persistence.initCheckpoint(stem, checkpointIdentity(options), store, recovery_buffer);
         checkpoint_every = options.checkpoint_every;
         last_checkpoint_attempt = persistence.sequence;
         dataNotice(stem, " (checkpoint generation opened)\n");
@@ -2440,7 +2445,7 @@ fn openData(options: Options) !void {
     }
     var path_buffer: [4096]u8 = undefined;
     const data_path = absolutePath(options.data, &path_buffer);
-    if (persistence.initExisting(options.data, &store, recovery_buffer)) |recovery| {
+    if (persistence.initExisting(options.data, store, recovery_buffer)) |recovery| {
         // RB-17: a damaged final record (never flushed intact) was dropped.
         if (recovery.corrupt_tail) dataNotice(data_path, " (discarded a damaged final WAL record)\n");
         dataNotice(data_path, " (opened)\n");
@@ -2450,7 +2455,7 @@ fn openData(options: Options) !void {
             dataNotice(data_path, " does not exist; pass --create-data to create a new database\n");
             return error.DataFileMissing;
         }
-        _ = try persistence.init(options.data, &store, recovery_buffer);
+        _ = try persistence.init(options.data, store, recovery_buffer);
         dataNotice(data_path, " (created)\n");
     }
 }
@@ -2491,8 +2496,8 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: 
     const identity: @import("persistence.sig").DatabaseIdentity = .{ .cluster = cluster_catalog.identity orelse return error.InvalidDatabaseCatalog, .oid = oid };
     if (std.mem.eql(u8, name, primary_database)) {
         store.database_oid = oid;
-        _ = try persistence.initDatabase(path, &store, recovery_buffer, identity, create);
-        return &store;
+        _ = try persistence.initDatabase(path, store, recovery_buffer, identity, create);
+        return store;
     }
     const slot = &cluster_slots[id.index];
     const plan = try storagePlan(cluster_options);
@@ -2526,7 +2531,7 @@ fn createClusterDatabase(name: []const u8, template: ?*Persistence) !void {
     try cluster_catalog.reserve(oid);
     const opened = try clusterStoreOpen(id, oid, name, true, template);
     errdefer {
-        if (opened == &store) persistence.close() else cluster_slots[id.index].close();
+        if (opened == store) persistence.close() else cluster_slots[id.index].close();
     }
     try cluster_registry.stageStore(id, opened);
     try cluster_catalog.publish(oid, cluster_owner, name);
@@ -2677,7 +2682,7 @@ fn resolveDatabaseTemplate(name: []const u8, caller: ClusterRegistry.Id) !?*Pers
     const source = cluster_registry.lookup(name) orelse return error.DatabaseNotFound;
     const own_client: usize = @intFromBool(source.id.index == caller.index);
     if (source.clients > own_client) return error.DatabaseBusy;
-    const selected = if (std.mem.eql(u8, source.name, primary_database)) &persistence else
+    const selected = if (std.mem.eql(u8, source.name, primary_database)) persistence else
         &cluster_slots[source.id.index].database.?.persistence;
     if (selected.store.?.preparedCount() != 0) return error.DatabaseBusy;
     return selected;
@@ -2854,7 +2859,7 @@ pub fn run(requested: Options) !void {
     interrupt_max_clients = options.max_clients;
     zones.directory = options.timezone_dir;
     zones.in_use = &zoneInUse;
-    configureStore(&store, options);
+    configureStore(store, options);
     try loadAuthentication(options);
     var tls_memory: owned_pages.Region = .{};
     defer {
@@ -2921,7 +2926,7 @@ pub fn run(requested: Options) !void {
     }
     interrupt_listener = if (options.protocol == .postgres) listeners[0] else tcp.invalid_socket;
     defer interrupt_listener = tcp.invalid_socket;
-    defer for (&overflow_cancels) |*pending| pending.close();
+    defer for (overflow_cancels) |*pending| pending.close();
     for (listeners[0..count], protocols[0..count]) |listener, protocol| {
         var buffer: [128]u8 = undefined;
         const line = try sig.fmt.bufPrint(&buffer, "RAMSQL {s} 127.0.0.1:{d}\n", .{ @tagName(protocol), try tcp.localPort(listener) });
@@ -3042,7 +3047,7 @@ pub fn bootstrapCheckpoint(options: Options) !void {
     try workspace.reserve(&memory_ledger, plan.workspace_bytes);
     defer workspace.close() catch @panic("lost checkpoint workspace ownership");
     try store.database.bindWorkspaceMemory(workspace.memory.bytes, options.work_rows);
-    _ = try persistence.initExisting(options.data, &store, recovery_buffer);
+    _ = try persistence.initExisting(options.data, store, recovery_buffer);
     defer persistence.close();
     try persistence.bootstrapCheckpoint(options.checkpoint_stem.?, checkpointIdentity(options), recovery_buffer);
 }
@@ -3060,7 +3065,7 @@ pub fn backup(options: Options, target: []const u8) !void {
     defer workspace.close() catch @panic("lost backup workspace ownership");
     try store.database.bindWorkspaceMemory(workspace.memory.bytes, options.work_rows);
     store.prepared_limit = options.max_prepared_transactions;
-    _ = try persistence.initExisting(options.data, &store, recovery_buffer);
+    _ = try persistence.initExisting(options.data, store, recovery_buffer);
     defer persistence.close();
     try @import("backup.sig").create(&persistence.file, target, recovery_buffer);
 }

@@ -7,11 +7,14 @@ const io = sig.io;
 const fmt = sig.fmt;
 const process = sig.process;
 
-// .bss, given their defaults once by initDatabase (ZPM mem_init.initFresh:
-// only the non-zero parts): a `.{}` initializer would embed the database's
-// default image.
-var database: ram.DefaultDatabase = undefined;
-var result: ram.DefaultDatabase.Result = undefined;
+// All-zero backing (.bss in every build mode; `undefined` would be 0xaa
+// bytes in Debug), given defaults once by initDatabase (ZPM
+// mem_init.initFresh: only the non-zero parts): a `.{}` initializer would
+// embed the database's default image.
+var database_memory: [@sizeOf(ram.DefaultDatabase)]u8 align(@alignOf(ram.DefaultDatabase)) = @splat(0);
+var result_memory: [@sizeOf(ram.DefaultDatabase.Result)]u8 align(@alignOf(ram.DefaultDatabase.Result)) = @splat(0);
+const database: *ram.DefaultDatabase = @ptrCast(&database_memory);
+const result: *ram.DefaultDatabase.Result = @ptrCast(&result_memory);
 
 fn initDatabase() void {
     database.initFresh();
@@ -53,7 +56,7 @@ fn text(bytes: []const u8) !void {
 }
 
 fn execute(statement: []const u8) !void {
-    try database.execute(statement, &result);
+    try database.execute(statement, result);
     if (result.column_count == 0) {
         try write("OK ");
         try number(result.affected_rows);
