@@ -1001,15 +1001,12 @@ const Client = struct {
         } else {
             if(reader.context==null and monotonicClock()<reader.retry_at) return false;
             reader.provision() catch {reader.retry_at=monotonicClock()+1000000000;return false;};
-            // PERF-05 (not enabled): ZPM can run a read inside a READ COMMITTED
-            // block detached (shadow ACCESS SHARE), but BEGIN and COMMIT still
-            // take the exclusive lane, so each block would switch the gate
-            // writer -> reader -> writer. Measured at 16 clients: BEGIN;SELECT;
-            // COMMIT -10..14% (blocking) or -9% (try-lock), five reads per block
-            // +24% / -5%. Block reads stay serialized until BEGIN and COMMIT of
-            // read-only blocks leave the exclusive lane.
-            // Lazy transaction blocks (round 3) read here. A block that took
-            // a transaction slot keeps the serialized lane (PERF-05 above).
+            // Lazy transaction blocks (round 3) read here: their BEGIN and
+            // COMMIT are answered under the shared gate (dispatchLazyControl).
+            // A block that took a transaction slot keeps the serialized lane.
+            // PERF-05 measured reads of slotted blocks on this lane while
+            // BEGIN and COMMIT took the exclusive lane: each block switched
+            // the gate writer -> reader -> writer, -9..14% at 16 clients.
             if (self.connection.transactionStatus() != 'I' and !self.connection.lazyReadable()) return false;
             data_gate.lockRead();
         }
