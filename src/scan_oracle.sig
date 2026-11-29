@@ -114,7 +114,7 @@ fn loadFilter() !void {
     var text: [512]u8 = undefined;
     var low: usize = 1;
     while (low <= fact_rows) : (low += 10000) try exec(try sig.fmt.bufPrint(&text,
-        "INSERT INTO t_1000000 SELECT i, i % 10, (i * 7919) % 1000003, 'row-' || i FROM generate_series({d}, {d}) i", .{ low, @min(low + 9999, fact_rows) }));
+        "INSERT INTO t_1000000 SELECT i, i % 10, (i::bigint * 7919) % 1000003, 'row-' || i FROM generate_series({d}, {d}) i", .{ low, @min(low + 9999, fact_rows) }));
 }
 
 // ---- narrow columns ----------------------------------------------------------
@@ -341,8 +341,11 @@ fn checkRegionMonth() !void {
         const group = region * 24 + month;
         if (grid_rows[group] == 0) continue;
         const cells = result.rows[row].cells;
-        var name: [8]u8 = undefined;
-        const expected = try sig.fmt.bufPrint(&name, "{d}-{d:0>2}", .{ 2025 + month / 12, month % 12 + 1 });
+        var name: [7]u8 = "2025-01".*;
+        name[3] = @intCast('5' + month / 12);
+        name[5] = @intCast('0' + (month % 12 + 1) / 10);
+        name[6] = @intCast('0' + (month % 12 + 1) % 10);
+        const expected: []const u8 = &name;
         try same(std.mem.eql(u8, textOf(&cells[0]).?, regions[region - 1]) and std.mem.eql(u8, textOf(&cells[1]).?, expected));
         try same(integerOf(&cells[2]) == grid_rows[group] and integerOf(&cells[3]) == grid_a[group] and integerOf(&cells[4]) == grid_b[group]);
         row += 1;
@@ -475,14 +478,16 @@ fn checkFilter() !void {
 
 var repeat: usize = 5;
 
+/// Integers only (the runtime's formatter prints no floats): per-query
+/// nanoseconds, picoseconds per row, scan bytes per row in hundredths and the
+/// executor/oracle ratio in hundredths.
 fn report(name: []const u8, rows: usize, executor_ns: i64, executor_bytes: usize, oracle_ns: i64, oracle_bytes: usize) void {
-    const per_exec = @as(f64, @floatFromInt(executor_ns)) / @as(f64, @floatFromInt(rows * repeat));
-    const per_oracle = @as(f64, @floatFromInt(oracle_ns)) / @as(f64, @floatFromInt(rows * repeat));
-    print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ms\":{d:.3},\"executor_ns_per_row\":{d:.3},\"executor_scan_bytes_per_row\":{d:.2},\"oracle_ms\":{d:.3},\"oracle_ns_per_row\":{d:.3},\"oracle_bytes_per_row\":{d:.2},\"executor_over_oracle\":{d:.2},\"projected_maps\":{d},\"narrow_folds\":{d},\"checked\":true}}\n", .{
-        name, rows, @as(f64, @floatFromInt(executor_ns)) / 1e6 / @as(f64, @floatFromInt(repeat)), per_exec,
-        @as(f64, @floatFromInt(executor_bytes)) / @as(f64, @floatFromInt(rows)), @as(f64, @floatFromInt(oracle_ns)) / 1e6 / @as(f64, @floatFromInt(repeat)), per_oracle,
-        @as(f64, @floatFromInt(oracle_bytes)) / @as(f64, @floatFromInt(rows)), per_exec / per_oracle,
-        db.workspace.query.stream_stats.projected_maps, db.workspace.query.stream_stats.narrow_folds,
+    const per_query: u64 = @intCast(@divTrunc(executor_ns, @as(i64, @intCast(repeat))));
+    const oracle_query: u64 = @intCast(@divTrunc(oracle_ns, @as(i64, @intCast(repeat))));
+    print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"executor_scan_bytes_per_row_x100\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"oracle_bytes_per_row_x100\":{d},\"executor_over_oracle_x100\":{d},\"projected_maps\":{d},\"narrow_folds\":{d},\"top_rows\":{d},\"checked\":true}}\n", .{
+        name, rows, per_query, per_query * 1000 / rows, executor_bytes * 100 / rows, oracle_query, oracle_query * 1000 / rows,
+        oracle_bytes * 100, per_query * 100 / @max(oracle_query, 1),
+        db.workspace.query.stream_stats.projected_maps, db.workspace.query.stream_stats.narrow_folds, db.workspace.query.stream_stats.top_rows,
     });
 }
 
@@ -615,10 +620,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args_buffer: [4096]u8 = undefined;
     var args = sig.process.Argv_Iterator.init(init.args.vector, &args_buffer);
     _ = try args.next();
+    // The iterator reuses its buffer: decide the mode before the next argument.
     const mode = (try args.next()) orelse "subset";
-    if (try args.next()) |text| repeat = try sig.fmt.parseInt(usize, text, 10);
     const full = std.mem.eql(u8, mode, "full");
     const filtering = std.mem.eql(u8, mode, "filter");
+    if (try args.next()) |text| repeat = try sig.fmt.parseInt(usize, text, 10);
     const facts: usize = if (full) 5_000_000 else 1_000_000;
     var budgets: [16]DB.TableBudget = @splat(.{ .rows = 1, .versions = 2 });
     budgets[0] = .{ .rows = facts + 64, .versions = facts + 65536, .integral_row_words = if (filtering) 0 else 6 };
