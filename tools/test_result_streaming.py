@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import select
 import socket
 import struct
 import time
@@ -125,13 +126,30 @@ def stalled(endpoint, control, mode):
     wire = Wire(endpoint)
     try:
         if mode == "timeout":
-            assert not wire.query("SET statement_timeout=500")["errors"]
+            assert not wire.query("SET statement_timeout=1500")["errors"]
         # Change the receive budget after SYN negotiated window scaling. The
         # query is much larger than both socket buffers; don't read its output.
         wire.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
         wire.query("SELECT payload,payload,payload,payload,payload,payload,payload,payload FROM block_rows",
                    receive=False)
         wait_for(lambda: not lock_available(control), "Streaming query did not retain its table lock")
+        # Observe a full, stable receive window without consuming any bytes.
+        # Keep the SQL lock held until this observation: a completed query whose
+        # bytes merely remain in the kernel must not satisfy this check.
+        deadline = time.monotonic() + 5
+        previous, stable_since = 0, time.monotonic()
+        while True:
+            if time.monotonic() >= deadline:
+                raise AssertionError("No stable unread output window before " + mode)
+            if not select.select([wire.socket], [], [], 0.05)[0]:
+                continue
+            queued = len(wire.socket.recv(65536, socket.MSG_PEEK))
+            if queued != previous:
+                previous, stable_since = queued, time.monotonic()
+            elif queued >= 1024 and time.monotonic() - stable_since >= 0.2:
+                assert not lock_available(control), "Query ended before backpressure was observed"
+                break
+            time.sleep(0.01)
         if mode == "cancel":
             assert wire.key is not None
             with socket.create_connection((endpoint["host"], endpoint["port"]), timeout=5) as cancel:
@@ -145,6 +163,7 @@ def stalled(endpoint, control, mode):
             assert response["errors"] == ["57014"], response
             assert not response["commands"], response
             assert wire.query("SELECT 1")["rows"] == [["1"]]
+        return dict(mode=mode, unread_bytes=queued, stable_window=True, resources_released=True)
     finally:
         wire.close()
 
@@ -191,11 +210,10 @@ def run(binary, workers, count, caps):
                 assert not wire.query("COMMIT")["errors"]
             finally:
                 wire.close()
-            for mode in ("cancel", "timeout", "disconnect"):
-                stalled(endpoint, db, mode)
+            stalls = [stalled(endpoint, db, mode) for mode in ("cancel", "timeout", "disconnect")]
     return dict(workers=workers, rows=count, work_rows=4, result_rows=3,
                 text=True, binary=True, simple_batch=True, snapshot=True,
-                stalled_peer_cleanup=["cancel", "timeout", "disconnect"], passed=True)
+                stalled_peer_cleanup=stalls, passed=True)
 
 
 def main():

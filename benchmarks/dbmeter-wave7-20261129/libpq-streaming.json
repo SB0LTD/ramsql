@@ -12,9 +12,24 @@
       "simple_batch": true,
       "snapshot": true,
       "stalled_peer_cleanup": [
-        "cancel",
-        "timeout",
-        "disconnect"
+        {
+          "mode": "cancel",
+          "unread_bytes": 65024,
+          "stable_window": true,
+          "resources_released": true
+        },
+        {
+          "mode": "timeout",
+          "unread_bytes": 65024,
+          "stable_window": true,
+          "resources_released": true
+        },
+        {
+          "mode": "disconnect",
+          "unread_bytes": 65024,
+          "stable_window": true,
+          "resources_released": true
+        }
       ],
       "passed": true
     },
@@ -28,9 +43,24 @@
       "simple_batch": true,
       "snapshot": true,
       "stalled_peer_cleanup": [
-        "cancel",
-        "timeout",
-        "disconnect"
+        {
+          "mode": "cancel",
+          "unread_bytes": 65024,
+          "stable_window": true,
+          "resources_released": true
+        },
+        {
+          "mode": "timeout",
+          "unread_bytes": 65024,
+          "stable_window": true,
+          "resources_released": true
+        },
+        {
+          "mode": "disconnect",
+          "unread_bytes": 65024,
+          "stable_window": true,
+          "resources_released": true
+        }
       ],
       "passed": true
     }
