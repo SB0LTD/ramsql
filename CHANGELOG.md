@@ -6,6 +6,17 @@ later binary.
 
 ## Unreleased
 
+- Integrate ZPM wave 7 (B12 production readiness). gen_random_uuid, uuidv7
+  and pgcrypto read the OS CSPRNG; pg_sleep sleeps instead of spinning and
+  stops within 10 ms on cancel or statement_timeout. pg_stat_activity lists
+  every client of every database (peer address and port, backend start,
+  states, lock waits); pg_cancel_backend and pg_terminate_backend (FATAL
+  57P01) act on other sessions. Values longer than -Dtext-bytes go out of
+  line into a per-database value heap (--value-heap-bytes, --max-value-bytes,
+  --value-scratch-bytes; CAPACITY.md) and replay from the WAL. The large
+  types are initialised in place (ZPM mem_init): the executable maps 15 MB
+  instead of 73 MB, and a server starts at 7-8 MB resident.
+
 - Deparse view/materialized-view `_RETURN` rules in pure Sig ZPM,
   reusing real view definitions and caller-owned wide output. Stock PG16/18
   deparsed-action checks and archive round trips pass both directions. The full
