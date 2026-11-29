@@ -7,8 +7,19 @@ const io = sig.io;
 const fmt = sig.fmt;
 const process = sig.process;
 
-var database: ram.DefaultDatabase = .{};
-var result: ram.DefaultDatabase.Result = .{};
+// All-zero backing (.bss in every build mode; `undefined` would be 0xaa
+// bytes in Debug), given defaults once by initDatabase (ZPM
+// mem_init.initFresh: only the non-zero parts): a `.{}` initializer would
+// embed the database's default image.
+var database_memory: [@sizeOf(ram.DefaultDatabase)]u8 align(@alignOf(ram.DefaultDatabase)) = @splat(0);
+var result_memory: [@sizeOf(ram.DefaultDatabase.Result)]u8 align(@alignOf(ram.DefaultDatabase.Result)) = @splat(0);
+const database: *ram.DefaultDatabase = @ptrCast(&database_memory);
+const result: *ram.DefaultDatabase.Result = @ptrCast(&result_memory);
+
+fn initDatabase() void {
+    database.initFresh();
+    result.initFresh();
+}
 
 fn write(bytes: []const u8) !void {
     try io.File.stdout().writeStreamingAll(.{}, bytes);
@@ -45,7 +56,7 @@ fn text(bytes: []const u8) !void {
 }
 
 fn execute(statement: []const u8) !void {
-    try database.execute(statement, &result);
+    try database.execute(statement, result);
     if (result.column_count == 0) {
         try write("OK ");
         try number(result.affected_rows);
@@ -82,6 +93,7 @@ fn blank(line: []const u8) bool {
 }
 
 fn stdin() !bool {
+    initDatabase();
     var reader = io.File.stdin().reader(.{}, &.{});
     var input: [512]u8 = undefined;
     var line: [4096]u8 = undefined;
@@ -125,6 +137,7 @@ fn stdin() !bool {
 }
 
 fn demo() !void {
+    initDatabase();
     try execute("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN)");
     try execute("INSERT INTO projects VALUES (1, 'ramsql', TRUE)");
     try execute("INSERT INTO projects VALUES (2, 'sig', TRUE)");
@@ -170,6 +183,7 @@ fn run(init: std.process.Init.Minimal) !u8 {
     var mode: enum { serve, demo, input, help, version, capabilities, machine_capacity } = .serve;
     var explicit_mode = false;
     var has_server_options = false;
+    var work_rows_set = false;
     while (try args.next()) |arg| {
         if (same(arg, "--serve") or same(arg, "--demo") or same(arg, "--stdin") or same(arg, "--help") or same(arg, "--version") or same(arg, "--capabilities") or same(arg,"--machine-capacity")) {
             if (explicit_mode) return error.UnknownArgument;
@@ -203,8 +217,8 @@ fn run(init: std.process.Init.Minimal) !u8 {
             options.packed_hash_load_75 = true;
             has_server_options = true;
         } else {
-            const option: enum { protocol, port, mysql_port, mssql_port, max_clients, workers, idle_ms, max_query_work, max_prepared_transactions, storage_rows, storage_versions, large_object_pages, work_rows, result_rows, read_cache_bytes, table_rows, table_versions, table_integral_words, query_refs, data, verifier_file, credentials_file, tls_certificate, tls_key, auth_user, backup_to, timezone_dir, memory_budget, os_headroom, checkpoint_stem, checkpoint_id, checkpoint_every } =
-                if (same(arg, "--checkpoint-stem")) .checkpoint_stem else if (same(arg, "--checkpoint-id")) .checkpoint_id else if (same(arg, "--checkpoint-every")) .checkpoint_every else if(same(arg,"--memory-budget")) .memory_budget else if(same(arg,"--os-headroom")) .os_headroom else if (same(arg, "--workers")) .workers else if (same(arg, "--table-rows")) .table_rows else if (same(arg, "--table-versions")) .table_versions else if (same(arg, "--table-integral-words")) .table_integral_words else if (same(arg, "--query-refs")) .query_refs else if (same(arg, "--work-rows")) .work_rows else if (same(arg, "--result-rows")) .result_rows else if (same(arg, "--read-cache-bytes")) .read_cache_bytes else if (same(arg, "--rows")) .storage_rows else if (same(arg, "--versions")) .storage_versions else if (same(arg, "--large-object-pages")) .large_object_pages else if (same(arg, "--protocol")) .protocol else if (same(arg, "--port")) .port else if (same(arg, "--mysql-port")) .mysql_port else if (same(arg, "--mssql-port")) .mssql_port else if (same(arg, "--max-clients")) .max_clients else if (same(arg, "--max-query-work")) .max_query_work else if (same(arg, "--max-prepared-transactions")) .max_prepared_transactions else if (same(arg, "--idle-ms")) .idle_ms else if (same(arg, "--data")) .data else if (same(arg, "--auth-verifier-file")) .verifier_file else if (same(arg, "--auth-credentials-file")) .credentials_file else if (same(arg, "--tls-cert-der")) .tls_certificate else if (same(arg, "--tls-key-raw")) .tls_key else if (same(arg, "--auth-user")) .auth_user else if (same(arg, "--backup-to")) .backup_to else if (same(arg, "--timezone-dir")) .timezone_dir else return error.UnknownArgument;
+            const option: enum { protocol, port, mysql_port, mssql_port, max_clients, workers, idle_ms, max_query_work, max_prepared_transactions, storage_rows, storage_versions, large_object_pages, work_rows, result_rows, tx_writes, transaction_bytes, bulk_write_sets, cursor_rows, read_cache_bytes, table_rows, table_versions, table_integral_words, query_refs, data, verifier_file, credentials_file, tls_certificate, tls_key, auth_user, backup_to, timezone_dir, memory_budget, os_headroom, checkpoint_stem, checkpoint_id, checkpoint_every, value_heap_bytes, value_scratch_bytes, max_value_bytes } =
+                if (same(arg, "--value-heap-bytes")) .value_heap_bytes else if (same(arg, "--value-scratch-bytes")) .value_scratch_bytes else if (same(arg, "--max-value-bytes")) .max_value_bytes else if (same(arg, "--checkpoint-stem")) .checkpoint_stem else if (same(arg, "--checkpoint-id")) .checkpoint_id else if (same(arg, "--checkpoint-every")) .checkpoint_every else if(same(arg,"--memory-budget")) .memory_budget else if(same(arg,"--os-headroom")) .os_headroom else if (same(arg, "--workers")) .workers else if (same(arg, "--table-rows")) .table_rows else if (same(arg, "--table-versions")) .table_versions else if (same(arg, "--table-integral-words")) .table_integral_words else if (same(arg, "--query-refs")) .query_refs else if (same(arg, "--work-rows")) .work_rows else if (same(arg, "--tx-writes")) .tx_writes else if (same(arg, "--transaction-bytes")) .transaction_bytes else if (same(arg, "--bulk-write-sets")) .bulk_write_sets else if (same(arg, "--cursor-rows")) .cursor_rows else if (same(arg, "--result-rows")) .result_rows else if (same(arg, "--read-cache-bytes")) .read_cache_bytes else if (same(arg, "--rows")) .storage_rows else if (same(arg, "--versions")) .storage_versions else if (same(arg, "--large-object-pages")) .large_object_pages else if (same(arg, "--protocol")) .protocol else if (same(arg, "--port")) .port else if (same(arg, "--mysql-port")) .mysql_port else if (same(arg, "--mssql-port")) .mssql_port else if (same(arg, "--max-clients")) .max_clients else if (same(arg, "--max-query-work")) .max_query_work else if (same(arg, "--max-prepared-transactions")) .max_prepared_transactions else if (same(arg, "--idle-ms")) .idle_ms else if (same(arg, "--data")) .data else if (same(arg, "--auth-verifier-file")) .verifier_file else if (same(arg, "--auth-credentials-file")) .credentials_file else if (same(arg, "--tls-cert-der")) .tls_certificate else if (same(arg, "--tls-key-raw")) .tls_key else if (same(arg, "--auth-user")) .auth_user else if (same(arg, "--backup-to")) .backup_to else if (same(arg, "--timezone-dir")) .timezone_dir else return error.UnknownArgument;
             const value = try args.next() orelse return error.UnknownArgument;
             has_server_options = true;
             switch (option) {
@@ -285,7 +299,17 @@ fn run(init: std.process.Init.Minimal) !u8 {
                 .table_versions => options.table_versions = try budgets(value),
                 .table_integral_words => options.table_integral_words = try budgets(value),
                 .query_refs => options.query_refs = try fmt.parseInt(usize, value, 10),
-                .work_rows => options.work_rows = try fmt.parseInt(usize, value, 10),
+                .work_rows => {
+                    options.work_rows = try fmt.parseInt(usize, value, 10);
+                    work_rows_set = true;
+                },
+                .tx_writes => options.tx_writes = try fmt.parseInt(usize, value, 10),
+                .transaction_bytes => options.transaction_bytes = try fmt.parseInt(usize, value, 10),
+                .value_heap_bytes => options.value_heap_bytes = try fmt.parseInt(usize, value, 10),
+                .value_scratch_bytes => options.value_scratch_bytes = try fmt.parseInt(usize, value, 10),
+                .max_value_bytes => options.max_value_bytes = try fmt.parseInt(usize, value, 10),
+                .bulk_write_sets => options.bulk_write_sets = try fmt.parseInt(usize, value, 10),
+                .cursor_rows => options.cursor_rows = try fmt.parseInt(usize, value, 10),
                 .result_rows => options.result_rows = try fmt.parseInt(usize, value, 10),
                 .read_cache_bytes => options.read_cache_bytes = try fmt.parseInt(usize, value, 10),
                 .max_query_work => options.max_query_work = try fmt.parseInt(u64, value, 10),
@@ -295,6 +319,17 @@ fn run(init: std.process.Init.Minimal) !u8 {
         }
     }
     if (has_server_options and mode != .serve and mode != .capabilities and mode != .machine_capacity) return error.UnknownArgument;
+    // The query workspace follows the largest table (capacity lane, LIM-13):
+    // a table it cannot hold cannot be fully sorted, grouped, deduplicated,
+    // windowed or materialized. --work-rows still sets it explicitly.
+    if (!work_rows_set) {
+        var largest = options.storage_rows;
+        if (options.table_rows) |values| {
+            largest = 0;
+            for (values) |rows| largest = @max(largest, rows);
+        }
+        options.work_rows = @max(options.work_rows, @min(largest, server.default_ceiling));
+    }
     if (options.database_cluster and mode != .serve) return error.InvalidServerOptions;
     if (checkpoint_bootstrap) {
         if (mode != .serve or !data_set or backup_target != null) return error.InvalidServerOptions;
@@ -310,7 +345,7 @@ fn run(init: std.process.Init.Minimal) !u8 {
         return 0;
     }
     switch (mode) {
-        .help => try write("ramsql beta (controlled testing; not production)\nUsage: ramsql [--serve|--demo|--stdin|--version|--capabilities|--machine-capacity|--help]\nServer: --protocol postgres|mysql|mssql --port N --mysql-port N --mssql-port N\n        --max-clients N --workers auto|N (automatic PostgreSQL read workers by default) --idle-ms N --max-query-work N (0: unlimited); default loopback PostgreSQL:5432\nMachine: --machine-capacity (JSON native resources and byte plan; opens no database/listeners)\n         --memory-budget BYTES --os-headroom BYTES (also apply to server region admission)\nRead cache: --read-cache-bytes BYTES (opt-in for parallel PostgreSQL autocommit read results)\nInspect: --capabilities (JSON; accepts runtime capacity options; opens no files/listeners)\nCapacity: --rows N --versions N --work-rows N --result-rows N (independent runtime budgets)\n          --large-object-pages N (opt-in sparse PostgreSQL page capacity)\n          --table-rows n,n,... --table-versions n,n,... (one budget per table slot)\n          --table-integral-words n,n,... (experimental build, 0 selects dense storage)\n          --typed-bank-memory-profile [--query-refs N] (typed slots omit optional scan/hash regions)\n          --packed-hash-load-75 (opt-in for typed-bank row and key hashes)\nPrepared transactions: --max-prepared-transactions N (PostgreSQL durable mode; default 0)\nStorage: --data WAL_PATH (default ramsql.wal; must exist) | --memory\n         --create-data (first start: create a missing WAL; without it a missing WAL fails startup)\n         --database-cluster (durable PostgreSQL, one reactor, four databases)\nBackup: --data EXISTING_WAL --backup-to NEW_PATH (offline)\nCheckpoint: --data EXISTING_WAL --bootstrap-checkpoint --checkpoint-stem STEM --checkpoint-id HEX32\n            --checkpoint-stem STEM --checkpoint-id HEX32 [--checkpoint-every COMMITS]\nAuth: --auth-user USER --auth-verifier-file PATH (PostgreSQL SCRAM verifier)\n      --auth-catalog-role binds USER to an eligible role in an existing durable database\n      --auth-credentials-file PATH authenticates multiple catalog roles in an existing durable database\nTLS: --tls-cert-der PATH --tls-key-raw PATH (authenticated PostgreSQL, auto uses one worker)\nTime zones: --timezone-dir ZONEINFO_DIR (default /usr/share/zoneinfo on Linux/macOS)\n      --insecure-local explicitly enables unauthenticated loopback testing\n--stdin: one SQL statement per line. --demo: run the example and exit.\n"),
+        .help => try write("ramsql beta (controlled testing; not production)\nUsage: ramsql [--serve|--demo|--stdin|--version|--capabilities|--machine-capacity|--help]\nServer: --protocol postgres|mysql|mssql --port N --mysql-port N --mssql-port N\n        --max-clients N --workers auto|N (automatic PostgreSQL read workers by default) --idle-ms N --max-query-work N (0: unlimited); default loopback PostgreSQL:5432\nMachine: --machine-capacity (JSON native resources and byte plan; opens no database/listeners)\n         --memory-budget BYTES --os-headroom BYTES (also apply to server region admission)\nRead cache: --read-cache-bytes BYTES (opt-in for parallel PostgreSQL autocommit read results)\nInspect: --capabilities (JSON; accepts runtime capacity options; opens no files/listeners)\nCapacity: --rows N --versions N --work-rows N --result-rows N (--work-rows defaults to the largest table's rows)\n          --tx-writes N --bulk-write-sets N --transaction-bytes BYTES (largest transaction; defaults follow --versions)\n          --cursor-rows N (shared cursor rows; defaults to 2 x --result-rows)\n          --value-heap-bytes BYTES --value-scratch-bytes BYTES --max-value-bytes BYTES (values longer than -Dtext-bytes; a 0 heap keeps them at -Dtext-bytes)\n          --large-object-pages N (opt-in sparse PostgreSQL page capacity)\n          --table-rows n,n,... --table-versions n,n,... (one budget per table slot)\n          --table-integral-words n,n,... (experimental build, 0 selects dense storage)\n          --typed-bank-memory-profile [--query-refs N] (typed slots omit optional scan/hash regions)\n          --packed-hash-load-75 (opt-in for typed-bank row and key hashes)\nPrepared transactions: --max-prepared-transactions N (PostgreSQL durable mode; default 0)\nStorage: --data WAL_PATH (default ramsql.wal; must exist) | --memory\n         --create-data (first start: create a missing WAL; without it a missing WAL fails startup)\n         --database-cluster (durable PostgreSQL, one reactor, four databases)\nBackup: --data EXISTING_WAL --backup-to NEW_PATH (offline)\nCheckpoint: --data EXISTING_WAL --bootstrap-checkpoint --checkpoint-stem STEM --checkpoint-id HEX32\n            --checkpoint-stem STEM --checkpoint-id HEX32 [--checkpoint-every COMMITS]\nAuth: --auth-user USER --auth-verifier-file PATH (PostgreSQL SCRAM verifier)\n      --auth-catalog-role binds USER to an eligible role in an existing durable database\n      --auth-credentials-file PATH authenticates multiple catalog roles in an existing durable database\nTLS: --tls-cert-der PATH --tls-key-raw PATH (authenticated PostgreSQL, auto uses one worker)\nTime zones: --timezone-dir ZONEINFO_DIR (default /usr/share/zoneinfo on Linux/macOS)\n      --insecure-local explicitly enables unauthenticated loopback testing\n--stdin: one SQL statement per line. --demo: run the example and exit.\n"),
         .version => try write("ramsql " ++ ram.version ++ "\n"),
         .capabilities => try server.describe(options),
         .machine_capacity => try server.describeMachine(options),

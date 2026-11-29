@@ -283,8 +283,10 @@ per table and 200 bytes per text value. Use `--work-rows`, `--result-rows`
 and `--max-clients` (up to 60) without rebuilding. `--table-rows n,n,...` and
 `--table-versions n,n,...` assign independent budgets to table slots in creation
 order; supply one value for each compiled table slot. `--rows` is the uniform
-fallback. Text/schema/parser limits still require a build profile. There is no automatic
-disk spill or arbitrarily large result stream.
+fallback. `--work-rows` follows the largest table and `--tx-writes` its versions
+(up to 1,048,576 rows), so one statement can sort, group or rewrite a whole table. Text/schema/parser
+limits are build options (every one is listed in [CAPACITY.md](CAPACITY.md)).
+There is no automatic disk spill or arbitrarily large result stream.
 
 ```sh
 ./ramsql --capabilities --work-rows 8192 --result-rows 4096 --max-clients 32
@@ -406,7 +408,7 @@ See [reproduction commands](benchmarks/production-20261026/README.md) and
 
 ## Build, test and review
 
-Use the complete [Sig 0.6.5 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.5-zig0.17.0.3c72687).
+Use the complete [Sig 0.6.6 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.6-zig0.17.0.a31d24c).
 `sig build` resolves ZPM through its immutable archive and SHA-256 pin.
 Prepare the pinned public runtime/build support from
 [`toolchains/sig-runtime.json`](toolchains/sig-runtime.json) first. This verifies
@@ -415,7 +417,7 @@ compiler/toolchain untouched. Only the selected library and build-support trees
 are extracted; compiler repository test fixtures are not package dependencies.
 
 ```sh
-python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.5/lib \
+python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.6/lib \
   --output .sig-cache/prepared-sdk
 export SIG_LIB_DIR="$PWD/.sig-cache/prepared-sdk/lib"
 ```

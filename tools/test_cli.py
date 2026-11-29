@@ -159,7 +159,19 @@ def main():
                 assert observed['startup_region_bytes'] < 14_347_884_288
             overridden = facts('--capabilities', lean_flag, '--query-refs', str(lean['query_refs'] + 123))
             assert overridden['query_refs'] == lean['query_refs'] + 123
-            assert overridden['backing_bytes'] == lean['backing_bytes'] + 123 * 4
+            # References end the table region and cost exactly 4 bytes each
+            # while no aligned region follows them (value heap off).
+            inline = facts('--capabilities', lean_flag, '--value-heap-bytes', '0')
+            inline_more = facts('--capabilities', lean_flag, '--value-heap-bytes', '0',
+                                '--query-refs', str(inline['query_refs'] + 123))
+            assert inline_more['backing_bytes'] == inline['backing_bytes'] + 123 * 4
+            # The value heap and its scratch start 16-byte aligned after the
+            # cursor pool (storagePlan): the same growth, rounded to 16 bytes.
+            growth = overridden['backing_bytes'] - lean['backing_bytes']
+            if lean['value_heap_bytes'] == 0:
+                assert growth == 123 * 4, growth
+            else:
+                assert growth % 16 == 0 and abs(growth - 123 * 4) < 16, growth
         for flags in ([lean_flag], [lean_flag, *integral_args([0] * slots)],
                       ['--packed-hash-load-75'], ['--packed-hash-load-75', *integral_args([0] * slots)],
                       ['--query-refs', '1', *integral_args(compact)],
