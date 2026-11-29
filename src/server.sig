@@ -66,6 +66,9 @@ pub const Options = struct {
     tls_certificate_file: ?[]const u8 = null,
     tls_key_file: ?[]const u8 = null,
     idle_ms: u32 = 30000,
+    /// Upper bound of a reactor's spin-before-sleep window in microseconds
+    /// (Reactor.wait); zero always blocks in the socket wait.
+    reactor_spin_us: u32 = default_reactor_spin_us,
     /// Execution checkpoints per statement; zero disables the work limit.
     max_query_work: u64 = 0,
     /// Caller-selected budget for shared PostgreSQL read results.
@@ -115,6 +118,9 @@ pub const Options = struct {
     /// POSIX TZ strings only).
     timezone_dir: ?[]const u8 = default_timezone_dir,
 };
+/// Spin window of a reactor after socket traffic (Reactor.wait).
+pub const default_reactor_spin_us: u32 = 200;
+pub const max_reactor_spin_us: u32 = 100000;
 pub const default_timezone_dir: ?[]const u8 = if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) "/usr/share/zoneinfo" else null;
 // Integer 0/1 BOOLEAN assignment is per session: the ZPM MySQL/TDS sessions
 // set Store.Connection.dialect themselves; PostgreSQL keeps the default.
@@ -265,7 +271,6 @@ const DarwinSleep = struct {
 /// The execution control of the statement this thread runs (dispatch and
 /// dispatchRead set it), for the sleep hook.
 threadlocal var running_control: ?*Raw.ExecutionControl = null;
-
 /// Store.sleep (pg_sleep): ZPM sleeps in steps of at most 10 ms with one
 /// execution checkpoint per step. Without this hook it would spin on the
 /// wall clock for the whole sleep.
@@ -285,6 +290,24 @@ fn sleepMicroseconds(microseconds: u64) void {
     // every poll_interval (256) checkpoints, which would be 2.56 s of
     // sleep: poll at the next one, so both take effect within one step.
     if (running_control) |control| control.until_poll = 0;
+}
+
+const ThreadYield = struct {
+    extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
+    extern "c" fn sched_yield() c_int;
+};
+
+/// Offer the rest of this time slice to another runnable thread. Returns at
+/// once when none is runnable on this processor.
+fn yieldProcessor() void {
+    const target = @import("builtin");
+    if (target.os.tag == .linux) {
+        _ = std.os.linux.sched_yield();
+    } else if (target.os.tag == .windows) {
+        _ = ThreadYield.SwitchToThread();
+    } else if (target.os.tag == .macos) {
+        _ = ThreadYield.sched_yield();
+    } else std.atomic.spinLoopHint();
 }
 
 /// pg_stat_activity, pg_locks and the backend signal functions see every
@@ -1842,6 +1865,59 @@ const Reactor = struct {
     reader:Reader=.{},
     index: usize = 0,
     idle_ms: u32 = 30000,
+    /// Spin-before-sleep: the configured bound, the adaptive
+    /// window, the last socket progress and whether the last wait probed.
+    spin_limit_ns: i64 = 0,
+    spin_window_ns: i64 = 0,
+    last_io: i64 = 0,
+    probing: bool = false,
+    probe_empty: bool = false,
+
+    const min_spin_window_ns: i64 = 8000;
+
+    /// Socket readiness for one reactor pass. After socket progress the
+    /// reactor keeps probing its sockets without sleeping for the adaptive
+    /// spin window. A synchronous request/response peer then finds it
+    /// awake: delivering the next request needs no scheduler wakeup, timer
+    /// re-arm or cross-processor interrupt on either side. Between empty
+    /// probes the reactor offers its time slice to other runnable threads,
+    /// so on a fully loaded machine spinning costs scheduling rounds, not
+    /// starved peers. The window halves when traffic returns only after
+    /// the reactor gave up and slept beyond the bound, so idle or sparse
+    /// connections stop spinning; it doubles (up to the bound) when a
+    /// sleep ended within the bound. Requests, ordering and results are
+    /// unchanged: a probe is the same readiness test with a zero timeout.
+    fn wait(self: *Reactor, owners: []const usize, sockets: []const tcp.Socket, readable: []bool, writable: []bool, timeout_ms: u32) !void {
+        self.probing = false;
+        if (timeout_ms != 0 and self.spin_window_ns != 0 and sig.os.clockMonotonicNs() - self.last_io < self.spin_window_ns) {
+            if (self.probe_empty) {
+                const before = sig.os.clockMonotonicNs();
+                yieldProcessor();
+                // Nothing else wanted this processor: pace the next probe
+                // with pause hints instead of back-to-back system calls,
+                // leaving a sibling hardware thread its execution units.
+                if (sig.os.clockMonotonicNs() - before < 2000) {
+                    for (0..32) |_| std.atomic.spinLoopHint();
+                }
+            }
+            self.probing = true;
+            // One plaintext socket that only reads: its receive attempt is
+            // the probe (no separate readiness call before the data).
+            if (sockets.len == 1 and readable[0] and !writable[0] and clients[owners[0]].transport == null) return;
+            _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, 0);
+            return;
+        }
+        const idle_since = self.last_io;
+        _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, timeout_ms);
+        if (self.spin_limit_ns == 0 or idle_since == 0) return;
+        for (readable, writable) |r, w| if (r or w) {
+            const gap = sig.os.clockMonotonicNs() - idle_since;
+            self.spin_window_ns = if (gap <= self.spin_limit_ns)
+                @min(self.spin_limit_ns, @max(self.spin_window_ns * 2, min_spin_window_ns))
+            else if (@divTrunc(self.spin_window_ns, 2) < min_spin_window_ns) 0 else @divTrunc(self.spin_window_ns, 2);
+            return;
+        };
+    }
 
     fn entry(context: ?*anyopaque) void {
         const self: *Reactor = @ptrCast(@alignCast(context.?));
@@ -1924,18 +2000,23 @@ const Reactor = struct {
             if (active == 0) { self.reader.close();self.signal.wait(epoch, 100); continue; }
             // Finite poll bounds new admission, cancellation and shutdown
             // latency without introducing a second socket wakeup protocol.
-            _ = try waitServer(tcp.invalid_socket, sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
+            try self.wait(owners[0..active], sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
             // A reactor owns these slots through the wait. Newly admitted
             // clients have no readiness result until the next iteration.
+            var progress = false;
             for (owners[0..active], readable[0..active], writable[0..active]) |owner, can_read, can_write| {
                 const client = &clients[owner];
+                const touched = client.touched;
                 if (can_write) client.flush() catch client.close();
-                if (!client.activeAfterService()) continue;
+                if (!client.activeAfterService()) { progress = true; continue; }
                 if (can_read) client.receiveReady() catch {
                     client.close();
                     _ = client.activeAfterService();
                 };
+                if (client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
             }
+            if (progress) self.last_io = sig.os.clockMonotonicNs();
+            self.probe_empty = self.probing and !progress;
         }
     }
 };
@@ -1950,7 +2031,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         for (reactors[0..started]) |*reactor| reactor.thread.join() catch @panic("cannot release live reactor ownership");
     }
     for (reactors[0..reactor_count], 0..) |*reactor, index| {
-        reactor.* = .{ .index = index, .idle_ms = options.idle_ms };
+        reactor.* = .{ .index = index, .idle_ms = options.idle_ms, .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000, .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000 };
     }
     for (reactors[0..reactor_count]) |*reactor| {
         try reactor.thread.start(&Reactor.entry, reactor);
