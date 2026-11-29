@@ -102,7 +102,59 @@ def test_counters(binary, blocks):
         # session took it exactly as often as one that did nothing.
         check(busy["exclusive"] == idle["exclusive"], f"read-only blocks took the exclusive lane: {busy!r} vs idle {idle!r}")
         check(busy["lazy"] == 2 * blocks + 4, f"lazy control statements {busy['lazy']} != {2 * blocks + 4}: {busy!r}")
-        return dict(blocks=blocks, exclusive=busy["exclusive"], exclusive_idle_session=idle["exclusive"], lazy=busy["lazy"])
+
+        # pgjdbc's prepared PK lookup (unnamed Bind of a named int4
+        # statement, Execute, Sync) inside lazy blocks takes the fused read
+        # that autocommit takes: each lone exchange is answered on readiness.
+        lookups = 64
+
+        def key_blocks(pg):
+            pg.sock.sendall(packet(b"P", cstr("pk") + cstr("SELECT val FROM lazy_t WHERE id = $1") + U16.pack(1) + U32.pack(23)) + packet(b"S"))
+            pg.ready()
+            for level in ("READ COMMITTED", "REPEATABLE READ"):
+                pg.ok(f"BEGIN ISOLATION LEVEL {level}", status=b"T")
+                for i in range(lookups // 2):
+                    key = 1 + (i * 37) % 100
+                    pg.sock.sendall(packet(b"B", cstr("") + cstr("pk") + U16.pack(1) + U16.pack(1) + U16.pack(1) + U32.pack(4) + struct.pack("!i", key) + U16.pack(0))
+                                    + packet(b"E", cstr("") + U32.pack(0)) + packet(b"S"))
+                    messages = pg.ready()
+                    check(not errors(messages) and messages[-1] == (b"Z", b"T") and rows(messages) == [[str(key * 10)]],
+                          f"prepared PK lookup in a {level} block: {messages!r}")
+                pg.ok("COMMIT")
+
+        keyed = session_counts(server, key_blocks)
+        check(keyed["fast"] - idle["fast"] >= lookups - 4, f"fused PK reads in lazy blocks {keyed['fast']} < {lookups - 4}: {keyed!r}")
+        check(keyed["lazy"] == 4, f"lazy control statements {keyed['lazy']} != 4: {keyed!r}")
+        check(keyed["exclusive"] <= idle["exclusive"] + 1, f"PK blocks took the exclusive lane: {keyed!r} vs idle {idle!r}")
+
+        # As in PostgreSQL, a block keeps the unnamed portal of a fused PK
+        # read, run to completion, after Sync: Execute and Describe still see
+        # it, and the block's end closes it.
+        def portal_after_sync(pg):
+            pg.sock.sendall(packet(b"P", cstr("pk") + cstr("SELECT val FROM lazy_t WHERE id = $1") + U16.pack(1) + U32.pack(23)) + packet(b"S"))
+            pg.ready()
+            for key in (7, 1000):
+                pg.ok("BEGIN", status=b"T")
+                for _ in range(3):
+                    pg.sock.sendall(packet(b"B", cstr("") + cstr("pk") + U16.pack(1) + U16.pack(1) + U16.pack(1) + U32.pack(4) + struct.pack("!i", key) + U16.pack(0))
+                                    + packet(b"E", cstr("") + U32.pack(0)) + packet(b"S"))
+                    messages = pg.ready()
+                    check(not errors(messages) and rows(messages) == ([[str(key * 10)]] if key <= 100 else []), f"PK lookup in a block: {messages!r}")
+                tag = b"SELECT 1\0" if key <= 100 else b"SELECT 0\0"
+                pg.sock.sendall(packet(b"E", cstr("") + U32.pack(0)) + packet(b"S"))
+                messages = pg.ready()
+                check(messages == [(b"C", tag), (b"Z", b"T")], f"Execute of the block's completed unnamed portal: {messages!r}")
+                pg.sock.sendall(packet(b"D", b"P" + cstr("")) + packet(b"S"))
+                messages = pg.ready()
+                check(not errors(messages) and [m[0] for m in messages] == [b"T", b"Z"], f"Describe of the block's unnamed portal: {messages!r}")
+                pg.ok("COMMIT")
+                pg.sock.sendall(packet(b"E", cstr("") + U32.pack(0)) + packet(b"S"))
+                expect_error(pg.ready(), "34000")
+
+        portal = session_counts(server, portal_after_sync)
+        check(portal["fast"] - idle["fast"] >= 4, f"fused PK reads before the portal checks {portal['fast']}: {portal!r}")
+        return dict(blocks=blocks, exclusive=busy["exclusive"], exclusive_idle_session=idle["exclusive"], lazy=busy["lazy"],
+                    key_lookups=lookups, fused_in_blocks=keyed["fast"] - idle["fast"])
 
 
 def test_visibility(binary):
@@ -208,6 +260,16 @@ def test_visibility(binary):
             expect_error(reader.query("SELECT 1"), "25P02")
             messages = reader.query("COMMIT")
             check((b"C", b"ROLLBACK\0") in messages and messages[-1] == (b"Z", b"I"), f"COMMIT of a failed block: {messages!r}")
+            # A lazy BEGIN is a simple Query: it drops the unnamed statement
+            # (exec_simple_query), as the serialized lane does.
+            reader.sock.sendall(packet(b"P", cstr("") + cstr("SELECT 1") + U16.pack(0)) + packet(b"S"))
+            reader.ready()
+            reader.ok("BEGIN", status=b"T")
+            reader.sock.sendall(packet(b"B", cstr("") + cstr("") + U16.pack(0) + U16.pack(0) + U16.pack(0)) + packet(b"S"))
+            messages = reader.ready()
+            expect_error(messages, "26000")
+            check(messages[-1] == (b"Z", b"E"), f"a failed Bind fails the block: {messages!r}")
+            reader.ok("ROLLBACK")
             # pg_stat_activity of an idle lazy block.
             reader.ok("BEGIN", status=b"T")
             reader.ok("SELECT 1", [["1"]], status=b"T")

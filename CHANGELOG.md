@@ -6,6 +6,20 @@ later binary.
 
 ## Unreleased
 
+- An active connection keeps its result and output pages between requests.
+  - Each 1,000-row response used to give its pages back to the OS and fault
+    them in again on the next request: about 2 MB of page faults and
+    0.9-1.9 ms of kernel time per query.
+  - Pages are now returned only after the connection has been idle for
+    250 ms. Resident pages beyond the admission charge are held as a surplus
+    grant on the admission ledger. If the ledger refuses the grant, the pages
+    go back at once.
+  - dbMeter's 1M-row filter on hosted runners, 3 trials of 5/15/60 s:
+    - EPYC 9V74: 334 -> 896 q/s at 1 client, 877 -> 2,063 at 8.
+    - Xeon 6975P-C: 414 -> 733 and 1,160 -> 2,098.
+  - `--reactor-stats` adds `pages_released` and `surplus_charges`.
+    `tools/test_page_faults.py` asserts that PK, filter, top-N and join
+    requests take no minor faults in steady state (OPERATIONS.md, CAPACITY.md).
 - Prepared reads skip repeated parsing.
   - A connection retains the bound plans of eight prepared PK lookups, so
     clients cycling through several statements stay on the fused path.
@@ -18,6 +32,7 @@ later binary.
   - A statement with one integer parameter that is not a PK lookup is
     remembered as such: dbMeter's filter case parses and binds once per
     request instead of three times.
+  - ReadyForQuery after a detached read skips the reported-parameter scan.
   - `--reactor-stats` adds `prepares` and `plan_hits`, which
     `tools/test_statement_reuse.py` asserts.
 - The response path is pinned and measured:
@@ -39,6 +54,9 @@ later binary.
     block its slot, with ACCESS SHARE on the tables it read and its first
     snapshot. A writer entering the exclusive lane does the same for every
     lazy block that has read something.
+  - A prepared PK lookup in a lazy block takes the fused read that
+    autocommit takes, and the block keeps its unnamed portal after Sync as
+    in PostgreSQL.
   - SERIALIZABLE blocks keep the exclusive lane.
   - `--reactor-stats` counts `exclusive` and `lazy` requests.
     `tools/test_lazy_blocks.py` checks visibility under concurrent writers,
@@ -49,7 +67,8 @@ later binary.
   its next execution checkpoint, as a CancelRequest cancels it (parallel
   read lane, exclusive lane and single reactor); a fire-and-forget
   statement still completes (ZPM tcp_server.peerClosed,
-  `tools/test_abandoned.py`).
+  `tools/test_abandoned.py`). The checkpoint reads the clock once every 32
+  execution polls.
 - PK request path, round 2:
   - A reactor reads the clock once per pass.
   - While every connection is settled, the reactor reuses its last wait set
