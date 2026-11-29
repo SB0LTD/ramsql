@@ -16,6 +16,15 @@ later binary.
   --value-scratch-bytes; CAPACITY.md) and replay from the WAL. The large
   types are initialised in place (ZPM mem_init): the executable maps 15 MB
   instead of 73 MB, and a server starts at 7-8 MB resident.
+- Per-statement cost no longer grows with the configured capacities (ZPM
+  #389): statements parse and bind in place, and pool scans stop at the
+  highest slot in use. Point reads at 16 clients 148k -> 178k tps.
+- `--checkpoint-every N` rotates after N records also under group commit:
+  a due rotation settles the staged commits instead of sliding to a later
+  commit. pg_dump/pg_restore of public SERIAL defaults under an empty
+  search_path (ZPM #370). A statement parked on a row keeps its place in
+  line for it, so a later conflicting NOWAIT gets 55P03 as in PostgreSQL
+  (ZPM #390, isolation LK9).
 
 - Deparse view/materialized-view `_RETURN` rules in pure Sig ZPM,
   reusing real view definitions and caller-owned wide output. Stock PG16/18
