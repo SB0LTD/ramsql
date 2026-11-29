@@ -6,6 +6,23 @@ later binary.
 
 ## Unreleased
 
+- Scan-dominated reads move a fraction of the bytes (ZPM narrow committed
+  projection): every integral column of the committed scan projection is kept
+  at its narrowest width (1, 2, 4 or 8 bytes, offsets from the column minimum)
+  inside the region it always had, and larger TEXT columns as dictionary codes.
+  The reviewer's sales fact row drops from 56 to 13 bytes of scan traffic, the
+  size-scaling filter from 16 to 5. Projected filters emit their result rows
+  from the narrow columns; dimension maps and CTE consumers read the
+  dimension's projection in one pass instead of probing a version row per key;
+  ORDER BY ... LIMIT k over materialized rows keeps a k-row heap; NUMERIC
+  division runs in 128-bit arithmetic for ordinary operands. Lane helpers serve
+  only a statement running alone, so 8 clients keep one CPU per statement. No
+  capacity change: backing bytes and the integral-word budgets are unchanged.
+- `sig build ramsql-scan-oracle` and `sig build ramsql-scan-bandwidth`
+  (docs/ANALYTICS_PROOF.md): oracle loops over the narrow columns checked
+  against the SQL answers with ns/row and bytes/row, and the machine's
+  streaming read bound.
+
 - One read can use several cores (ZPM scan lanes): `--workers N` starts N - 1
   lane helpers, granted only while CPUs of the N-worker budget are idle, so
   concurrent clients keep one worker each. Large filtered scans, aggregates
