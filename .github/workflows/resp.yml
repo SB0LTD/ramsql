@@ -1,0 +1,83 @@
+name: Response path before and after the PERF-16 idle rule (diagnostic)
+
+# Diagnostic branch only: never merged. dbMeter's s1000000_filter and topn
+# against RAMSQL builds with --reactor-stats and a perf profile of the
+# 1-client filter run: this branch before (373b7bc) and after (head) the
+# idle rule, and the scan lane's perf/analytics (8a41ef3) as is and with
+# the idle rule applied.
+on:
+  push:
+    branches: ['bench/r3-resp*']
+
+permissions:
+  contents: read
+
+env:
+  SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+  SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+  DBMETER_REVISION: 630fbb13be21bd4bbdf7afe4b438ce771a8b3fc0
+
+jobs:
+  response:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Sig and the no-libc runtime
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
+      - name: Build the four RAMSQL variants (dbMeter's ReleaseFast flags)
+        run: |
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
+          SIG_LIB_DIR="$PWD/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/after"
+          git worktree add ../before 373b7bc
+          (cd ../before && SIG_LIB_DIR="$GITHUB_WORKSPACE/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/before")
+          git worktree add ../analytics 8a41ef3bd5e6fbee96c714dfbceea64691d47337
+          (cd ../analytics && SIG_LIB_DIR="$GITHUB_WORKSPACE/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/analytics")
+          python .github/bench/perf16_patch.py ../analytics/src/server.sig
+          (cd ../analytics && SIG_LIB_DIR="$GITHUB_WORKSPACE/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/analytics-idle")
+      - name: Build the unchanged reviewer dbMeter
+        run: |
+          git clone -q https://github.com/benor1470/dbMeter "$RUNNER_TEMP/dbMeter"
+          cd "$RUNNER_TEMP/dbMeter" && git checkout -q "$DBMETER_REVISION"
+          mkdir -p drivers && curl -fsSL -o drivers/postgresql-42.7.4.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar
+          echo "188976721ead8e8627eb6d8389d500dccc0c9bebd885268a3047180274a6031e  drivers/postgresql-42.7.4.jar" | sha256sum -c -
+          sh build.sh
+          python -I examples/size-scaling/gen.py
+      - name: Install perf
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-generic
+          PERF=$(ls -d /usr/lib/linux-tools/*/perf | grep "$(uname -r)" | head -1)
+          [ -n "$PERF" ] || PERF=$(ls -d /usr/lib/linux-tools/*/perf | head -1)
+          echo "PERF=$PERF" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - name: Response path on the filter and top-N cases
+        run: |
+          lscpu | grep 'Model name'
+          python .github/bench/filter_prof.py --dbmeter "$RUNNER_TEMP/dbMeter" --perf "$PERF" --out "$RUNNER_TEMP/response" \
+            --ramsql "before=$RUNNER_TEMP/before/bin/ramsql" --ramsql "after=$RUNNER_TEMP/after/bin/ramsql" \
+            --ramsql "analytics=$RUNNER_TEMP/analytics/bin/ramsql" --ramsql "analytics-idle=$RUNNER_TEMP/analytics-idle/bin/ramsql"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: response-${{ matrix.rep }}
+          path: ${{ runner.temp }}/response
