@@ -619,8 +619,19 @@ def check_relation_discovery(binary, native):
                 "WHERE c.relname='accounts'"
             )
             cur = ram.execute(query)
-            assert cur.fetchall() == [("accounts", 10, 0, -1, 0, 0, "0", "0", None, 0, None, None)]
+            rows = cur.fetchall()
+            # reltype names the table's composite row type, as in PostgreSQL;
+            # its OID is the candidate's own, so it is checked by meaning.
+            assert len(rows) == 1 and rows[0][9] != 0, rows
+            assert rows[0][:9] + rows[0][10:] == ("accounts", 10, 0, -1, 0, 0, "0", "0", None, None, None), rows
             assert [c.type_code for c in cur.description] == [19, 26, 23, 700, 23, 23, 28, 28, 1034, 26, 1009, 19]
+            row_type = ("SELECT t.typname, t.typtype, t.typrelid = c.oid, t.typnamespace = c.relnamespace "
+                        "FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.relname = 'accounts'")
+            pg.execute(SCHEMA[0])
+            try:
+                assert ram.execute(row_type).fetchall() == pg.execute(row_type).fetchall() == [("accounts", "c", True, True)]
+            finally:
+                pg.execute("DROP TABLE accounts")
 
 
 def check_function_discovery(binary, native):
@@ -815,7 +826,10 @@ def check_access_method_discovery(binary, native):
                 ref, actual = pg.execute(query), ram.execute(query)
                 assert ref.fetchall() == actual.fetchall(), query
                 assert [c.type_code for c in ref.description] == [c.type_code for c in actual.description], query
-            assert ram.execute("SELECT COUNT(*) FROM pg_am").fetchone() == (2,)
+            # Every access method PostgreSQL lists (18.7: heap, btree, hash,
+            # gist, gin, brin, spgist), compared with the reference.
+            methods = "SELECT oid, amname, amtype FROM pg_am ORDER BY oid"
+            assert ram.execute(methods).fetchall() == pg.execute(methods).fetchall()
             binary_query = "SELECT amhandler FROM pg_am WHERE amname IN ('heap','btree') ORDER BY oid"
             ref, actual = pg.execute(binary_query, binary=True), ram.execute(binary_query, binary=True)
             assert ref.description[0].type_code == actual.description[0].type_code == 24
@@ -1159,7 +1173,9 @@ def check_conversion(binary, native):
             try:
                 ram.execute("SET client_encoding TO 'LATIN1'")
             except psycopg.Error as error:
-                assert error.sqlstate == "22023", (error.sqlstate, str(error))
+                # PostgreSQL's check_client_encoding errcode for a conversion
+                # the server cannot perform (RamSQL converts only UTF8).
+                assert error.sqlstate == "0A000", (error.sqlstate, str(error))
             else:
                 raise AssertionError("RamSQL accepted an unsupported client encoding")
             assert ram.execute("SHOW client_encoding").fetchone() == ("UTF8",)
