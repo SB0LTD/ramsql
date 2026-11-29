@@ -337,7 +337,7 @@ class AB:
                  errors=sum(s['errors'] for s in scenarios.values()), qps=count / secs,
                  p50=percentile([s['latencyMicros'] for s in scenarios.values()], 50),
                  p99=percentile([s['latencyMicros'] for s in scenarios.values()], 99),
-                 max_us=max(s['latencyMicros']['max'] for s in scenarios.values()))
+                 max_us=max(s['latencyMicros'].get('max', 0) for s in scenarios.values()))
         if window and count:
             s0, c0, w0, e0, s1, c1, w1, e1 = window
             n = r['qps'] * (w1 - w0)
