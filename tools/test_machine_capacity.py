@@ -64,7 +64,9 @@ def main():
     # Include native image commitment and real startup requirements. A fixed
     # 256 MiB cap is not portable across architectures/build modes/toolchains.
     # Allow a few complete client buffers, but fewer than the eight SQL slots.
-    per_client=caps['result_bytes_per_client']+caps['output_bytes_per_client']+128*1024
+    # Admission charges each client its bounded working set (server lane,
+    # B12 wave 7), not its whole result and response reservation.
+    per_client=caps['admission_bytes_per_client']+128*1024
     for workers in (1,4):
         if workers>1:
             if not caps['native_workers_available']:
