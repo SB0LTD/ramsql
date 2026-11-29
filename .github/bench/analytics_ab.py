@@ -6,7 +6,7 @@ same pinned image in the same job. Engines rotate per trial and only one is
 active during timing. Bench branches only; never merged.
 
 usage: python3 analytics_ab.py --dbmeter DIR --suite sales-subset \
-         --engine r1=/path/ramsql --engine cand=/path/ramsql --engine nolanes=/path/ramsql@RAMSQL_LANE_HELPERS=0 \
+         --engine r1=/path/ramsql --engine cand=/path/ramsql --engine nolanes=/path/ramsql@--lane-helpers,0 \
          --cases mixed:1,mixed:8 --perquery --trials 2 --ramp 5s --warmup 10s --duration 30s --out DIR
 """
 import argparse
@@ -114,9 +114,8 @@ class AB:
         self.engines = {}
         for spec in a.engine:
             label, rest = spec.split('=', 1)
-            parts = rest.split('@')
-            env = dict(p.split('=', 1) for p in parts[1:])
-            self.engines[label] = (parts[0], env)
+            binary, _, extra = rest.partition('@')
+            self.engines[label] = (binary, [a for a in extra.split(',') if a])
         self.cases = [(c.split(':')[0], int(c.split(':')[1])) for c in a.cases.split(',') if c]
         self.pg_created = False
         self.data_files = []
@@ -200,7 +199,7 @@ class AB:
             fresh_seed(f, prepared)
 
     def ramsql(self, label):
-        binary, env = self.engines[label]
+        binary, extra = self.engines[label]
         caps = json.loads(subprocess.check_output([binary, '--capabilities'], text=True))
         if self.a.suite == 'size-scaling':
             rows = list(SIZES)
@@ -214,11 +213,11 @@ class AB:
         argv = [binary, '--serve', '--memory', '--insecure-local', '--port', str(RAMSQL_PORT), '--workers', str(workers),
                 '--max-clients', '12', '--idle-ms', '300000', '--table-rows', ','.join(map(str, rows)),
                 '--table-versions', ','.join(map(str, versions)), '--work-rows', '4096' if self.a.suite == 'size-scaling' else '65536',
-                '--result-rows', '2048']
+                '--result-rows', '2048', *extra]
         if self.a.suite in INTEGRAL:
             argv += ['--table-integral-words', ','.join(map(str, INTEGRAL[self.a.suite] + [0] * (caps['tables'] - 32)))]
         log = (self.out / f'ramsql-{label}-server.log').open('ab')
-        child = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, **env})
+        child = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
         wait_port(RAMSQL_PORT, child)
         t0 = time.monotonic()
         for f in self.data_files:
