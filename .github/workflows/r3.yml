@@ -1,0 +1,186 @@
+name: Round 3 read path (diagnostic)
+
+# Diagnostic branch only: never merged. Measures reads inside transaction
+# blocks (base = before lazy blocks, candidate = this head) on a hosted
+# runner and runs the Linux fast checks of this head.
+on:
+  push:
+    branches: ['bench/r3*']
+
+permissions:
+  contents: read
+
+env:
+  SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+  SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+  BASE_REVISION: 8ce1a6f
+
+jobs:
+  blocks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig and the no-libc runtime
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
+      - name: Build base and candidate (ReleaseFast, dbMeter flags)
+        run: |
+          git worktree add ../base "$BASE_REVISION"
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
+          (cd ../base && SIG_LIB_DIR="$GITHUB_WORKSPACE/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/base")
+          SIG_LIB_DIR="$PWD/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/candidate"
+          git rev-parse HEAD
+      - name: Reads in blocks against autocommit
+        run: |
+          lscpu | grep 'Model name'
+          python .github/bench/blocks_bench.py --engine "base=$RUNNER_TEMP/base/bin/ramsql" \
+            --engine "candidate=$RUNNER_TEMP/candidate/bin/ramsql" --trials 2 --duration 5 --out "$RUNNER_TEMP/blocks"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blocks-${{ matrix.rep }}
+          path: ${{ runner.temp }}/blocks
+
+  cheap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BASE2_REVISION: bbbd537
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig and the no-libc runtime
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
+      - name: Build base and candidate (ReleaseFast, symbols kept)
+        run: |
+          git worktree add ../base "$BASE2_REVISION"
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
+          (cd ../base && SIG_LIB_DIR="$GITHUB_WORKSPACE/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/base")
+          SIG_LIB_DIR="$PWD/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/candidate"
+      - name: Install perf
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-generic
+          PERF=$(ls -d /usr/lib/linux-tools/*/perf | grep "$(uname -r)" | head -1)
+          [ -n "$PERF" ] || PERF=$(ls -d /usr/lib/linux-tools/*/perf | head -1)
+          echo "PERF=$PERF" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - name: Cheap statements, statement reuse and Describe (server CPU per request)
+        run: |
+          lscpu | grep 'Model name'
+          python .github/bench/cheap_prof.py --perf "$PERF" --engine "base=$RUNNER_TEMP/base/bin/ramsql"             --engine "candidate=$RUNNER_TEMP/candidate/bin/ramsql" --out "$RUNNER_TEMP/cheap"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cheap
+          path: ${{ runner.temp }}/cheap
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig and the no-libc runtime
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
+          echo "SIG_LIB_DIR=$PWD/prepared/lib" >> "$GITHUB_ENV"
+      - name: Build RAMSQL (ReleaseSafe)
+        run: |
+          "$SIG" build -Doptimize=ReleaseSafe
+      - name: Install independent database clients for tests
+        run: python -m pip install -r tools/requirements-test.txt
+      - name: Lazy transaction blocks
+        run: python tools/test_lazy_blocks.py
+      - name: Abandoned statements
+        run: python tools/test_abandoned.py
+      - name: Statement reuse and Describe
+        run: python tools/test_statement_reuse.py
+      - name: Multi-row response path
+        run: python tools/test_response_path.py
+      - name: No page churn on an active connection
+        run: python tools/test_page_faults.py
+      - name: PK path contract
+        run: python tools/test_pk_path.py
+      - name: Command line
+        run: python tools/test_cli.py
+      - name: TCP framing, fairness, limits and session cleanup
+        run: |
+          python tools/test_server.py
+          python tools/test_server.py --workers 4
+      - name: Idle transaction expiry and transaction timeout
+        run: |
+          python tools/test_pg_idle_transaction.py --binary sig-out/bin/ramsql --report "$RUNNER_TEMP/idle.json" --workers 1 4
+          python tools/test_pg_transaction_timeout.py --binary sig-out/bin/ramsql --report "$RUNNER_TEMP/timeout.json" --workers 1 4
+      - name: Independent clients
+        run: python tools/test_clients.py
+      - name: Native workers
+        run: python tools/test_workers.py
+      - name: Debug workers smoke (4 MiB reactor stacks)
+        run: |
+          "$SIG" build --prefix .sig-cache/debug-workers
+          python tools/test_workers.py --smoke --binary .sig-cache/debug-workers/bin/ramsql
+
+  zpm-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: [Debug, ReleaseSafe]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Sig 0.6.6
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          echo "SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)" >> "$GITHUB_ENV"
+      - name: Fetch the pinned ZPM revision
+        run: |
+          url=$(grep -o 'https://github.com/SB0LTD/zpm/archive/[0-9a-f]*.tar.gz' build.sig.zon)
+          curl -fsSL -o zpm.tar.gz "$url"
+          sha256sum zpm.tar.gz
+          mkdir zpm && tar -xzf zpm.tar.gz -C zpm --strip-components=1
+      - name: Build and run under a 4 MiB stack
+        run: |
+          cd zpm
+          LIB=$(dirname "$(dirname "$SIG")")/lib
+          for c in sql-large-object-pages sql-routines sql-pk-path page_region tcp_server; do
+            "$SIG" build contract-$c -Doptimize=${{ matrix.optimize }} --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1 || { echo "gate $c ${{ matrix.optimize }} BUILD FAILED"; tail -20 "$RUNNER_TEMP/$c.build.log"; exit 1; }
+            ( ulimit -s 4096; "$RUNNER_TEMP/out-$c/bin/contract-$c" > "$RUNNER_TEMP/$c.run.log" 2>&1 ); rc=$?
+            echo "gate $c ${{ matrix.optimize }} rc=$rc"; tail -2 "$RUNNER_TEMP/$c.run.log"
+            [ $rc -eq 0 ] || exit 1
+          done
