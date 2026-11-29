@@ -1081,8 +1081,19 @@ const Client = struct {
         }
     }
 };
-var store: Store = .{};
-var persistence: Persistence = .{};
+// The store and its persistence start in .bss and get their defaults at
+// startup (resetGlobals): an initialized global would put a second ~20 MiB
+// default image in the executable beside the one the cluster databases'
+// in-place initialization already needs (test_reviewer_runtime).
+var store: Store = undefined;
+var persistence: Persistence = undefined;
+
+/// Defaults of the large globals, without an initialized-data image.
+fn resetGlobals() void {
+    store = .{};
+    persistence = .{};
+    for (&overflow_cancels) |*pending| pending.* = .{};
+}
 var checkpoint_every: u64 = 0;
 var last_checkpoint_attempt: u64 = 0;
 
@@ -1491,7 +1502,8 @@ const OverflowCancel = struct {
         }
     }
 };
-var overflow_cancels: [capacity + 4]OverflowCancel = @splat(.{});
+// resetGlobals sets the defaults (.bss, not a 4 MiB initialized image).
+var overflow_cancels: [capacity + 4]OverflowCancel = undefined;
 /// A pre-startup socket that has sent nothing for this long may be replaced
 /// by a new connection when the queue is full (RB-22). Clients send their
 /// SSLRequest or StartupMessage immediately, so silent sockets cannot crowd
@@ -2484,7 +2496,10 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: 
     try slot.metadata.reserve(&memory_ledger, @sizeOf(ClusterStore));
     const objects = try slot.metadata.memory.view(ClusterStore, 0, 1);
     const database = &objects[0];
-    database.* = .{};
+    // Field by field: `Store` and `Persistence` share their default images
+    // with resetGlobals; a whole-struct default would embed a third one.
+    database.store = .{};
+    database.persistence = .{};
     slot.database = database;
     try slot.backing.reserve(&memory_ledger, plan.bytes);
     try bindStoragePlan(&database.store.database, &database.persistence.replay_scratch, &plan, slot.backing.memory.bytes);
@@ -2785,6 +2800,7 @@ fn loadAuthentication(options: Options) !void {
 }
 
 pub fn run(requested: Options) !void {
+    resetGlobals();
     var options = requested;
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
     bind_catalog_role = options.auth_catalog_role or options.auth_credentials_file != null;
@@ -3010,6 +3026,7 @@ pub fn run(requested: Options) !void {
 
 /// Offline backup validates/replays the existing source before publishing a copy.
 pub fn bootstrapCheckpoint(options: Options) !void {
+    resetGlobals();
     if (options.checkpoint_stem == null or options.checkpoint_id == null or options.checkpoint_every != 0 or
         options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
     const plan = try storagePlan(options);
@@ -3027,6 +3044,7 @@ pub fn bootstrapCheckpoint(options: Options) !void {
 }
 
 pub fn backup(options: Options, target: []const u8) !void {
+    resetGlobals();
     if (options.checkpoint_stem != null) return error.InvalidServerOptions;
     if (options.memory or options.database_cluster or options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
     _ = try initializeMemory(options);
