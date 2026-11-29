@@ -140,7 +140,7 @@ them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 | `-Drelations` | 16 | FROM items per query block | 54001 |
 | `-Dsubqueries` | 32 | Query blocks per statement: subqueries, CTE bodies, 2 per UNION branch (so 16 branches) | 54001 |
 | `-Dctes` | 16 | CTEs per statement | 54001 |
-| `-Dpredicates` | 8 | Leaf predicates per WHERE, JOIN ON, MERGE ON and policy | 54000 |
+| `-Dpredicates` | 8 | Leaf predicates one compact-scan filter holds. WHERE, JOIN ON, MERGE ON and policy conditions take any number; a condition with more leaves uses general evaluation | none (slower) |
 | `-Dexpr-nodes` | 16,384 (max 65,535) | Expression nodes per statement; a multi-row VALUES of about 4,000 three-column rows | 54001 |
 | `-Dexpr-depth` | 64 | Parser nesting depth | 54001 |
 | `-Dexpansion-bytes` | 32,768 | One view definition, and statement text plus every view expansion it reads | 54000 (TextCapacity) |

@@ -166,7 +166,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const projection_columns = ctx.option(usize, "projection-columns", "Maximum SELECT result columns") orelse @max(columns, 48);
     const result_rows = ctx.option(usize, "result-rows", "Maximum rows returned by one statement") orelse 8192;
     const row_locks = ctx.option(usize, "row-locks", "Shared row-lock entries (explicit FOR UPDATE/SHARE and foreign-key checks)") orelse 1024;
-    const predicates = ctx.option(usize, "predicates", "Boolean leaf predicates per WHERE") orelse 8;
+    const predicates = ctx.option(usize, "predicates", "Leaf predicates one compact-scan filter holds (WHERE takes any number; longer conditions use general evaluation)") orelse 8;
     const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement (multi-row VALUES, IN lists)") orelse 16384;
     const relations = ctx.option(usize, "relations", "FROM items per query block") orelse 16;
     const text_bytes = ctx.option(usize, "text-bytes", "Bytes per text value") orelse 128;
