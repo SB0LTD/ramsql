@@ -982,6 +982,14 @@ const Client = struct {
         }
     }
 
+    /// Nothing left for a full reactor pass: active, no buffered input or
+    /// unsent output, no lock wait, not closing, plaintext. Its wait set
+    /// entry (read interest only) is what a full pass would build.
+    fn settled(self: *const Client) bool {
+        return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and
+            self.output_len == 0 and !self.blocked and !self.closing and self.transport == null;
+    }
+
     fn wantsRead(self: *const Client) bool {
         if (self.output_len != 0 or self.input_len == self.input.len) return false;
         if (self.transport) |transport| return !self.closing and transport.canRead();
@@ -1921,8 +1929,23 @@ const Reactor = struct {
     last_io: i64 = 0,
     received: bool = false,
     received_into_empty: bool = false,
+    /// Steady-state passes reuse the last full pass's wait set while every
+    /// connection stays settled (see run). The set, its timeout, the signal
+    /// epoch it was built under and when.
+    set_sockets: [capacity]tcp.Socket = undefined,
+    set_readable: [capacity]bool = undefined,
+    set_writable: [capacity]bool = undefined,
+    set_owners: [capacity]usize = undefined,
+    set_len: usize = 0,
+    set_timeout_ms: u32 = 10,
+    set_epoch: u32 = 0,
+    set_built: i64 = 0,
+    settled: bool = false,
 
     const min_spin_window_ns: i64 = 8000;
+    /// Upper bound between full passes (timers, cancels, notifications,
+    /// idle timeouts and new connections are checked at least this often).
+    const full_pass_interval_ns: i64 = 1000000;
 
     /// Socket readiness for one reactor pass. After socket progress the
     /// reactor keeps probing its sockets without sleeping for the adaptive
@@ -2020,64 +2043,88 @@ const Reactor = struct {
             var poll_timeout_ms: u32 = 10;
             const now = sig.os.clockMonotonicNs();
             pass_clock = now;
-            // Shared store state, timers and cancellation are read only while
-            // holding the same mutex used for execution and disconnection.
-            var woken: [capacity]usize = undefined;
-            var woken_count: usize = 0;
-            var check_waiters = false;
-            var slot = self.index;
-            while (slot < clients.len) : (slot += reactor_count) {
-                const client = &clients[slot];
-                if (!client.activeAfterService()) continue;
-                check_waiters = check_waiters or client.blocked or client.cancel_request.load(.acquire) != 0;
-            }
-            // Runnable connections handle interrupts during dispatch. Only a
-            // blocked connection or an already published cancel needs a pass
-            // under the shared store lock before processing socket traffic.
-            if (check_waiters and store_mutex.tryLock()) {
-                store.now_ns = now;
+            // Steady state: the last pass answered every request on the
+            // fused read path and left each connection settled (no input,
+            // output, lock wait, close or TLS state), nothing was admitted,
+            // and a full pass ran within the last millisecond. The full
+            // pass would rebuild the same wait set, so wait on it directly;
+            // timers, cancels, notifications and idle timeouts keep their
+            // millisecond checks.
+            if (self.settled and epoch == self.set_epoch and now - self.set_built < full_pass_interval_ns) {
+                active = self.set_len;
+                @memcpy(sockets[0..active], self.set_sockets[0..active]);
+                @memcpy(readable[0..active], self.set_readable[0..active]);
+                @memcpy(writable[0..active], self.set_writable[0..active]);
+                @memcpy(owners[0..active], self.set_owners[0..active]);
+                poll_timeout_ms = self.set_timeout_ms;
+            } else {
+                // Shared store state, timers and cancellation are read only while
+                // holding the same mutex used for execution and disconnection.
+                var woken: [capacity]usize = undefined;
+                var woken_count: usize = 0;
+                var check_waiters = false;
+                var slot = self.index;
+                while (slot < clients.len) : (slot += reactor_count) {
+                    const client = &clients[slot];
+                    if (!client.activeAfterService()) continue;
+                    check_waiters = check_waiters or client.blocked or client.cancel_request.load(.acquire) != 0;
+                }
+                // Runnable connections handle interrupts during dispatch. Only a
+                // blocked connection or an already published cancel needs a pass
+                // under the shared store lock before processing socket traffic.
+                if (check_waiters and store_mutex.tryLock()) {
+                    store.now_ns = now;
+                    slot = self.index;
+                    while (slot < clients.len) : (slot += reactor_count) {
+                        const client = &clients[slot];
+                        if (client.state.load(.acquire) != 2) continue;
+                        if (client.cancel_request.load(.acquire) != 0)
+                            pollWorkerInterrupts(client, client.connection.id);
+                        if (!client.blocked or !client.connection.wakeReady()) continue;
+                        var position = woken_count;
+                        while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1)
+                            woken[position] = woken[position - 1];
+                        woken[position] = slot;
+                        woken_count += 1;
+                    }
+                    store_mutex.unlock();
+                }
+                for (woken[0..woken_count]) |index| {
+                    const client = &clients[index];
+                    client.blocked = false;
+                    if (client.serve()) buffered = true;
+                }
                 slot = self.index;
                 while (slot < clients.len) : (slot += reactor_count) {
                     const client = &clients[slot];
-                    if (client.state.load(.acquire) != 2) continue;
-                    if (client.cancel_request.load(.acquire) != 0)
-                        pollWorkerInterrupts(client, client.connection.id);
-                    if (!client.blocked or !client.connection.wakeReady()) continue;
-                    var position = woken_count;
-                    while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1)
-                        woken[position] = woken[position - 1];
-                    woken[position] = slot;
-                    woken_count += 1;
+                    if (!client.activeAfterService()) continue;
+                    client.expireSessionTimeout(now);
+                    if (!client.activeAfterService()) continue;
+                    if (client.blocked) client.touched = now;
+                    if (now-client.touched >= @as(i64,self.idle_ms)*1000000) {
+                        client.close();
+                        _ = client.activeAfterService();
+                        continue;
+                    }
+                    if (client.serve()) buffered = true;
+                    if (!client.activeAfterService()) continue;
+                    if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
+                    sockets[active] = client.socket;
+                    readable[active] = client.wantsRead();
+                    writable[active] = client.wantsWrite();
+                    owners[active] = slot;
+                    active += 1;
                 }
-                store_mutex.unlock();
+                if (active == 0) { self.settled = false; reportReactorStats(self.index); self.reader.close();self.signal.wait(epoch, 100); continue; }
+                @memcpy(self.set_sockets[0..active], sockets[0..active]);
+                @memcpy(self.set_readable[0..active], readable[0..active]);
+                @memcpy(self.set_writable[0..active], writable[0..active]);
+                @memcpy(self.set_owners[0..active], owners[0..active]);
+                self.set_len = active;
+                self.set_timeout_ms = poll_timeout_ms;
+                self.set_epoch = epoch;
+                self.set_built = now;
             }
-            for (woken[0..woken_count]) |index| {
-                const client = &clients[index];
-                client.blocked = false;
-                if (client.serve()) buffered = true;
-            }
-            slot = self.index;
-            while (slot < clients.len) : (slot += reactor_count) {
-                const client = &clients[slot];
-                if (!client.activeAfterService()) continue;
-                client.expireSessionTimeout(now);
-                if (!client.activeAfterService()) continue;
-                if (client.blocked) client.touched = now;
-                if (now-client.touched >= @as(i64,self.idle_ms)*1000000) {
-                    client.close();
-                    _ = client.activeAfterService();
-                    continue;
-                }
-                if (client.serve()) buffered = true;
-                if (!client.activeAfterService()) continue;
-                if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
-                sockets[active] = client.socket;
-                readable[active] = client.wantsRead();
-                writable[active] = client.wantsWrite();
-                owners[active] = slot;
-                active += 1;
-            }
-            if (active == 0) { reportReactorStats(self.index); self.reader.close();self.signal.wait(epoch, 100); continue; }
             // Finite poll bounds new admission, cancellation and shutdown
             // latency without introducing a second socket wakeup protocol.
             try self.wait(owners[0..active], sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
@@ -2085,17 +2132,23 @@ const Reactor = struct {
             // clients have no readiness result until the next iteration.
             pass_clock = sig.os.clockMonotonicNs();
             var progress = false;
+            var settled = !buffered;
             for (owners[0..active], readable[0..active], writable[0..active]) |owner, can_read, can_write| {
                 const client = &clients[owner];
                 const touched = client.touched;
-                if (can_write) client.flush() catch client.close();
-                if (!client.activeAfterService()) { progress = true; continue; }
+                if (can_write) {
+                    settled = false;
+                    client.flush() catch client.close();
+                }
+                if (!client.activeAfterService()) { progress = true; settled = false; continue; }
                 if (can_read) (if (self.received) client.dispatchReceived(self.received_into_empty) else client.receiveReady()) catch {
                     client.close();
                     _ = client.activeAfterService();
                 };
                 if (self.received or client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
+                if (!client.settled()) settled = false;
             }
+            self.settled = settled;
             if (progress) self.last_io = pass_clock;
         }
     }
