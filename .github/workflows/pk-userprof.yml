@@ -1,4 +1,4 @@
-name: PK transport floor (diagnostic)
+name: PK user-time profile (diagnostic)
 
 # Diagnostic branch only: never merged. Measures PostgreSQL, the zero-engine
 # transport floor server per I/O strategy and RAMSQL on the same runner with
@@ -6,7 +6,7 @@ name: PK transport floor (diagnostic)
 # runner types (EPYC 7763, Xeon 6975P-C, EPYC 9V45, ...).
 on:
   push:
-    branches: ['bench/pk-floor*']
+    branches: ['bench/pk-userprof*']
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3, 4, 5]
+        rep: [1, 2, 3]
     env:
       SIG_TAG: sig-0.6.6-zig0.17.0.a31d24c
       DBMETER_REVISION: 630fbb13be21bd4bbdf7afe4b438ce771a8b3fc0
@@ -57,15 +57,21 @@ jobs:
           sh build.sh
           python -I examples/size-scaling/gen.py
           docker pull -q postgres:18.3-bookworm@sha256:80630f83606d8db77d30b3851b16a9f78be2d0d4dda6f7b82a1fdca5ebe3acba
-      - name: Floor matrix (PostgreSQL, floor per strategy, RAMSQL), 2 trials of 20 s
+      - name: Install perf
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-generic
+          PERF=$(ls -d /usr/lib/linux-tools/*/perf | grep "$(uname -r)" | head -1)
+          [ -n "$PERF" ] || PERF=$(ls -d /usr/lib/linux-tools/*/perf | head -1)
+          echo "PERF=$PERF" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - name: User-time profile of the PK path (blocking reactors)
         run: |
           C="$RUNNER_TEMP/candidate/bin/ramsql"
-          python .github/bench/floor_matrix.py --dbmeter "$RUNNER_TEMP/dbMeter" --floor "$RUNNER_TEMP/transport_floor" \
-            --ramsql "ramsql-block=$C:--reactor-spin-us 0" --ramsql "ramsql-spin=$C" \
-            --trials 2 --duration 20s --out "$RUNNER_TEMP/floor"
+          python .github/bench/pk_userprof.py --dbmeter "$RUNNER_TEMP/dbMeter" --perf "$PERF"             --ramsql "block=$C:--reactor-spin-us 0" --clients 1,8 --out "$RUNNER_TEMP/floor"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: floor-${{ matrix.rep }}
+          name: userprof-${{ matrix.rep }}
           path: ${{ runner.temp }}/floor/
           retention-days: 14
