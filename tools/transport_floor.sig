@@ -2,11 +2,17 @@
 //! work, for measuring what the socket path alone costs (Linux only).
 //!
 //! It speaks just enough of the v3 protocol for the stock PostgreSQL JDBC
-//! driver (startup, Parse/Bind/Describe/Execute/Sync/Close, simple Query) and
-//! answers every Execute with one row shaped like dbMeter's size-scaling
-//! tables, computed from the bound key: (id, id % 10, id * 7919 % 1000003,
-//! 'row-' || id). The I/O strategy is an option, so strategies compare on the
-//! same machine without rebuilding RAMSQL:
+//! driver (startup, Parse/Bind/Describe/Execute/Sync/Close, simple Query).
+//! Rows are those of dbMeter's size-scaling table t_1000000: (id, id % 10,
+//! id * 7919 % 1000003, 'row-' || id). Each Parse is classified by its text:
+//!   ... WHERE id = $1                  one row for the bound key (PK cases)
+//!   ... WHERE grp = $1 AND val > ...   the filter case: (id, val) of every
+//!                                      row of that grp with val > 990000,
+//!                                      about 1,003 rows, canned at startup
+//!   ... ORDER BY val DESC LIMIT 10     the top-N case: 10 canned rows
+//! Every column is encoded in the format the Bind asks for (pgjdbc requests
+//! binary int4 after its prepare threshold). The I/O strategy is an option,
+//! so strategies compare on the same machine without rebuilding RAMSQL:
 //!
 //!   block   poll(timeout) + recv + send per pass (RAMSQL before #139)
 //!   spin    #139: after traffic, zero-timeout probes (receive when a worker
@@ -31,6 +37,57 @@ const linux = std.os.linux;
 const max_conns = 64;
 const max_workers = 16;
 const buf_bytes = 16384;
+/// Room for the largest response (1,003 text rows are ~28 KB).
+const out_bytes = 131072;
+const max_statements = 16;
+
+const Kind = enum { pk, filter, topn, other };
+
+fn classify(sql: []const u8) Kind {
+    if (std.mem.indexOf(u8, sql, "grp =") != null and std.mem.indexOf(u8, sql, "990000") != null) return .filter;
+    if (std.mem.indexOf(u8, sql, "ORDER BY val DESC LIMIT 10") != null) return .topn;
+    if (std.mem.indexOf(u8, sql, "WHERE id =") != null) return .pk;
+    return .other;
+}
+
+const Statement = struct {
+    name: [64]u8 = undefined,
+    name_len: usize = 0,
+    kind: Kind = .other,
+    used: bool = false,
+};
+
+fn tableVal(id: i64) i64 {
+    return @mod(id * 7919, 1000003);
+}
+
+/// Canned results, computed once at startup (static storage, no heap).
+const filter_cap = 1400;
+var filter_ids: [10][filter_cap]i32 = undefined;
+var filter_len: [10]usize = .{0} ** 10;
+var topn_ids: [10]i32 = undefined;
+
+fn cannedResults() void {
+    var top_vals: [10]i64 = .{-1} ** 10;
+    var id: i64 = 1;
+    while (id <= 1_000_000) : (id += 1) {
+        const v = tableVal(id);
+        const g: usize = @intCast(@mod(id, 10));
+        if (v > 990000 and filter_len[g] < filter_cap) {
+            filter_ids[g][filter_len[g]] = @intCast(id);
+            filter_len[g] += 1;
+        }
+        if (v > top_vals[9]) {
+            var at: usize = 9;
+            while (at > 0 and top_vals[at - 1] < v) : (at -= 1) {
+                top_vals[at] = top_vals[at - 1];
+                topn_ids[at] = topn_ids[at - 1];
+            }
+            top_vals[at] = v;
+            topn_ids[at] = @intCast(id);
+        }
+    }
+}
 
 const Strategy = enum { block, spin, spec, affine, uring, uspin };
 
@@ -50,9 +107,11 @@ const Conn = struct {
     started: bool = false,
     in_buf: [buf_bytes]u8 = undefined,
     in_len: usize = 0,
-    out_buf: [buf_bytes]u8 = undefined,
+    out_buf: [out_bytes]u8 = undefined,
     out_len: usize = 0,
-    // Unnamed portal: bound key and per-column result formats.
+    statements: [max_statements]Statement = [_]Statement{.{}} ** max_statements,
+    // Unnamed portal: its statement's kind, bound key and result formats.
+    kind: Kind = .pk,
     key: i64 = 0,
     formats: [4]u8 = .{ 0, 0, 0, 0 },
     failed: bool = false,
@@ -154,10 +213,13 @@ const columns = [_]struct { name: []const u8, oid: u32, len: i16 }{
     .{ .name = "name", .oid = 25, .len = -1 },
 };
 
-fn rowDescription(o: *Out, formats: [4]u8) void {
+fn rowDescription(o: *Out, kind: Kind, formats: [4]u8) void {
+    // The filter and top-N cases select (id, val).
+    const pair = [_]@TypeOf(columns[0]){ columns[0], columns[2] };
+    const cols: []const @TypeOf(columns[0]) = if (kind == .filter or kind == .topn) &pair else &columns;
     o.begin('T');
-    o.u16v(columns.len);
-    for (columns, 0..) |col, i| {
+    o.u16v(@intCast(cols.len));
+    for (cols, 0..) |col, i| {
         o.bytes(col.name);
         o.bytes(&.{0});
         o.u32v(0);
@@ -189,6 +251,36 @@ fn dataRow(o: *Out, key: i64, formats: [4]u8) void {
     o.u32v(@intCast(s.len));
     o.bytes(s);
     o.end();
+}
+
+/// One (id, val) row in the requested formats.
+fn pairRow(o: *Out, id: i64, formats: [4]u8) void {
+    const values = [2]i64{ id, tableVal(id) };
+    o.begin('D');
+    o.u16v(2);
+    var text: [32]u8 = undefined;
+    for (values, 0..) |v, i| {
+        if (formats[i] == 1) {
+            o.u32v(4);
+            o.u32v(@bitCast(@as(i32, @truncate(v))));
+        } else {
+            const s = std.fmt.bufPrint(&text, "{d}", .{v}) catch unreachable;
+            o.u32v(@intCast(s.len));
+            o.bytes(s);
+        }
+    }
+    o.end();
+}
+
+fn complete(o: *Out, rows: usize) void {
+    var text: [32]u8 = undefined;
+    const s = std.fmt.bufPrint(&text, "SELECT {d}\x00", .{rows}) catch unreachable;
+    o.msg('C', s);
+}
+
+fn findStatement(c: *Conn, name: []const u8) ?*Statement {
+    for (&c.statements) |*s| if (s.used and std.mem.eql(u8, s.name[0..s.name_len], name)) return s;
+    return null;
 }
 
 fn cstring(b: []const u8, at: *usize) []const u8 {
@@ -242,6 +334,8 @@ fn handle(c: *Conn) u64 {
         at += len;
     }
     while (in.len - at >= 5) {
+        // Leave further requests unread while the output holds a large reply.
+        if (c.out_len + 40000 > out_bytes) break;
         const tag = in[at];
         const len = get32(in[at + 1 ..][0..4]);
         if (in.len - at < len + 1) break;
@@ -249,11 +343,24 @@ fn handle(c: *Conn) u64 {
         at += len + 1;
         if (c.failed and tag != 'S') continue;
         switch (tag) {
-            'P' => o.msg('1', ""),
+            'P' => {
+                var p: usize = 0;
+                const name = cstring(body, &p);
+                const sql = cstring(body, &p);
+                const slot = findStatement(c, name) orelse for (&c.statements) |*s| {
+                    if (!s.used) break s;
+                } else &c.statements[0];
+                slot.used = name.len <= slot.name.len;
+                slot.name_len = @min(name.len, slot.name.len);
+                @memcpy(slot.name[0..slot.name_len], name[0..slot.name_len]);
+                slot.kind = classify(sql);
+                o.msg('1', "");
+            },
             'B' => {
                 var p: usize = 0;
                 _ = cstring(body, &p); // portal
-                _ = cstring(body, &p); // statement
+                const statement_name = cstring(body, &p);
+                c.kind = if (findStatement(c, statement_name)) |s| s.kind else .other;
                 const nfmt = get16(body[p..]);
                 p += 2;
                 var pfmt: u16 = 0;
@@ -287,16 +394,36 @@ fn handle(c: *Conn) u64 {
             },
             'D' => {
                 if (body.len > 0 and body[0] == 'S') {
+                    var at_name: usize = 1;
+                    const kind = if (findStatement(c, cstring(body, &at_name))) |s| s.kind else .other;
                     o.begin('t');
-                    o.u16v(1);
-                    o.u32v(23);
+                    if (kind == .topn) {
+                        o.u16v(0);
+                    } else {
+                        o.u16v(1);
+                        o.u32v(23);
+                    }
                     o.end();
-                    rowDescription(&o, .{ 0, 0, 0, 0 });
-                } else rowDescription(&o, c.formats);
+                    rowDescription(&o, kind, .{ 0, 0, 0, 0 });
+                } else rowDescription(&o, c.kind, c.formats);
             },
             'E' => {
-                dataRow(&o, c.key, c.formats);
-                o.msg('C', "SELECT 1\x00");
+                switch (c.kind) {
+                    .filter => {
+                        const g: usize = if (c.key >= 0 and c.key < 10) @intCast(c.key) else 0;
+                        const n = if (c.key >= 0 and c.key < 10) filter_len[g] else 0;
+                        for (filter_ids[g][0..n]) |id| pairRow(&o, id, c.formats);
+                        complete(&o, n);
+                    },
+                    .topn => {
+                        for (topn_ids) |id| pairRow(&o, id, c.formats);
+                        complete(&o, topn_ids.len);
+                    },
+                    else => {
+                        dataRow(&o, c.key, c.formats);
+                        o.msg('C', "SELECT 1\x00");
+                    },
+                }
                 executes += 1;
             },
             'S' => {
@@ -647,6 +774,8 @@ pub fn main(init: std.process.Init.Minimal) void {
         std.debug.print("cannot listen on {d}\n", .{options.port});
         linux.exit_group(1);
     }
+    cannedResults();
+    std.debug.print("canned filter rows per grp: {any}\n", .{filter_len});
     for (workers[0..options.workers], 0..) |*w, index| {
         w.index = index;
         const uring = options.strategy == .uring or options.strategy == .uspin;
