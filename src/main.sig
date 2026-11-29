@@ -7,14 +7,15 @@ const io = sig.io;
 const fmt = sig.fmt;
 const process = sig.process;
 
-// .bss, given their defaults in place by initDatabase (ZPM mem_init): a
-// `.{}` initializer would embed the database's default image.
+// .bss, given their defaults once by initDatabase (ZPM mem_init.initFresh:
+// only the non-zero parts): a `.{}` initializer would embed the database's
+// default image.
 var database: ram.DefaultDatabase = undefined;
 var result: ram.DefaultDatabase.Result = undefined;
 
 fn initDatabase() void {
-    database.initInPlace();
-    result.initInPlace();
+    database.initFresh();
+    result.initFresh();
 }
 
 fn write(bytes: []const u8) !void {

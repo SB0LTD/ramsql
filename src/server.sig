@@ -434,7 +434,8 @@ const Reader=struct {
         try self.scratch.reserveCharged(&memory_ledger,try readerScratchBytes(workspace,selected_reader_value_bytes),workspace);
         errdefer self.scratch.close() catch @panic("lost failed reader scratch");
         const contexts=try self.metadata.memory.view(Raw.ReadContext,0,1);
-        contexts[0].initInPlace();
+        // Freshly mapped, so all zero: only the non-zero defaults are written.
+        contexts[0].initFresh();
         try contexts[0].bindMemoryFor(self.scratch.memory.bytes[0..workspace],selected_work_rows,selected_read_refs);
         // Value heap lane: a parallel read builds its computed out-of-line
         // values in this worker's own statement scratch, sized as the
@@ -1066,17 +1067,27 @@ const Client = struct {
     }
 };
 // The store, its persistence and the pre-startup queue start in .bss and get
-// their defaults in place at startup (resetGlobals, ZPM mem_init): `.{}`
-// would embed each type's default image in the executable
-// (test_reviewer_runtime).
+// their defaults at startup (resetGlobals, ZPM mem_init): `.{}` would embed
+// each type's default image in the executable (test_reviewer_runtime), and
+// a zero fill would make all of the store resident at once.
 var store: Store = undefined;
 var persistence: Persistence = undefined;
+var globals_fresh = true;
 
-/// Defaults of the large globals, without a default image.
+/// Defaults of the large globals, without a default image. The first call
+/// of the process finds them still all zero (.bss) and writes only their
+/// non-zero defaults (initFresh); a later one resets them in place.
 fn resetGlobals() void {
-    store.initInPlace();
-    Store.mem_init.initInPlace(Persistence, &persistence);
-    for (&overflow_cancels) |*pending| Store.mem_init.initInPlace(OverflowCancel, pending);
+    if (globals_fresh) {
+        store.initFresh();
+        Store.mem_init.initFresh(Persistence, &persistence);
+        for (&overflow_cancels) |*pending| Store.mem_init.initFresh(OverflowCancel, pending);
+    } else {
+        store.initInPlace();
+        Store.mem_init.initInPlace(Persistence, &persistence);
+        for (&overflow_cancels) |*pending| Store.mem_init.initInPlace(OverflowCancel, pending);
+    }
+    globals_fresh = false;
 }
 var checkpoint_every: u64 = 0;
 var last_checkpoint_attempt: u64 = 0;
@@ -2490,8 +2501,9 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: 
     try slot.metadata.reserve(&memory_ledger, @sizeOf(ClusterStore));
     const objects = try slot.metadata.memory.view(ClusterStore, 0, 1);
     const database = &objects[0];
-    // In place: `.{}` would embed ClusterStore's whole default image.
-    Store.mem_init.initInPlace(ClusterStore, database);
+    // A freshly mapped (all zero) region: write only the non-zero defaults;
+    // `.{}` would embed ClusterStore's whole default image.
+    Store.mem_init.initFresh(ClusterStore, database);
     slot.database = database;
     try slot.backing.reserve(&memory_ledger, plan.bytes);
     try bindStoragePlan(&database.store.database, &database.persistence.replay_scratch, &plan, slot.backing.memory.bytes);
