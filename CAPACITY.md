@@ -90,7 +90,10 @@ values or tens of thousands of small documents. The statement scratch is
 cast, `repeat`, an input function) keeps its result until the statement
 ends, so composing one value takes several times its size (a 1 MB jsonb
 document built from text takes about 9 MB). Heap and scratch add 80 MiB to
-`backing_bytes` for each database. Each read worker reserves its own
+`backing_bytes` for each database, plus under 16 bytes of padding before
+each: both start on a 16-byte boundary after the cursor pool, so growing an
+earlier region (such as `--query-refs`, 4 bytes each) moves `backing_bytes`
+in 16-byte steps. Each read worker reserves its own
 scratch of the same size, charged to admission only while a statement uses
 it, like client results (`read_context_payload_bytes_per_worker` includes
 it). Every client's result region grows by `--max-value-bytes` and its
