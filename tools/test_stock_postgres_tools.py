@@ -249,6 +249,7 @@ def main():
     parser.add_argument("--reference", choices=REFERENCES, required=True)
     parser.add_argument("--postgres-bin", type=Path)
     args = parser.parse_args()
+    os.environ["RAMSQL_POSTGRES_COMPAT"] = args.reference
     root = args.work_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     binary = args.binary.resolve()
@@ -261,6 +262,7 @@ def main():
     tools = Tools(root, args.postgres_bin, image)
     result = {}
     for name, check in (
+        ("version_profile", lambda db: check_tooling_profile(binary, db, args.reference)),
         ("namespace_acl", lambda db: check_namespaces(binary, db)),
         ("global_role_archives", lambda db: check_global_role_archives(binary, tools, db)),
         ("global_archives", lambda db: check_global_role_archives(binary, tools, db, scope="globals")),
@@ -321,11 +323,24 @@ def main():
     passed = all(item["passed"] for item in result.values())
     with binary.open("rb") as source:
         binary_hash = hashlib.file_digest(source, "sha256").hexdigest()
-    report = {"reference": args.reference, "binary_sha256": binary_hash, "passed": passed, "checks": result}
+    report = {"reference": args.reference, "postgres_compat_major": int(args.reference),
+              "binary_sha256": binary_hash, "passed": passed, "checks": result}
     text = json.dumps(report, indent=2)
     print(text)
     (root / "stock-tooling.json").write_text(text + "\n", encoding="utf-8")
     return 0 if passed else 1
+
+
+def check_tooling_profile(binary, native, reference):
+    with psycopg.connect(**native) as pg:
+        assert pg.info.server_version // 10000 == int(reference), "Native reference major differs from the requested suite"
+    with running_ramsql(binary, extra_arguments=("--workers", "1")) as candidate:
+        with psycopg.connect(**candidate) as ram:
+            version = ram.execute("SHOW server_version").fetchone()[0]
+            number = ram.execute("SHOW server_version_num").fetchone()[0]
+            assert ram.info.server_version == int(number) and int(number) // 10000 == int(reference)
+            assert ram.execute("SELECT current_setting('server_version'),current_setting('server_version_num')").fetchone() == (version, number)
+            assert ram.execute("SELECT version()").fetchone()[0].startswith("PostgreSQL " + version + " on ")
 
 
 def check_namespaces(binary, native):

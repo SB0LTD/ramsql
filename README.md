@@ -180,6 +180,15 @@ See [operations](OPERATIONS.md) for backup, restoration and failure handling.
 
 ## Client and SQL compatibility
 
+PostgreSQL 18 is the default tooling profile. Use `--postgres-compat 16` when
+exporting with stock PostgreSQL 16 tools; `pg_dump` refuses a server advertising
+a newer major version. The explicit profile keeps startup parameters,
+`SHOW server_version`, `current_setting` and `version()` consistent. Inspect
+`postgres_compat_major` in `--capabilities` to confirm the selection. Both
+profiles expose the supported SQL subset described below; neither implies full
+PostgreSQL release parity. Archive CI selects the matching profile and requires
+unmodified plain/custom dumps and restores in both directions.
+
 | Interface | Independently tested client | Current scope |
 | --- | --- | --- |
 | PostgreSQL v3, default | psycopg 3/libpq | SCRAM; simple/extended queries, prepared statements, portals, text/binary values, COPY subset and cancellation |
@@ -430,7 +439,7 @@ See [reproduction commands](benchmarks/production-20261026/README.md) and
 
 ## Build, test and review
 
-Use the complete [Sig 0.6.5 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.5-zig0.17.0.3c72687).
+Use the complete [Sig 0.6.6 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.6-zig0.17.0.a31d24c).
 `sig build` resolves ZPM through its immutable archive and SHA-256 pin.
 Prepare the pinned public runtime/build support from
 [`toolchains/sig-runtime.json`](toolchains/sig-runtime.json) first. This verifies
@@ -439,7 +448,7 @@ compiler/toolchain untouched. Only the selected library and build-support trees
 are extracted; compiler repository test fixtures are not package dependencies.
 
 ```sh
-python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.5/lib \
+python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.6/lib \
   --output .sig-cache/prepared-sdk
 export SIG_LIB_DIR="$PWD/.sig-cache/prepared-sdk/lib"
 ```
@@ -469,6 +478,13 @@ Six hosted targets: x86_64/AArch64 Linux GNU, macOS and Windows. Native AArch64
 SB0X (EL0 process channel) and SB0K (EL1 UART) use trusted, memory-only transport:
 **no hosted TCP, WAL or SCRAM**. QEMU ABI/transaction tests are distinct from
 testing a complete SB0S distribution.
+
+The development candidate uses Sig 0.6.6 and a pinned native compiler source
+with upstream AArch64 fixes. Both native protocol suites pass locally (SB0X:
+20 tests/1,010 assertions; SB0K: 17/996). ZPM initializes the PL011 receive FIFO
+before readiness. QEMU tests carry serial bytes over a binary socket backend
+to preserve control bytes on Windows; the guest still executes its actual UART
+or delegated channel. Fresh full-matrix CI remains required for publication.
 
 Publication waits for hosted tests, exact packaged binary execution on all six
 hosted targets, PostgreSQL 16/18 qualification, native SB0X/SB0K execution and

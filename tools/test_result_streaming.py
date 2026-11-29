@@ -129,7 +129,7 @@ def stalled(endpoint, control, mode):
             assert not wire.query("SET statement_timeout=1500")["errors"]
         # Change the receive budget after SYN negotiated window scaling. The
         # query is much larger than both socket buffers; don't read its output.
-        wire.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        wire.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
         wire.query("SELECT payload,payload,payload,payload,payload,payload,payload,payload FROM block_rows",
                    receive=False)
         wait_for(lambda: not lock_available(control), "Streaming query did not retain its table lock")
@@ -143,7 +143,7 @@ def stalled(endpoint, control, mode):
                 raise AssertionError("No stable unread output window before " + mode)
             if not select.select([wire.socket], [], [], 0.05)[0]:
                 continue
-            queued = len(wire.socket.recv(65536, socket.MSG_PEEK))
+            queued = len(wire.socket.recv(1024 * 1024, socket.MSG_PEEK))
             if queued != previous:
                 previous, stable_since = queued, time.monotonic()
             elif queued >= 1024 and time.monotonic() - stable_since >= 0.2:

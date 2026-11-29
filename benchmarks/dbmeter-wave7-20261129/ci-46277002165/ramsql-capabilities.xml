@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="dbmeter" tests="3" failures="0" errors="0" time="0.022">
+  <testcase classname="dbmeter.check" name="cap_a_text_200_bytes" time="0.015"/>
+  <testcase classname="dbmeter.check" name="cap_b_9_columns" time="0.002"/>
+  <testcase classname="dbmeter.check" name="cap_c_20_more_tables" time="0.006"/>
+</testsuite>

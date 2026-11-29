@@ -6,6 +6,18 @@ later binary.
 
 ## Unreleased
 
+- Add an explicit PostgreSQL 16 tooling profile, with PostgreSQL 18 remaining
+  the default. Keep startup, SHOW/current_setting, version() and detached reads
+  consistent; select the matching profile for stock PG16/18 archive CI, without
+  rewriting dumps or bypassing pg_dump's server-version check. Full archive
+  qualification on the final SDK/dependency pin remains required.
+
+- Update hosted tools to verified Sig 0.6.6 and native source `385e9158`,
+  including upstream AArch64 code-generation fixes. Initialize the QEMU virt
+  PL011 in pure Sig ZPM before native readiness and use a binary QEMU serial
+  backend in the test harness. Real native SB0X (20 tests/1,010 assertions) and
+  SB0K (17/996) pass locally. Full CI on the final candidate remains required.
+
 - Requalify the merged-wave boundary after hosted fetch-all passes every
   original query through 1M. Fix detached command-cycle idle bookkeeping and
   read-only transaction Describe; use explicit fail-closed ZPM recovery for

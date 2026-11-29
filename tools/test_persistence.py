@@ -22,6 +22,7 @@ import time
 import zlib
 
 import test_server as wire
+from postgres_profile import options as postgres_profile_options
 
 
 assertions = 0
@@ -51,7 +52,7 @@ class DurableServer:
         return [str(self.binary), "--serve", "--insecure-local", "--data", str(self.wal),
                 *(["--create-data"] if self.create else []),
                 *(["--max-prepared-transactions", str(self.prepared)] if self.prepared else []),
-                "--port", "0", "--idle-ms", "30000", "--max-clients", "8", *self.storage_options]
+                "--port", "0", "--idle-ms", "30000", "--max-clients", "8", *postgres_profile_options(), *self.storage_options]
 
     def __enter__(self):
         self.process = subprocess.Popen(self.command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,

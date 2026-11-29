@@ -333,7 +333,10 @@ def candidate_mode(work_directory, *, durable=False, scram=False, timezone_dir=N
 
 @contextmanager
 def running_ramsql(binary, legacy_cli=False, extra_arguments=(), *, data_path=None, create_data=False, auth=None, auth_list=None, startup_timeout=20):
+    from postgres_profile import options as postgres_profile_options
     command = [str(binary), "--serve", "--port", "0"]
+    if not legacy_cli:
+        command += postgres_profile_options()
     if data_path is not None:
         command += ["--data", str(data_path)] + (["--create-data"] if create_data else [])
     elif not legacy_cli:

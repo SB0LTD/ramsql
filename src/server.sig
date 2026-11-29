@@ -42,6 +42,7 @@ pub const Protocol = enum { postgres, mysql, mssql };
 pub const table_capacity = profile.tables;
 pub const Options = struct {
     protocol: Protocol = .postgres,
+    postgres_compat: stores.PostgresVersion = .pg18,
     port: ?u16 = null,
     mysql_port: ?u16 = null,
     mssql_port: ?u16 = null,
@@ -762,6 +763,7 @@ var bind_catalog_role = false;
 // run initializes free-slot metadata; accept initializes every live field.
 var clients: []Client = &.{};
 var selected_result_rows: usize = profile.result_rows;
+var selected_postgres_compat: stores.PostgresVersion = .pg18;
 var selected_work_rows:usize=profile.work_rows;
 var selected_read_refs:usize=0;
 var parallel = false;
@@ -1090,7 +1092,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.idle_transaction_after_flush_ms = 0;
     client.output = &.{};
     client.blocked = false;
-    client.connection = .{ .store = &store, .id = next_id };
+    client.connection = .{ .store = &store, .id = next_id, .postgres_version = selected_postgres_compat };
     next_id +%= 1;
     if (next_id == 0) next_id = 1;
     // Each branch initializes the union in place (a switch expression would
@@ -1507,6 +1509,8 @@ fn readContextPayload(options: Options, plan: *const StoragePlan) !usize {
 
 fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StoragePlan, read_payload: usize) !void {
     var buffer: [512]u8 = undefined;
+    try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
+        ",\"postgres_compat_major\":{d}", .{options.postgres_compat.major()}));
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"large_object_pages\":{d},\"large_object_version_slots\":{d},\"large_object_backing_bytes\":{d}",
         .{ options.large_object_pages, if (plan.large_object_layout) |layout| layout.versions else 0, plan.bytes - plan.table_bytes }));
@@ -2035,6 +2039,7 @@ fn loadAuthentication(options: Options) !void {
 }
 
 pub fn run(requested: Options) !void {
+    selected_postgres_compat = requested.postgres_compat;
     var options = requested;
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
     bind_catalog_role = options.auth_catalog_role or options.auth_credentials_file != null;

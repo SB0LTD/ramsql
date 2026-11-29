@@ -44,6 +44,15 @@ def main():
     assert described.returncode == 0 and not described.stderr, described
     caps = json.loads(described.stdout)
     assert caps['version'] == source_version() and caps['production_ready'] is False
+    assert caps['postgres_compat_major'] == 18
+    for major in ('16', '18'):
+        for command in ('--capabilities', '--machine-capacity'):
+            profile = run([command, '--workers', '1', '--postgres-compat', major])
+            assert profile.returncode == 0 and not profile.stderr, profile
+            assert json.loads(profile.stdout)['postgres_compat_major'] == int(major)
+    for major in ('15', '17', '19', '18.7', ''):
+        rejected = run(['--capabilities', '--postgres-compat', major])
+        assert rejected.returncode == 2 and not rejected.stdout and b'InvalidServerOptions' in rejected.stderr, rejected
     assert caps['rows_per_table'] == 1024 and caps['versions_per_table'] == 3072
     assert caps['backing_bytes'] > 0 and caps['columns'] > 0 and caps['result_rows'] > 0
     assert caps['tls'] is False and caps['bind'] == '127.0.0.1'
