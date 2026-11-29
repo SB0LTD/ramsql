@@ -61,12 +61,12 @@ jobs:
           O="$RUNNER_TEMP/tools/bin/ramsql-scan-oracle"
           lscpu | grep -E 'Model name'
           for round in 1 2; do
-            for mode in 0 1 2; do
+            for mode in 0 1 3; do
               "$O" subset 10 all $mode | sed "s/^{/{\"fold_mode\":$mode,\"round\":$round,/" | grep -E 's2_|s4_|q1_|q2_|q4_|s1_|s3_'
             done
           done
           for q in q1_region_month s4_segment_discount s2_category; do
-            for mode in 0 1; do
+            for mode in 0 3; do
               echo "== $q fold mode $mode"
               "$PERF" record -q -F 9999 -o p.data -- "$O" subset 300 $q $mode > /dev/null
               python .github/bench/ip_profile.py "$PERF" p.data "$O" 24
