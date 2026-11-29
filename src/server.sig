@@ -1137,17 +1137,34 @@ var group_commit: GroupCommit = .{};
 
 /// Only called with the writer gate held. A failed staging attempt leaves
 /// the old WAL authoritative. An uncertain manifest switch closes writes.
+/// `--checkpoint-every N` rotates as soon as N records were appended, also
+/// while commits are staged for group commit: they are settled here.
 fn maybeCheckpoint() void {
     if (checkpoint_every == 0 or store.storage_failed) return;
     const base = persistence.checkpointBaseSequence() orelse return;
     const sequence = persistence.sequence;
     if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
-    // The image must include every logged commit and the WAL handle must
-    // not change under a flusher: wait for staged commits to settle.
-    if (store.stagedCount() != 0) return;
-    group_commit.mutex.lock();
+    // The WAL handle must not change under a flusher. A flush in flight
+    // needs no gate, so it finishes; holding `mutex` keeps new ones out.
+    while (true) {
+        const epoch = group_commit.signal.epoch.load(.acquire);
+        group_commit.mutex.lock();
+        if (!group_commit.flushing) break;
+        group_commit.mutex.unlock();
+        group_commit.signal.wait(epoch, 50);
+    }
     defer group_commit.mutex.unlock();
-    if (group_commit.flushing) return;
+    // The image must include every logged commit: flush and publish the
+    // staged ones now. Their owners find them published (or failed, never
+    // acknowledged) when they take the gate again in settleCommit.
+    if (store.stagedCount() != 0) {
+        store.settleStaged() catch |err| {
+            persistence.file.poison();
+            dataNotice(@errorName(err), " (group commit flush failed; writes disabled)\n");
+            return;
+        };
+        notification_sequence.store(store.database.notificationSequence(), .release);
+    }
     last_checkpoint_attempt = sequence;
     persistence.rotateCheckpoint(recovery_buffer, null) catch |err| {
         const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";

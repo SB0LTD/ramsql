@@ -261,7 +261,9 @@ restarts through the checkpoint stem. Each later commit belongs to the selected
 generation, so restarting from the original WAL would serve stale data.
 Omit `--checkpoint-every` to resume the selected WAL with automatic rotation
 disabled. Rotation counts newly appended WAL records from startup or the last
-rotation attempt, including batches recorded as one WAL entry.
+rotation attempt, including batches recorded as one WAL entry. A due rotation
+is not deferred by group commit: it first flushes and publishes the commits
+still waiting for their flush.
 
 The server holds its database write gate while sealing the image and handing
 off to the new WAL. This can stall queries in proportion to database size.
