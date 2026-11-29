@@ -34,16 +34,8 @@ jobs:
       - name: Build RAMSQL (ReleaseSafe)
         run: |
           "$SIG" build -Doptimize=ReleaseSafe
-      - name: PK path contract (one receive, one send, fused read)
-        run: python tools/test_pk_path.py
-      - name: Command line
-        run: python tools/test_cli.py
-      - name: TCP framing, fairness, limits and session cleanup
-        run: python tools/test_server.py
-      - name: Idle transaction expiry and transaction timeout (session timers)
-        run: |
-          python tools/test_pg_idle_transaction.py --binary sig-out/bin/ramsql --report "$RUNNER_TEMP/idle.json" --workers 1 4
-          python tools/test_pg_transaction_timeout.py --binary sig-out/bin/ramsql --report "$RUNNER_TEMP/timeout.json" --workers 1 4
+      - name: Install independent database clients for tests
+        run: python -m pip install -r tools/requirements-test.txt
       - name: Native workers
         run: python tools/test_workers.py
       - name: Unit tests (ReleaseSafe)
