@@ -34,7 +34,10 @@ guarantee that every statement fits.
 | `--result-rows N` | 8,192 | Rows one statement returns (also cursors' and COPY TO's source) | 54000 (RowCapacity) |
 | `--tx-writes N` | the largest table's versions (4,096 to 1,048,576) | Rows (and catalog entries) one transaction changes | 53200 (WriteSetCapacity) |
 | `--bulk-write-sets N` | 2 | Transactions at once that change more than 4,096 rows (`-Dtx-writes`) | 53200 |
-| `--transaction-bytes N` | 512 x `--tx-writes`, between 1 MiB and 64 MiB | One transaction's encoded change record, and the WAL recovery buffer | 53200 (TransactionLogCapacity) |
+| `--transaction-bytes N` | 512 x `--tx-writes`, between 1 MiB and 64 MiB, and at least 2 x `--max-value-bytes` + 64 KiB | One transaction's encoded change record (including every out-of-line value it writes), and the WAL recovery buffer | 53200 (TransactionLogCapacity) |
+| `--value-heap-bytes N` | 64 MiB (0 turns out-of-line values off) | Stored values longer than `-Dtext-bytes`, all tables of one database | 53200 ("value heap exhausted"; the statement rolls back) |
+| `--max-value-bytes N` | 1 MiB (at most the heap) | One text, varchar, json, jsonb or bytea value, stored or computed; also one string literal | 54000 |
+| `--value-scratch-bytes N` | 16 x `--max-value-bytes` | Out-of-line values one statement computes, kept until it ends (per database, and per read worker) | 54000 (WorkspaceCapacity) |
 | `--cursor-rows N` | max(`-Dcursor-rows` 4,096, 2 x `--result-rows`) | Materialized cursor rows of all sessions: DECLARE and PL/pgSQL FOR loops. One cursor or loop query must also fit `--result-rows` | 54000 |
 | `--max-clients N` | 16 (1..60, or 128 with `-Dhosted-client-ceiling=128`) | Connections | 53300 |
 | `--workers auto\|N` | automatic | Socket reactors and concurrent PostgreSQL readers; writes share one SQL lane | startup error |
@@ -67,6 +70,50 @@ about two row images for each updated row. **Never restart with a smaller
 largest record in the WAL. A smaller buffer refuses to start, and nothing is
 lost.
 
+### Out-of-line values
+
+A text-like value (text, varchar, json, jsonb, bytea) of at most
+`-Dtext-bytes` stays inside its cell. A longer one is stored out of line in
+the database's value heap, built in the statement scratch and copied into
+each client's result (ZPM value heap, `docs/SQL_VALUE_HEAP.md`). An UPDATE
+that does not change a large column shares its bytes with the old version.
+Heap blocks are reclaimed with the row versions that hold them: when an
+allocation does not fit, dead versions no snapshot sees are vacuumed and
+unreferenced blocks are swept. Values replay from the WAL into the heap.
+
+The defaults are chosen for production JSON documents and text on a
+modest host. One value up to 1 MiB covers documents and long text; values
+still arrive inside one PostgreSQL message (64 KiB, see Fixed limits), so
+larger ones are built on the server. The 64 MiB heap holds 64 maximum
+values or tens of thousands of small documents. The statement scratch is
+16 x `--max-value-bytes` (16 MiB): every step that builds a value (`||`, a
+cast, `repeat`, an input function) keeps its result until the statement
+ends, so composing one value takes several times its size (a 1 MB jsonb
+document built from text takes about 9 MB). Heap and scratch add 80 MiB to
+`backing_bytes` for each database. Each read worker reserves its own
+scratch of the same size, charged to admission only while a statement uses
+it, like client results (`read_context_payload_bytes_per_worker` includes
+it). Every client's result region grows by `--max-value-bytes` and its
+response buffer by twice that (text output of bytea is twice its size);
+admission still charges the bounded working set, and the pages are returned
+once the response is sent. `--transaction-bytes` defaults to at least two
+maximum values plus 64 KiB, because a change record carries every value a
+transaction writes; with the stock profile its default (4 MiB) is already
+larger. An explicit smaller `--transaction-bytes` lowers the default
+maximum value to fit two of them. Raise the three value options together
+for larger values; `--value-heap-bytes 0` keeps every value within
+`-Dtext-bytes` (54000 TextCapacity), as before.
+
+`--capabilities` reports `value_heap_bytes`, `value_scratch_bytes`,
+`max_value_bytes` and `result_value_bytes_per_client`. Out of line today:
+stored text, varchar, json, jsonb and bytea; computed `||`, `repeat`,
+`upper`/`lower` and the other string functions, casts between text, json
+and jsonb, text and bytea input, `string_agg`, `json_agg` and `jsonb_agg`
+(ZPM `docs/SQL_VALUE_HEAP.md` lists them). Other producers (`format`,
+`concat`, `encode`/`decode`, a bytea-to-text cast, regex functions, JSON
+builders, `array_agg`) still return 54000 beyond `-Dtext-bytes`. Routine
+variables and cursor rows keep values within `-Dtext-bytes`.
+
 `--rows`, `--versions`, `--work-rows` and `--tx-writes` scale together by
 default, up to 1,048,576 rows. Raising `--rows` alone lets one statement
 sort, group or rewrite a whole table of that size. Beyond it, or to trade
@@ -89,7 +136,7 @@ them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 | `-Dtables` | 8 (hosted 32; 1..255) | Tables, views, materialized views, partitions and every session's temporary relations, together | 54000 (TableCapacity) |
 | `-Dcolumns` | 8 (hosted 9; 1..255) | Stored columns per table, view, CTAS and VALUES row; ORDER BY / GROUP BY keys | 54000 (ColumnCapacity) |
 | `-Dprojection-columns` | 48 | SELECT result columns | 54000 |
-| `-Dtext-bytes` | 128 (hosted 200; 1..65,535) | Every text, varchar, json, jsonb, bytea and array value, including computed values and literals | 54000 (TextCapacity) |
+| `-Dtext-bytes` | 128 (hosted 200; 1..65,535) | Inline threshold: text, varchar, json, jsonb and bytea values up to this size stay in their cell; longer ones go out of line (see Out-of-line values). With `--value-heap-bytes 0`, and for arrays, records, ranges, xml and producers that do not spill yet, it bounds every value | 54000 (TextCapacity) |
 | `-Drelations` | 16 | FROM items per query block | 54001 |
 | `-Dsubqueries` | 32 | Query blocks per statement: subqueries, CTE bodies, 2 per UNION branch (so 16 branches) | 54001 |
 | `-Dctes` | 16 | CTEs per statement | 54001 |
@@ -207,10 +254,13 @@ profile at the default `--result-rows 8192`:
 
 | Part | Bytes per client |
 | --- | ---: |
-| `result_bytes_per_client` | 86,034,528 (82 MiB) |
-| `output_bytes_per_client` | 258,152,976 (246 MiB) |
-| client metadata (`client_metadata_bytes / max_clients`) | 1,314,000 |
+| `result_bytes_per_client` | 87,083,104 (83 MiB) |
+| `output_bytes_per_client` | 260,250,128 (248 MiB) |
+| client metadata (`client_metadata_bytes / max_clients`) | 1,373,712 |
 
+The result region also holds `result_value_bytes_per_client`
+(`--max-value-bytes`) for the out-of-line values of one result, and the
+response buffer twice that; both are included in the two figures above.
 The result and response pages are mapped when a client is accepted and
 released when it disconnects. Lower `--result-rows` to admit more clients in
 less memory. Raising `--result-rows`, `-Dprojection-columns`,
@@ -226,9 +276,10 @@ stream past it. Bounded result streaming is in progress separately.
 These cannot reach native values by raising an option:
 
 - **Value width** (`-Dtext-bytes`): every cell has room for the widest
-  value, so memory is `versions x columns x text-bytes`. PostgreSQL allows
-  1 GB values out of line. Large objects (`lo_*`) are the only out-of-line
-  storage today.
+  inline value, so memory is `versions x columns x text-bytes`. Longer
+  values go out of line into the value heap, up to `--max-value-bytes`
+  (PostgreSQL: 1 GB). One value must fit the heap, the statement scratch,
+  a client's result region and a change record.
 - **Table slots** (`-Dtables`): every slot reserves its rows, versions and
   indexes, views and temporary relations included. At most 255, because
   change records store a one-byte slot. Use `--table-rows` to give small

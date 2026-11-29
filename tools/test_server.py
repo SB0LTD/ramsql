@@ -8,6 +8,7 @@ This checks RAMSQL's documented SQL subset, not full PostgreSQL SQL semantics.
 import argparse
 from collections import deque
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -904,6 +905,78 @@ def test_activity_and_signals(binary):
                 pg.ok(f"SET application_name = '{name}'")
                 return pg, pid, pg.sock.getsockname()[1]
 
+            a, a_pid, a_port = open_client("activity-a")
+            b, b_pid, b_port = open_client("activity-b")
+            a.ok("SELECT pg_backend_pid()", [[str(a_pid)]])
+            listing = ("SELECT pid, datname, usename, application_name, client_addr::text, client_port, "
+                       "backend_start <= now(), state, backend_type FROM pg_stat_activity ORDER BY pid")
+            expected = sorted([[str(a_pid), "ramsql", "ramsql", "activity-a", "127.0.0.1/32", str(a_port), "t", "active", "client backend"],
+                               [str(b_pid), "ramsql", "ramsql", "activity-b", "127.0.0.1/32", str(b_port), "t", "idle", "client backend"]],
+                              key=lambda row: int(row[0]))
+            a.ok(listing, expected)
+            # Statements of a transaction block run on the exclusive lane,
+            # which records them (parallel reads do not; OPERATIONS.md).
+            b.ok("BEGIN", status=b"T")
+            b.ok("SELECT 41 + 1", [["42"]], status=b"T")
+            a.ok(f"SELECT query, state, xact_start IS NOT NULL FROM pg_stat_activity WHERE pid = {b_pid}",
+                 [["SELECT 41 + 1", "idle in transaction", "t"]])
+            own = "SELECT query FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+            a.ok(own, [[own]])
+            # A statement longer than -Dtext-bytes does not break the view.
+            long_statement = "SELECT '" + "q" * 300 + "' IS NOT NULL"
+            b.ok(long_statement, [["t"]], status=b"T")
+            shown = rows(a.ok(f"SELECT query FROM pg_stat_activity WHERE pid = {b_pid}"))
+            check(len(shown) == 1 and long_statement.startswith(shown[0][0]) and len(shown[0][0]) >= 100, shown)
+            b.ok("COMMIT")
+            a.ok(f"SELECT state, xact_start IS NULL FROM pg_stat_activity WHERE pid = {b_pid}", [["idle", "t"]])
+
+            # Unknown pid: false with PostgreSQL's WARNING; own statement: 57014.
+            messages = a.ok("SELECT pg_terminate_backend(999999)", [["f"]])
+            check(any(b"PID 999999 is not a PostgreSQL backend process" in body for body in notices(messages)), "missing WARNING")
+            expect_error(a.query("SELECT pg_cancel_backend(pg_backend_pid())"), "57014")
+
+            # A statement parked on a lock: cancel (57014), then terminate.
+            a.ok("CREATE TABLE activity_locks (id INT PRIMARY KEY)")
+            a.ok("BEGIN", status=b"T")
+            a.ok("LOCK TABLE activity_locks IN ACCESS EXCLUSIVE MODE", status=b"T")
+            b.sock.sendall(query_packet("SELECT * FROM activity_locks"))
+            waiting = f"SELECT state, wait_event_type, wait_event FROM pg_stat_activity WHERE pid = {b_pid}"
+            wait_rows(a, waiting, [["active", "Lock", "relation"]], status=b"T")
+            a.ok(f"SELECT pg_cancel_backend({b_pid})", [["t"]], status=b"T")
+            expect_error(b.ready(), "57014")
+            b.ok("SELECT 1", [["1"]])
+            b.sock.sendall(query_packet("SELECT * FROM activity_locks"))
+            wait_rows(a, waiting, [["active", "Lock", "relation"]], status=b"T")
+            a.ok(f"SELECT pg_terminate_backend({b_pid})", [["t"]], status=b"T")
+            expect_terminated(b)
+            a.ok("ROLLBACK")
+
+            # Idle in transaction holding locks: rolled back, locks released.
+            c, c_pid, _ = open_client("activity-c")
+            c.ok("BEGIN", status=b"T")
+            c.ok("INSERT INTO activity_locks VALUES (1)", status=b"T")
+            c.ok("LOCK TABLE activity_locks IN ACCESS EXCLUSIVE MODE", status=b"T")
+            a.ok(f"SELECT state FROM pg_stat_activity WHERE pid = {c_pid}", [["idle in transaction"]])
+            a.ok(f"SELECT pg_terminate_backend({c_pid})", [["t"]])
+            expect_terminated(c)
+            wait_rows(a, "SELECT count(*) FROM pg_stat_activity", [["1"]])
+            a.ok("BEGIN", status=b"T")
+            a.ok("SET LOCAL lock_timeout = 2000", status=b"T")
+            a.ok("LOCK TABLE activity_locks IN ACCESS EXCLUSIVE MODE", status=b"T")
+            a.ok("SELECT count(*) FROM activity_locks", [["0"]], status=b"T")
+            a.ok("ROLLBACK")
+
+            # Its own session: FATAL 57P01 replaces the statement's reply.
+            d, _, _ = open_client("activity-d")
+            d.sock.sendall(query_packet("SELECT pg_terminate_backend(pg_backend_pid())"))
+            expect_terminated(d)
+            wait_rows(a, "SELECT count(*) FROM pg_stat_activity", [["1"]])
+            a.ok("SELECT 1", [["1"]])
+            check(server.process.poll() is None, f"server exited: {list(server.errors)!r}")
+        finally:
+            for pg in clients:
+                pg.close()
+
 
 def test_random_and_sleep(server):
     """Store.entropy and Store.sleep (ZPM functions lane)."""
@@ -937,6 +1010,62 @@ def test_random_and_sleep(server):
         pg.ok("SELECT 1", [["1"]])
     finally:
         pg.close()
+
+
+def test_out_of_line_values(binary):
+    """Values longer than -Dtext-bytes in the value heap (ZPM B12 wave 7), on
+    the exclusive lane and, with --workers, on the parallel read lane."""
+    caps = json.loads(subprocess.check_output([str(binary), "--capabilities"]))
+    mib = 1024 * 1024
+    check(caps["value_heap_bytes"] == 64 * mib and caps["max_value_bytes"] == mib and
+          caps["value_scratch_bytes"] == 16 * mib and caps["result_value_bytes_per_client"] == mib, caps)
+    check(caps["runtime_transaction_bytes"] >= 2 * caps["max_value_bytes"], caps)
+    off = json.loads(subprocess.check_output([str(binary), "--capabilities", "--value-heap-bytes", "0"]))
+    check(off["value_heap_bytes"] == off["max_value_bytes"] == off["result_value_bytes_per_client"] == 0, off)
+    check(0 <= caps["backing_bytes"] - off["backing_bytes"] - 80 * mib < 16, (off["backing_bytes"], caps["backing_bytes"]))
+    for bad in (("--max-value-bytes", "1"), ("--value-heap-bytes", "1048576", "--max-value-bytes", "2097152"),
+                ("--value-heap-bytes", "0", "--max-value-bytes", "4096"),
+                ("--max-value-bytes", "1048576", "--value-scratch-bytes", "4096"),
+                ("--transaction-bytes", "1048576", "--max-value-bytes", "2097152")):
+        refused = subprocess.run([str(binary), "--capabilities", *bad], capture_output=True, text=True)
+        check(refused.returncode != 0 and "InvalidServerOptions" in refused.stderr, f"{bad}: {refused.stderr!r}")
+    # Defaults follow an explicit change-record buffer: two values fit it.
+    small = json.loads(subprocess.check_output([str(binary), "--capabilities", "--transaction-bytes", str(mib)]))
+    check(small["max_value_bytes"] == (mib - 65536) // 2 and small["runtime_transaction_bytes"] == mib, small)
+    larger = json.loads(subprocess.check_output([str(binary), "--capabilities", "--max-value-bytes", str(8 * mib),
+                                                 "--value-heap-bytes", str(32 * mib)]))
+    check(larger["value_scratch_bytes"] == 128 * mib and larger["runtime_transaction_bytes"] >= 16 * mib + 65536, larger)
+
+    text = "y" * 100000
+    document = '{"k": "' + "x" * 1000000 + '"}'
+    with Server(binary) as server:
+        with connection(server) as pg:
+            pg.ok("CREATE TABLE wide_values (id INT PRIMARY KEY, j JSONB, t TEXT, b BYTEA)")
+            pg.ok("INSERT INTO wide_values VALUES (1, ('{\"k\": \"' || repeat('x', 1000000) || '\"}')::jsonb, "
+                  "repeat('y', 100000), ('\\x' || repeat('ab', 50000))::bytea)")
+            pg.ok("INSERT INTO wide_values VALUES (2, '{\"k\": \"small\"}', 'short', '\\x01')")
+            pg.ok("SELECT id, length(j ->> 'k'), length(t), md5(t) FROM wide_values ORDER BY id",
+                  [["1", "1000000", "100000", hashlib.md5(text.encode()).hexdigest()],
+                   ["2", "5", "5", hashlib.md5(b"short").hexdigest()]])
+            pg.ok("SELECT j, t FROM wide_values WHERE id = 1", [[document, text]])
+            pg.ok("SELECT b FROM wide_values WHERE id = 1", [["\\x" + "ab" * 50000]])
+            # An UPDATE of another column shares the value; changing it
+            # stores a new one.
+            pg.ok("UPDATE wide_values SET t = t || 'z' WHERE id = 1")
+            pg.ok("UPDATE wide_values SET b = NULL WHERE id = 1")
+            pg.ok("SELECT length(t), right(t, 2), length(j ->> 'k') FROM wide_values WHERE id = 1", [["100001", "yz", "1000000"]])
+            pg.ok("SELECT length(repeat('z', 1000000)), length(repeat('z', 1000000) || 'q')", [["1000000", "1000001"]])
+            expect_error(pg.query("SELECT repeat('z', 2000000)"), "54000")
+            # Rewriting a value many times reclaims the 64 MiB heap.
+            for round_number in range(80):
+                pg.ok(f"UPDATE wide_values SET t = repeat('{chr(97 + round_number % 26)}', 1000000) WHERE id = 1")
+            pg.ok("SELECT length(t), left(t, 1) FROM wide_values WHERE id = 1", [["1000000", chr(97 + 79 % 26)]])
+            pg.ok("DELETE FROM wide_values WHERE id = 1")
+            pg.ok("SELECT count(*) FROM wide_values", [["1"]])
+    with Server(binary, extra_arguments=("--value-heap-bytes", "0")) as server:
+        with connection(server) as pg:
+            expect_error(pg.query("SELECT repeat('z', 1000)"), "54000")
+
 
 def main():
     global cases
@@ -978,6 +1107,8 @@ def main():
     if args.integral_version_banks:
         test_integral_version_banks(binary)
         cases += 1
+    test_out_of_line_values(binary)
+    cases += 1
     print(json.dumps({"suite": "server", "pass": True, "cases": cases,
                       "assertions": assertions, "seconds": round(time.monotonic() - started, 3)}))
 

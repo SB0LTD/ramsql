@@ -99,6 +99,14 @@ pub const Options = struct {
     /// the write sets (storagePlan). Never lower it below a value that wrote
     /// the WAL: recovery needs the largest record.
     transaction_bytes: ?usize = null,
+    /// Values longer than -Dtext-bytes (ZPM value heap, B12 wave 7;
+    /// CAPACITY.md): the shared heap that stores them, the statement
+    /// scratch that builds them and the longest one value. null selects
+    /// valuePlan's defaults; a zero heap keeps every value within
+    /// -Dtext-bytes (54000 beyond), as builds before the value heap did.
+    value_heap_bytes: ?usize = null,
+    value_scratch_bytes: ?usize = null,
+    max_value_bytes: ?usize = null,
     work_rows: usize = profile.work_rows,
     result_rows: usize = profile.result_rows,
     memory_budget: ?u64 = null,
@@ -240,6 +248,7 @@ fn wallClock() ?i64 {
     const unix_us = wall_clock.nowUs() catch return null;
     return sql.temporal.fromUnixUs(unix_us);
 }
+
 /// Store.entropy (ZPM functions lane): the operating system's CSPRNG for
 /// gen_random_uuid, uuidv7, pgcrypto's random functions and random()'s
 /// first seed. Without it those functions raise XX000.
@@ -422,22 +431,45 @@ const Reader=struct {
     scratch:owned_pages.Region=.{},
     context:?*Raw.ReadContext=null,
     retry_at:i64=0,
+    /// Offset of the statement value scratch in `scratch` (0: none).
+    value_offset:usize=0,
     fn provision(self:*Reader) !void {
         if(self.context!=null) return;
         lockMemory();defer unlockMemory();
         try refreshMemoryBudget();
         try self.metadata.reserve(&memory_ledger,@sizeOf(Raw.ReadContext));
         errdefer self.metadata.close() catch @panic("lost failed reader metadata");
-        try self.scratch.reserve(&memory_ledger,try Raw.ReadContext.backingBytesFor(selected_work_rows,selected_read_refs));
+        const workspace=std.mem.alignForward(usize,try Raw.ReadContext.backingBytesFor(selected_work_rows,selected_read_refs),16);
+        // The value scratch is charged like a client's result values: only
+        // a statement that builds large values touches it, the machine
+        // sampler sees those pages, and releaseValues returns them.
+        try self.scratch.reserveCharged(&memory_ledger,try readerScratchBytes(workspace,selected_reader_value_bytes),workspace);
         errdefer self.scratch.close() catch @panic("lost failed reader scratch");
         const contexts=try self.metadata.memory.view(Raw.ReadContext,0,1);
         contexts[0]=.{};
-        try contexts[0].bindMemoryFor(self.scratch.memory.bytes,selected_work_rows,selected_read_refs);
+        try contexts[0].bindMemoryFor(self.scratch.memory.bytes[0..workspace],selected_work_rows,selected_read_refs);
+        // Value heap lane: a parallel read builds its computed out-of-line
+        // values in this worker's own statement scratch, sized as the
+        // exclusive lane's (--value-scratch-bytes), not in the context's
+        // small built-in area.
+        if (selected_reader_value_bytes != 0)
+            contexts[0].workspace.query.value_region = self.scratch.memory.bytes[workspace..][0..selected_reader_value_bytes];
+        self.value_offset=if (selected_reader_value_bytes != 0) workspace else 0;
         self.context=&contexts[0];
+    }
+    /// After a read that built more than the response charge of large
+    /// values, return those scratch pages (PERF-16).
+    fn releaseValues(self:*Reader) void {
+        const context=self.context orelse return;
+        if(self.value_offset==0 or context.workspace.query.values.used<=client_output_charge) return;
+        const bytes=self.scratch.memory.bytes;
+        self.scratch.memory.discard(self.value_offset,bytes.len-self.value_offset) catch {};
+        context.workspace.query.values.used=0;
     }
     fn close(self:*Reader) void {
         lockMemory();defer unlockMemory();
         self.context=null;
+        self.value_offset=0;
         self.scratch.close() catch @panic("lost read workspace ownership");
         self.metadata.close() catch @panic("lost read context ownership");
         self.retry_at=0;
@@ -486,6 +518,8 @@ const Client = struct {
     /// High-water marks since the last page release (PERF-16).
     result_rows_high: usize = 0,
     output_high: usize = 0,
+    /// Result value bytes high-water mark (out-of-line values, PERF-16).
+    result_values_high: usize = 0,
     /// pg_stat_activity: peer address text, port and connection start.
     peer_address: [15]u8 = undefined,
     peer_address_len: u8 = 0,
@@ -785,7 +819,7 @@ const Client = struct {
         const context=reader.context.?;
         // Protocol Describe may lend stack-local interpolation text. No plan
         // or source reference survives the complete codec call or worker reuse.
-        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};}
+        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();}
         self.cancel_request.store(0,.release);
         self.connection.execution.reset(store.max_query_work);
         self.connection.execution.context=self;self.connection.execution.poll=pollRead;
@@ -795,6 +829,9 @@ const Client = struct {
         // cache miss here hands off an ordinary Bind, which evaluates no SQL.
         const statement_us = if (key_exchange == null) wallClock() else null;
         context.session=self.connection.detachedReadSession(&self.connection.execution,statement_us);
+        // Bound value memory: computed values may go out of line into the
+        // worker's scratch (Reader.provision), as on the exclusive lane.
+        if (selected_reader_value_bytes != 0) context.session.max_value_bytes = selected_max_value_bytes;
         context.dialect=.postgres;
         const snapshot: Raw.Snapshot = .{.csn=store.database.csn};
         var prepared_primary_key = false;
@@ -1012,6 +1049,12 @@ const Client = struct {
             .mssql => |*session| session.result.row_count,
         };
         self.result_rows_high = @max(self.result_rows_high, rows);
+        const values = switch (self.session) {
+            .postgres => |*session| session.result.values.used,
+            .mysql => |*session| session.result.values.used,
+            .mssql => |*session| session.result.values.used,
+        };
+        self.result_values_high = @max(self.result_values_high, values);
     }
 
     /// PERF-16: once a large result has been sent and nothing can read the
@@ -1025,10 +1068,16 @@ const Client = struct {
             self.output_region.memory.discard(keep, self.output_region.memory.bytes.len - keep) catch {};
             self.output_high = 0;
         }
-        if (self.result_rows_high > client_result_charge_rows and self.protocol == .postgres and self.session.postgres.resultStorageIdle()) {
+        // Large out-of-line values of a result live after its rows (value
+        // heap lane): a result that used more than the response charge of
+        // them returns those pages too.
+        if ((self.result_rows_high > client_result_charge_rows or self.result_values_high > client_output_charge) and
+            self.protocol == .postgres and self.session.postgres.resultStorageIdle())
+        {
             const keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
             if (self.result_region.memory.bytes.len > keep) self.result_region.memory.discard(keep, self.result_region.memory.bytes.len - keep) catch {};
             self.result_rows_high = 0;
+            self.result_values_high = 0;
         }
     }
 };
@@ -1147,6 +1196,11 @@ var bind_catalog_role = false;
 // run initializes free-slot metadata; accept initializes every live field.
 var clients: []Client = &.{};
 var selected_result_rows: usize = profile.result_rows;
+/// Out-of-line value bytes of each client's result, of each read worker's
+/// statement scratch, and the longest value (ValuePlan; 0: value heap off).
+var selected_result_value_bytes: usize = 0;
+var selected_reader_value_bytes: usize = 0;
+var selected_max_value_bytes: usize = 0;
 var selected_work_rows:usize=profile.work_rows;
 var selected_read_refs:usize=0;
 var parallel = false;
@@ -1251,12 +1305,33 @@ fn responseBytes(rows: usize) !usize {
     return amount[0];
 }
 
+/// A client's result region: its rows, the built-in wide-value area and
+/// `values` more bytes for the out-of-line values of one result (value
+/// heap lane; ValuePlan.result_value_bytes).
+fn clientResultBytes(rows: usize, values: usize) !usize {
+    return std.math.add(usize, try Raw.Result.rowBytes(rows), values) catch error.InvalidServerOptions;
+}
+
+/// A client's response buffer. Text output of an out-of-line value can be
+/// twice its stored bytes (bytea hex), so the buffer grows by twice the
+/// result's out-of-line value bytes.
+/// One read worker's scratch: its query workspace (16-byte aligned) and
+/// its statement value scratch.
+fn readerScratchBytes(workspace: usize, values: usize) !usize {
+    return std.math.add(usize, std.mem.alignForward(usize, workspace, 16), values) catch error.InvalidServerOptions;
+}
+
+fn clientResponseBytes(rows: usize, values: usize) !usize {
+    const doubled = std.math.mul(usize, values, 2) catch return error.InvalidServerOptions;
+    return std.math.add(usize, try responseBytes(rows), doubled) catch error.InvalidServerOptions;
+}
+
 fn provisionClient(client: *Client) !void {
     lockMemory();defer unlockMemory();
     try refreshMemoryBudget();
-    try client.result_region.reserveCharged(&memory_ledger,try Raw.Result.rowBytes(selected_result_rows),try clientResultCharge(selected_result_rows));
+    try client.result_region.reserveCharged(&memory_ledger,try clientResultBytes(selected_result_rows,selected_result_value_bytes),try clientResultCharge(selected_result_rows));
     errdefer client.result_region.close() catch @panic("lost failed client result ownership");
-    try client.output_region.reserveCharged(&memory_ledger,try responseBytes(selected_result_rows),try clientOutputCharge(selected_result_rows));
+    try client.output_region.reserveCharged(&memory_ledger,try clientResponseBytes(selected_result_rows,selected_result_value_bytes),try clientOutputCharge(selected_result_rows));
     errdefer client.output_region.close() catch @panic("lost failed client response ownership");
     switch (client.session) {
         .postgres => |*session| try session.result.bindMemory(client.result_region.memory.bytes, selected_result_rows),
@@ -1588,6 +1663,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.notify_seen = 0;
     client.result_rows_high = 0;
     client.output_high = 0;
+    client.result_values_high = 0;
     client.reader=if(parallel) &reactors[slot % reactor_count].reader else null;client.read_deadline=null;
     client.idle_transaction_deadline = null;
     client.idle_transaction_after_flush_ms = 0;
@@ -1956,6 +2032,12 @@ const StoragePlan = struct {
     write_base: usize,
     write_bulk_count: usize,
     transaction_bytes: usize,
+    /// The value heap and statement scratch after the cursor pool (value
+    /// heap lane); both empty when values stay inline.
+    values: ValuePlan,
+    cursor_end: usize,
+    value_heap_start: usize,
+    value_scratch_start: usize,
     workspace_bytes: usize,
     result_bytes: usize,
     response_bytes: usize,
@@ -1965,6 +2047,62 @@ const StoragePlan = struct {
 /// Runtime defaults that follow the table size stop here (capacity lane):
 /// larger tables set --work-rows / --tx-writes explicitly.
 pub const default_ceiling: usize = 1 << 20;
+
+/// Out-of-line value defaults (ZPM value heap, B12 wave 7; CAPACITY.md
+/// explains the choice): one value up to 1 MiB, a 64 MiB heap of stored
+/// values per database, and 16 MiB of statement scratch.
+pub const default_max_value_bytes: usize = 1024 * 1024;
+pub const default_value_heap_bytes: usize = 64 * 1024 * 1024;
+/// Statement scratch per maximum value: every step that builds a value
+/// (`||`, a cast, an input function) keeps its result until the statement
+/// ends, so composing one value takes several times its size (a 1 MB jsonb
+/// document from text: about 9 MB).
+pub const default_scratch_values: usize = 16;
+/// Change-record room beside a value: its row and the record framing.
+const value_record_slack: usize = 64 * 1024;
+
+const ValuePlan = struct {
+    /// Shared heap of stored out-of-line values (per database).
+    heap: usize = 0,
+    /// Statement scratch for computed out-of-line values (per database and
+    /// per read worker).
+    scratch: usize = 0,
+    /// The longest value; 0 when the value heap is off.
+    max_value: usize = 0,
+    /// Extra bytes of every client's result for its out-of-line values.
+    result: usize = 0,
+};
+
+/// Value heap sizes from the options. A zero heap turns values longer than
+/// -Dtext-bytes off (54000), as before the value heap. Default sizes adapt
+/// to an explicit --transaction-bytes (a change record must hold the
+/// values a transaction writes); explicit sizes that cannot work are
+/// startup errors.
+fn valuePlan(options: Options) !ValuePlan {
+    // An out-of-line handle needs 8 inline bytes.
+    const usable = config.text_bytes >= @sizeOf(usize);
+    const heap = options.value_heap_bytes orelse if (usable) default_value_heap_bytes else 0;
+    if (heap == 0) {
+        if ((options.value_scratch_bytes orelse 0) != 0 or (options.max_value_bytes orelse 0) != 0) return error.InvalidServerOptions;
+        return .{};
+    }
+    if (!usable or heap > 1 << 40) return error.InvalidServerOptions;
+    const max_value = options.max_value_bytes orelse blk: {
+        var limit = @min(default_max_value_bytes, heap);
+        if (options.transaction_bytes) |bytes| limit = @min(limit, (bytes -| value_record_slack) / 2);
+        if (limit <= config.text_bytes) {
+            // The defaults cannot fit this record buffer: stay inline.
+            if (options.value_heap_bytes == null and options.value_scratch_bytes == null) return .{};
+            return error.InvalidServerOptions;
+        }
+        break :blk limit;
+    };
+    if (max_value <= config.text_bytes or max_value > heap or max_value > config.max_value_bytes) return error.InvalidServerOptions;
+    if (options.transaction_bytes) |bytes| if (max_value > bytes -| value_record_slack) return error.InvalidServerOptions;
+    const scratch = options.value_scratch_bytes orelse max_value * default_scratch_values;
+    if (scratch < max_value or scratch > 1 << 40) return error.InvalidServerOptions;
+    return .{ .heap = heap, .scratch = scratch, .max_value = max_value, .result = max_value };
+}
 
 fn storagePlan(options: Options) !StoragePlan {
     if ((options.checkpoint_stem == null) != (options.checkpoint_id == null) or
@@ -2033,8 +2171,12 @@ fn storagePlan(options: Options) !StoragePlan {
     const write_set_end = try std.math.add(usize, write_set_start, Raw.writeSetBytes(write_budget) catch return error.InvalidServerOptions);
     // About 512 encoded bytes per changed row, between the build minimum
     // and 64 MiB; a larger record is 53200 with nothing changed.
+    // With the value heap, the default also holds two maximum-size values
+    // and their rows: a change record carries every value it writes.
+    const values = try valuePlan(options);
     const transaction_bytes = options.transaction_bytes orelse
-        @max(profile.transaction_bytes, @min(write_entries *| 512, 64 * 1024 * 1024));
+        @max(@max(profile.transaction_bytes, @min(write_entries *| 512, 64 * 1024 * 1024)),
+            if (values.max_value != 0) values.max_value *| 2 +| value_record_slack else 0);
     if (transaction_bytes < 65540 or transaction_bytes > 1 << 32) return error.InvalidServerOptions;
     // Replay validates the largest record: a transaction's write set, or a
     // table rewrite (ALTER) listing every row. A record fits the change
@@ -2048,16 +2190,21 @@ fn storagePlan(options: Options) !StoragePlan {
     // lets one fill a whole result within its fair share of the pool.
     const cursor_rows = options.cursor_rows orelse @max(profile.cursor_rows, options.result_rows *| 2);
     const cursor_start = replay_end;
-    const bytes = try std.math.add(usize, cursor_start, Raw.cursorBytes(cursor_rows) catch return error.InvalidServerOptions);
+    const cursor_end = try std.math.add(usize, cursor_start, Raw.cursorBytes(cursor_rows) catch return error.InvalidServerOptions);
+    // Value heap blocks are 16-byte units: both regions start aligned.
+    const value_heap_start = std.mem.alignForward(usize, cursor_end, 16);
+    const value_scratch_start = std.mem.alignForward(usize, try std.math.add(usize, value_heap_start, values.heap), 16);
+    const bytes = if (values.heap == 0) cursor_end else try std.math.add(usize, value_scratch_start, values.scratch);
     return .{ .max_rows=max_rows, .versions = max_versions, .budgets=budgets, .refs = ref_count, .bytes = bytes,
+        .values = values, .cursor_end = cursor_end, .value_heap_start = value_heap_start, .value_scratch_start = value_scratch_start,
         .table_bytes = table_bytes, .large_object_layout = large_object_layout, .large_object_start = large_object_start,
         .write_set_start = write_set_start, .replay_start = replay_start, .replay_entries = replay_entries,
         .cursor_start = cursor_start, .cursor_rows = cursor_rows,
         .write_entries = write_entries, .write_base = write_base,
         .write_bulk_count = write_bulk_count, .transaction_bytes = transaction_bytes,
         .workspace_bytes = Raw.queryWorkspaceBytes(options.work_rows) catch return error.InvalidServerOptions,
-        .result_bytes = Raw.Result.rowBytes(options.result_rows) catch return error.InvalidServerOptions,
-        .response_bytes = responseBytes(options.result_rows) catch return error.InvalidServerOptions,
+        .result_bytes = clientResultBytes(options.result_rows, values.result) catch return error.InvalidServerOptions,
+        .response_bytes = clientResponseBytes(options.result_rows, values.result) catch return error.InvalidServerOptions,
         .read_cache = try planReadCache(options, has_large_projection),
     };
 }
@@ -2073,10 +2220,15 @@ fn writeSqlCapacity(out: sig.io.File, plan: *const StoragePlan) !void {
             config.routine_args, config.routine_variables, config.catalog_objects, config.object_text_bytes, config.policy_roles, config.cursors,
             plan.cursor_rows, config.listen_channels, config.notify_queue, config.notify_payload_bytes, config.advisory_locks,
             config.share_holders, config.temp_sessions, config.temp_relations, config.pool_reserve_divisor }));
+    // Out-of-line values (value heap lane): 0 bytes means values stay
+    // within text_bytes.
+    try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
+        ",\"value_heap_bytes\":{d},\"value_scratch_bytes\":{d},\"max_value_bytes\":{d},\"result_value_bytes_per_client\":{d}",
+        .{ plan.values.heap, plan.values.scratch, plan.values.max_value, plan.values.result }));
 }
 
 fn readContextPayload(options: Options, plan: *const StoragePlan) !usize {
-    const read_payload=@addWithOverflow(try Raw.ReadContext.backingBytesFor(options.work_rows,plan.refs),@sizeOf(Raw.ReadContext));
+    const read_payload=@addWithOverflow(try readerScratchBytes(try Raw.ReadContext.backingBytesFor(options.work_rows,plan.refs),plan.values.scratch),@sizeOf(Raw.ReadContext));
     if(read_payload[1]!=0) return error.InvalidServerOptions;
     return read_payload[0];
 }
@@ -2123,6 +2275,7 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
     const client = try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0);
     const client_total = try std.math.mul(u64, client.rounded, options.max_clients);
     const worker_total = if (options.workers <= 1) 0 else blk: {
+        // The value scratch is reserved but not charged (Reader.provision).
         const scratch = try Raw.ReadContext.backingBytesFor(options.work_rows, plan.refs);
         const worker = try machine_capacity.startupCharges(&.{ @sizeOf(Raw.ReadContext), scratch }, 0);
         break :blk try std.math.mul(u64, worker.rounded, options.workers);
@@ -2304,7 +2457,11 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
     try database.bindWriteSets(bytes[plan.write_set_start..plan.replay_start], .{ .entries = plan.write_base,
         .bulk_entries = if (plan.write_bulk_count != 0) plan.write_entries else 0, .bulk_count = plan.write_bulk_count });
     try Raw.bindReplayScratch(replay, bytes[plan.replay_start..plan.cursor_start], plan.replay_entries);
-    try database.bindCursorMemory(bytes[plan.cursor_start..plan.bytes], plan.cursor_rows);
+    try database.bindCursorMemory(bytes[plan.cursor_start..plan.cursor_end], plan.cursor_rows);
+    // Before recovery: replay stores the WAL's out-of-line values (tag 51)
+    // in this heap.
+    if (plan.values.heap != 0) try database.bindValueMemory(bytes[plan.value_heap_start..][0..plan.values.heap],
+        bytes[plan.value_scratch_start..][0..plan.values.scratch], plan.values.max_value);
 }
 
 fn clusterWalPath(oid: u32, buffer: []u8) ![]const u8 {
@@ -2671,6 +2828,9 @@ pub fn run(requested: Options) !void {
     _ = try Raw.Result.rowBytes(options.result_rows);
     _ = try responseBytes(options.result_rows);
     selected_result_rows = options.result_rows;
+    selected_result_value_bytes = plan.values.result;
+    selected_reader_value_bytes = plan.values.scratch;
+    selected_max_value_bytes = plan.values.max_value;
     interrupt_max_clients = options.max_clients;
     zones.directory = options.timezone_dir;
     zones.in_use = &zoneInUse;

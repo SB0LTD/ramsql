@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,43 @@ def running_server(binary,workers=1):
         except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=5)
         errors = process.stderr.read()
         assert not errors, errors
+
+@contextmanager
+def durable_server(binary, wal, create):
+    process = subprocess.Popen([str(binary), '--serve', '--insecure-local', '--data', str(wal), *(['--create-data'] if create else []),
+                                '--port', '0', '--workers', '1'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    lines = queue.Queue()
+    threading.Thread(target=lambda: lines.put(process.stdout.readline()), daemon=True).start()
+    try:
+        line = lines.get(timeout=30)
+        assert line.startswith('RAMSQL postgres '), (line, process.poll())
+        yield int(line.rsplit(':', 1)[1])
+        assert process.poll() is None, 'server crashed during client testing'
+    finally:
+        process.terminate()
+        try: process.wait(timeout=5)
+        except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=5)
+        process.stdout.close(); process.stderr.close()
+
+def out_of_line_values(binary, psycopg):
+    """Values longer than -Dtext-bytes (ZPM value heap) through psycopg, in
+    text and binary results, before and after a restart (WAL replay)."""
+    document = {'k': 'x' * 1000000}
+    text = 'y' * 100000
+    with tempfile.TemporaryDirectory() as directory:
+        wal = Path(directory) / 'values.wal'
+        for create in (True, False):
+            with durable_server(binary, wal, create) as port:
+                with psycopg.connect(host='127.0.0.1', port=port, user='ramsql', dbname='ramsql', password='',
+                                     sslmode='disable', autocommit=True, connect_timeout=5) as pg:
+                    if create:
+                        pg.execute('CREATE TABLE client_values (id INT PRIMARY KEY, j JSONB, t TEXT)')
+                        pg.execute("""INSERT INTO client_values VALUES (1, ('{"k": "' || repeat('x', 1000000) || '"}')::jsonb, repeat('y', 100000))""")
+                    query = 'SELECT j, t, length(t) FROM client_values WHERE id = %s'
+                    assert pg.execute(query, (1,)).fetchone() == (document, text, 100000)
+                    with pg.cursor(binary=True) as cur:
+                        cur.execute(query, (1,))
+                        assert cur.fetchone() == (document, text, 100000)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -167,6 +205,7 @@ def main():
             cur.execute('SELECT small, wide FROM widths ORDER BY small')
             assert cur.fetchall() == expected
         for connection in (tds,mysql,pg): connection.close()
-    print('PASS independent clients: psycopg, PyMySQL, python-tds; shared store, prepared/binary PG, transactions and types')
+    out_of_line_values(args.binary.resolve(), psycopg)
+    print('PASS independent clients: psycopg, PyMySQL, python-tds; shared store, prepared/binary PG, transactions, types and large values')
 
 if __name__=='__main__': main()

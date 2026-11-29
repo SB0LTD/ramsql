@@ -9,6 +9,7 @@ Artifacts are retained for inspection; existing user databases are never opened.
 import argparse
 from collections import deque
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -445,6 +446,51 @@ def reopen_packed_hash_layouts(binary, artifacts, tables):
     cases += 2
 
 
+def out_of_line_values(binary, artifacts):
+    """Values longer than -Dtext-bytes (ZPM value heap) are durable: their WAL
+    records (value tag 51) replay into the reopened heap after a kill."""
+    wal = artifacts / "out-of-line-values.wal"
+    document = '{"k": "' + "x" * 1000000 + '"}'
+    text = "v" * 100000 + "tail"
+    expected = [["1", "1000000", "100004", hashlib.md5(text.encode()).hexdigest()]]
+    with DurableServer(binary, wal, create=True) as server:
+        pg = server.connect()
+        try:
+            pg.ok("CREATE TABLE durable_values (id INTEGER PRIMARY KEY, j JSONB, t TEXT)")
+            pg.ok("INSERT INTO durable_values VALUES (1, ('{\"k\": \"' || repeat('x', 1000000) || '\"}')::jsonb, "
+                  "repeat('v', 100000))")
+            pg.ok("BEGIN", status=b"T")
+            pg.ok("INSERT INTO durable_values VALUES (2, '{}', repeat('w', 300000))", status=b"T")
+            pg.ok("UPDATE durable_values SET t = t || 'tail' WHERE id = 1", status=b"T")
+            pg.ok("COMMIT")
+            pg.ok("DELETE FROM durable_values WHERE id = 2")
+            pg.ok("BEGIN", status=b"T")
+            pg.ok("INSERT INTO durable_values VALUES (3, NULL, repeat('u', 200000))", status=b"T")
+            server.crash()  # Acknowledged commits only; the open block is lost.
+        finally:
+            pg.close(terminate=False)
+    for cycle in range(2):
+        with DurableServer(binary, wal) as server:
+            pg = server.connect()
+            try:
+                pg.ok("SELECT id, length(j ->> 'k'), length(t), md5(t) FROM durable_values ORDER BY id", expected)
+                pg.ok("SELECT j FROM durable_values WHERE id = 1", [[document]])
+                # The replayed heap stores new values; the next reopen
+                # replays them after the earlier ones.
+                row_id = 10 + cycle
+                pg.ok(f"INSERT INTO durable_values VALUES ({row_id}, NULL, repeat('{cycle}', 250000))")
+                expected.append([str(row_id), None, "250000", hashlib.md5(str(cycle).encode() * 250000).hexdigest()])
+                server.crash()
+            finally:
+                pg.close(terminate=False)
+    with DurableServer(binary, wal) as server:
+        pg = server.connect()
+        try:
+            pg.ok("SELECT id, length(j ->> 'k'), length(t), md5(t) FROM durable_values ORDER BY id", expected)
+        finally:
+            pg.close()
+
+
 def main():
     global cases
     parser = argparse.ArgumentParser(description=__doc__)
@@ -464,6 +510,8 @@ def main():
     data_file_creation(binary, artifacts)
     concurrent_sequence_crash(binary, artifacts)
     prepared_transactions(binary, artifacts)
+    out_of_line_values(binary, artifacts)
+    cases += 1
     if options.integral_prepared:
         packed = artifacts / "packed"
         packed.mkdir()
