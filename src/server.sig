@@ -69,6 +69,9 @@ pub const Options = struct {
     /// Upper bound of a reactor's spin-before-sleep window in microseconds
     /// (Reactor.wait); zero always blocks in the socket wait.
     reactor_spin_us: u32 = default_reactor_spin_us,
+    /// Print each reactor's socket/request counters (one JSON line on
+    /// stderr) whenever it becomes idle (diagnostics and contracts).
+    reactor_stats: bool = false,
     /// Execution checkpoints per statement; zero disables the work limit.
     max_query_work: u64 = 0,
     /// Caller-selected budget for shared PostgreSQL read results.
@@ -271,6 +274,34 @@ const DarwinSleep = struct {
 /// The execution control of the statement this thread runs (dispatch and
 /// dispatchRead set it), for the sleep hook.
 threadlocal var running_control: ?*Raw.ExecutionControl = null;
+
+/// Per-reactor socket and request counters (--reactor-stats). Plain thread
+/// locals: each reactor owns its connections, so no atomics are needed.
+const ReactorStats = struct {
+    /// Receives that returned bytes, would-block receives and sends.
+    recv_data: u64 = 0,
+    recv_empty: u64 = 0,
+    sends: u64 = 0,
+    /// Blocking readiness waits, zero-timeout spin probes and yields.
+    waits: u64 = 0,
+    probes: u64 = 0,
+    yields: u64 = 0,
+    /// Requests answered on the fused detached-read path.
+    fast: u64 = 0,
+};
+threadlocal var reactor_stats: ReactorStats = .{};
+var reactor_stats_enabled = false;
+
+fn reportReactorStats(index: usize) void {
+    const s = reactor_stats;
+    reactor_stats = .{};
+    if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0)) return;
+    var buffer: [320]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d}}}}}\n", .{
+        index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast,
+    }) catch return;
+    sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
+}
 /// Store.sleep (pg_sleep): ZPM sleeps in steps of at most 10 ms with one
 /// execution checkpoint per step. Without this hook it would spin on the
 /// wall clock for the whole sleep.
@@ -917,10 +948,11 @@ const Client = struct {
             return;
         }
         if (self.output_len != 0) {
+            reactor_stats.sends += 1;
             const sent = try tcp.send(self.socket, self.output[self.output_sent..self.output_len]) orelse return;
             if (sent == 0) return error.SendFailed;
             self.output_sent += sent;
-            self.touched = sig.os.clockMonotonicNs();
+            self.touched = activityClock();
             if (self.output_sent == self.output_len) {
                 self.output_len = 0;
                 self.output_sent = 0;
@@ -976,8 +1008,9 @@ const Client = struct {
         if (try tcp.recv(self.socket, self.input[self.input_len..])) |received| {
             if (received == 0) return error.EndOfStream;
             self.input_len += received;
-            self.touched = monotonicClock();
-        }
+            self.touched = activityClock();
+            reactor_stats.recv_data += 1;
+        } else reactor_stats.recv_empty += 1;
     }
 
     /// Readability starts a bounded protocol turn for a single, already
@@ -996,6 +1029,7 @@ const Client = struct {
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
         if (try self.dispatchRead(true)) {
+            reactor_stats.fast += 1;
             if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
             try self.flush();
         }
@@ -1424,6 +1458,14 @@ fn cancelBackend(key: pg.Cancel) void {
 
 fn monotonicClock() i64 {
     return sig.os.clockMonotonicNs();
+}
+
+/// The current reactor pass's clock (taken once after its socket wait),
+/// for activity stamps that only need idle-timeout precision. Threads that
+/// are not reactors read the clock.
+threadlocal var pass_clock: i64 = 0;
+fn activityClock() i64 {
+    return if (pass_clock != 0) pass_clock else monotonicClock();
 }
 
 fn deadlinePollMs(now: i64, due: i64, ceiling: u32) u32 {
@@ -1913,6 +1955,7 @@ const Reactor = struct {
                 if (!first) {
                     const before = sig.os.clockMonotonicNs();
                     if (before >= until) break;
+                    reactor_stats.yields += 1;
                     yieldProcessor();
                     // Nothing else wanted this processor: pace the next
                     // probe with pause hints instead of back-to-back system
@@ -1922,6 +1965,7 @@ const Reactor = struct {
                     }
                 }
                 first = false;
+                reactor_stats.probes += 1;
                 if (single) |client| {
                     const before = client.input_len;
                     // A failed receive leaves the error to the reader pass.
@@ -1942,6 +1986,7 @@ const Reactor = struct {
             @memcpy(writable, want_write[0..sockets.len]);
         }
         const idle_since = self.last_io;
+        if (timeout_ms != 0) reactor_stats.waits += 1;
         _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, timeout_ms);
         if (self.spin_limit_ns == 0 or idle_since == 0) return;
         for (readable, writable) |r, w| if (r or w) {
@@ -1974,6 +2019,7 @@ const Reactor = struct {
             var buffered = false;
             var poll_timeout_ms: u32 = 10;
             const now = sig.os.clockMonotonicNs();
+            pass_clock = now;
             // Shared store state, timers and cancellation are read only while
             // holding the same mutex used for execution and disconnection.
             var woken: [capacity]usize = undefined;
@@ -2031,12 +2077,13 @@ const Reactor = struct {
                 owners[active] = slot;
                 active += 1;
             }
-            if (active == 0) { self.reader.close();self.signal.wait(epoch, 100); continue; }
+            if (active == 0) { reportReactorStats(self.index); self.reader.close();self.signal.wait(epoch, 100); continue; }
             // Finite poll bounds new admission, cancellation and shutdown
             // latency without introducing a second socket wakeup protocol.
             try self.wait(owners[0..active], sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
             // A reactor owns these slots through the wait. Newly admitted
             // clients have no readiness result until the next iteration.
+            pass_clock = sig.os.clockMonotonicNs();
             var progress = false;
             for (owners[0..active], readable[0..active], writable[0..active]) |owner, can_read, can_write| {
                 const client = &clients[owner];
@@ -2049,13 +2096,14 @@ const Reactor = struct {
                 };
                 if (self.received or client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
             }
-            if (progress) self.last_io = sig.os.clockMonotonicNs();
+            if (progress) self.last_io = pass_clock;
         }
     }
 };
 
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
     reactor_count = options.workers;
+    reactor_stats_enabled = options.reactor_stats;
     reactor_stop.store(false, .release); reactor_failed.store(false, .release);
     var started: usize = 0;
     defer {
