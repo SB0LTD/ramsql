@@ -1,0 +1,164 @@
+name: Integration, dbMeter 16 cases (diagnostic)
+
+# Diagnostic branch only: never merged. Builds the integrated candidate once
+# with dbMeter's hosted capacity profile and ReleaseFast flags, then runs
+# dbMeter's unchanged JDBC client against it and against PostgreSQL 18.3 in
+# the same job: all 16 timed cases, 3 trials of 5 s ramp / 15 s warmup /
+# 60 s, engines rotated per trial, server arguments as ci/live_benchmark.py
+# passes them. Several identical jobs per suite sample the hosted runner CPU
+# models; .github/bench/integ_wanted.json can restrict a suite to the models
+# still missing (other jobs stop after identifying their runner).
+on:
+  push:
+    branches: ['bench/integ-bench*']
+
+permissions:
+  contents: read
+
+env:
+  SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+  SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+  DBMETER_REVISION: 630fbb13be21bd4bbdf7afe4b438ce771a8b3fc0
+  PG_IMAGE: postgres:18.3-bookworm@sha256:80630f83606d8db77d30b3851b16a9f78be2d0d4dda6f7b82a1fdca5ebe3acba
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig and the no-libc runtime
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "$SIG_URL"
+          echo "$SIG_SHA256  $RUNNER_TEMP/sig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk" && tar -xJf "$RUNNER_TEMP/sig.tar.xz" -C "$RUNNER_TEMP/sdk"
+          SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$RUNNER_TEMP/sig-runtime" --github-env "$GITHUB_ENV"
+      - name: Build the candidate (dbMeter's hosted profile, ReleaseFast)
+        run: |
+          lscpu | grep 'Model name'
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dtables=32 -Dcolumns=9 -Dtext-bytes=200 -Dintegral-version-banks=true"
+          /usr/bin/time -v "$SIG" build $flags --prefix "$RUNNER_TEMP/cand" 2> "$RUNNER_TEMP/build.time" || { tail -60 "$RUNNER_TEMP/build.time"; exit 1; }
+          grep -E 'Elapsed|Maximum resident' "$RUNNER_TEMP/build.time"
+          mkdir "$RUNNER_TEMP/binary" && cp "$RUNNER_TEMP/cand/bin/ramsql" "$RUNNER_TEMP/binary/ramsql"
+          {
+            echo "ramsql $(git rev-parse HEAD)"
+            echo "zpm $(grep -o 'zpm/archive/[0-9a-f]*' build.sig.zon | cut -d/ -f3)"
+            echo "flags $flags"
+            echo "sha256 $(sha256sum "$RUNNER_TEMP/binary/ramsql" | cut -d' ' -f1)"
+          } | tee "$RUNNER_TEMP/binary/provenance.txt"
+          "$RUNNER_TEMP/binary/ramsql" --capabilities | tee "$RUNNER_TEMP/binary/capabilities.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: integ-binary
+          path: ${{ runner.temp }}/binary/
+          retention-days: 14
+
+  cross:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: integ-binary
+          path: ${{ runner.temp }}/binary
+      - name: Cross-lane results against PostgreSQL 18.3
+        run: |
+          lscpu | grep 'Model name'
+          chmod +x "$RUNNER_TEMP/binary/ramsql"; cat "$RUNNER_TEMP/binary/provenance.txt"
+          python -m pip install -q -r tools/requirements-test.txt
+          docker run -d --name cross-pg --network host -e POSTGRES_HOST_AUTH_METHOD=trust -e PGPORT=55620 "$PG_IMAGE" postgres -c port=55620 -c listen_addresses=127.0.0.1 > /dev/null
+          rows=$(python -c "print(','.join(['210000','5100']+['1']*30))"); versions=$(python -c "print(','.join(['420000','10200']+['2']*30))")
+          "$RUNNER_TEMP/binary/ramsql" --serve --memory --insecure-local --port 55630 --workers 4 --max-clients 12 --idle-ms 300000 \
+            --table-rows "$rows" --table-versions "$versions" --work-rows 65536 --result-rows 2048 > "$RUNNER_TEMP/cross-server.log" 2>&1 &
+          for i in $(seq 1 300); do docker exec cross-pg pg_isready -h 127.0.0.1 -p 55620 -U postgres > /dev/null 2>&1 && break; sleep .2; done
+          sleep 3; docker exec cross-pg pg_isready -h 127.0.0.1 -p 55620 -U postgres
+          rc=0; python .github/bench/integ_cross.py --ramsql 127.0.0.1:55630/ramsql --postgres 127.0.0.1:55620/postgres > "$RUNNER_TEMP/cross.log" 2>&1 || rc=$?
+          tail -150 "$RUNNER_TEMP/cross.log"; echo "cross rc=$rc"; tail -5 "$RUNNER_TEMP/cross-server.log"
+          { echo '### Cross-lane results against PostgreSQL'; echo '```'; tail -60 "$RUNNER_TEMP/cross.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integ-cross
+          path: |
+            ${{ runner.temp }}/cross.log
+            ${{ runner.temp }}/cross-server.log
+          retention-days: 14
+
+  bench:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [size-scaling-100000, size-scaling-1000000, sales-subset, sales-full]
+        rep: [1, 2, 3, 4]
+    env:
+      BENCH_JOB: ${{ matrix.scope }}-${{ matrix.rep }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner identity
+        id: runner
+        run: |
+          model=$(lscpu | grep 'Model name' | cut -d: -f2 | sed 's/^ *//')
+          echo "model: $model"; lscpu | grep -E '^CPU\(s\)|Thread|Core|L3'; uname -r; free -g | head -2
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          wanted=$(python3 -c "import json,sys; print(json.load(open('.github/bench/integ_wanted.json')).get(sys.argv[1], '.*'))" "${{ matrix.scope }}")
+          if echo "$model" | grep -Eq "$wanted"; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; echo "::notice::${{ matrix.scope }} rep ${{ matrix.rep }}: $model is not wanted ($wanted); stopping"; fi
+          echo "| ${{ matrix.scope }} | ${{ matrix.rep }} | $model |" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@v5
+        if: steps.runner.outputs.run == 'true'
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        if: steps.runner.outputs.run == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v4
+        if: steps.runner.outputs.run == 'true'
+        with:
+          name: integ-binary
+          path: ${{ runner.temp }}/binary
+      - name: Build the unchanged reviewer dbMeter
+        if: steps.runner.outputs.run == 'true'
+        run: |
+          chmod +x "$RUNNER_TEMP/binary/ramsql"; cat "$RUNNER_TEMP/binary/provenance.txt"
+          git clone -q https://github.com/benor1470/dbMeter "$RUNNER_TEMP/dbMeter"
+          cd "$RUNNER_TEMP/dbMeter" && git checkout -q "$DBMETER_REVISION"
+          mkdir -p drivers && curl -fsSL -o drivers/postgresql-42.7.4.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar
+          echo "188976721ead8e8627eb6d8389d500dccc0c9bebd885268a3047180274a6031e  drivers/postgresql-42.7.4.jar" | sha256sum -c -
+          sh build.sh > /dev/null
+          docker pull -q "$PG_IMAGE"
+      - name: Candidate and PostgreSQL, 3 trials of 5/15/60 s
+        if: steps.runner.outputs.run == 'true'
+        run: |
+          scope='${{ matrix.scope }}'
+          case "$scope" in
+            size-scaling-*) args="--suite size-scaling --part ${scope##*-}" ;;
+            *) args="--suite $scope --perquery" ;;
+          esac
+          export CANDIDATE_REVISION="$(grep '^ramsql ' "$RUNNER_TEMP/binary/provenance.txt" | cut -d' ' -f2)"
+          python .github/bench/integ_ab.py --dbmeter "$RUNNER_TEMP/dbMeter" $args --engine "cand=$RUNNER_TEMP/binary/ramsql" \
+            --trials 3 --ramp 5s --warmup 15s --duration 60s --out "$RUNNER_TEMP/ab"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.runner.outputs.run == 'true'
+        with:
+          name: integ-bench-${{ matrix.scope }}-${{ matrix.rep }}
+          path: |
+            ${{ runner.temp }}/ab/
+            !${{ runner.temp }}/ab/work/fresh-*
+            !${{ runner.temp }}/ab/work/ramsql-full.sql
+            !${{ runner.temp }}/ab/runs/**/*.csv
+          retention-days: 14

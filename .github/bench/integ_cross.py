@@ -1,0 +1,250 @@
+"""Cross-lane result check for the integrated candidate (diagnostic; bench
+branches only, never merged).
+
+The three lanes meet in one statement here: the planner lane's canonical
+forms and decorrelated blocks, the scan lane's typed scans, IN lists,
+integer parameters and scan lanes, and the server lane's retained plans,
+Describe reuse and lazy transaction blocks. Every statement runs on RAMSQL
+and on native PostgreSQL over the same data and must return the same rows:
+
+- simple Query twice and the extended protocol three times on one
+  connection (the repeats run on the read context's retained plan, the third
+  on a named prepared statement);
+- parameterized, with several argument sets on one prepared statement;
+- inside READ COMMITTED and REPEATABLE READ blocks (lazy blocks);
+- again after another connection commits updates, deletes and inserts
+  (retained plans must not outlive the commit);
+- a REPEATABLE READ block that must keep its snapshot across that commit;
+- from four connections at once (scans stay on their reactors) and from
+  one connection alone (scans may take lane helpers).
+
+usage: python3 integ_cross.py --ramsql 127.0.0.1:55630/ramsql --postgres 127.0.0.1:55620/postgres [--rows 200000]
+"""
+import argparse
+import sys
+import threading
+
+import psycopg
+
+FACT = 'CREATE TABLE f(id INT PRIMARY KEY, k INT NOT NULL, grp INT NOT NULL, val INT NOT NULL, name TEXT NOT NULL)'
+DIM = 'CREATE TABLE d(id INT PRIMARY KEY, x INT NOT NULL, label TEXT NOT NULL)'
+DIM_ROWS = 5000
+
+STATEMENTS = [
+    'SELECT count(*) FROM f WHERE grp = 1 OR grp = 3 OR grp = 5',
+    'SELECT count(*) FROM f WHERE grp IN (1, 3, 5)',
+    'SELECT count(*), sum(val) FROM f WHERE NOT (grp IN (1, 2))',
+    'SELECT count(*), sum(val) FROM f WHERE grp NOT IN (1, 2)',
+    'SELECT count(*) FROM f WHERE val BETWEEN 100000 AND 200000',
+    'SELECT count(*) FROM f WHERE val NOT BETWEEN 100000 AND 200000',
+    'SELECT count(*), sum(val) FROM f WHERE grp = 3 AND val BETWEEN 100000 AND 200000',
+    'SELECT count(*) FROM f WHERE NOT (grp = 3)',
+    'SELECT count(*) FROM f WHERE NOT (val < 500000)',
+    'SELECT id, val FROM f WHERE id = 17 OR id = 1234 OR 5 = id ORDER BY id',
+    'SELECT id, val FROM f WHERE id IN (17, 1234) OR id = 5 ORDER BY id',
+    'SELECT id, val FROM f WHERE id BETWEEN 500 AND 509 ORDER BY id',
+    'SELECT id, val FROM f WHERE NOT (id >= 12) ORDER BY id',
+    'SELECT id, grp, val, name FROM f WHERE id = 4242',
+    'SELECT id, val FROM f ORDER BY val DESC, id LIMIT 10',
+    'SELECT id, val FROM f ORDER BY val DESC, id LIMIT 10 OFFSET 0',
+    'SELECT id, val FROM f ORDER BY val DESC, id LIMIT 10 OFFSET 5',
+    'SELECT id, val + grp AS s FROM f WHERE id <= 2000 ORDER BY val + grp DESC, id LIMIT 7',
+    'SELECT DISTINCT grp FROM f ORDER BY grp',
+    'SELECT DISTINCT grp, k % 3 FROM f WHERE val > 900000 ORDER BY 1, 2',
+    'SELECT grp, count(*), sum(val), min(val), max(val) FROM f GROUP BY grp ORDER BY grp',
+    'SELECT grp, count(*) FROM f WHERE grp = 1 OR grp = 3 OR grp = 5 GROUP BY grp ORDER BY grp',
+    'SELECT grp, count(*), sum(val) FROM f WHERE val BETWEEN 1000 AND 900000 AND grp IN (0, 2, 4, 6, 8) GROUP BY grp ORDER BY grp',
+    'SELECT count(DISTINCT k) FROM f WHERE grp IN (2, 4)',
+    'SELECT id, val, name FROM f WHERE val < 2000 ORDER BY id',
+    'SELECT id, val FROM f WHERE grp = 3 AND val BETWEEN 100000 AND 101000 ORDER BY val, id',
+    'SELECT id, val FROM f WHERE (grp = 3 OR grp = 4) AND val < 1500 ORDER BY id',
+    'SELECT count(*) FROM f WHERE val > (SELECT avg(val) FROM f)',
+    'SELECT count(*) FROM f WHERE val > (SELECT max(val) FROM f WHERE grp = 3) - 5000',
+    'SELECT (SELECT count(*) FROM f WHERE grp = 3 AND val > 990000), (SELECT count(*) FROM f WHERE grp = 3 AND val > 990000), (SELECT min(val) FROM f WHERE grp IN (1, 2))',
+    'SELECT count(*) FROM d WHERE EXISTS (SELECT 1 FROM f WHERE f.k = d.id AND f.val > 900000)',
+    'SELECT count(*) FROM d WHERE d.id IN (SELECT f.k FROM f WHERE f.val > 900000)',
+    'SELECT count(*) FROM d WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.k = d.id AND f.grp = 3)',
+    'SELECT count(*) FROM d WHERE d.id <= 30 AND d.x NOT IN (SELECT f.grp FROM f WHERE f.k = d.id)',
+    'SELECT d.id, (SELECT count(*) FROM f WHERE f.k = d.id) FROM d WHERE d.id <= 20 ORDER BY d.id',
+    'SELECT d.id, (SELECT count(*) FROM f JOIN d d2 ON d2.id = f.grp + 1 WHERE f.k = d.id AND d2.x < 5) FROM d WHERE d.id <= 20 ORDER BY d.id',
+    'SELECT count(*) FROM f WHERE id <= 40 AND val > (SELECT avg(f2.val) FROM f f2 WHERE f2.grp = f.grp)',
+    'SELECT count(*) FROM d WHERE EXISTS (SELECT 1 FROM f WHERE f.k = d.id AND (f.grp = 1 OR f.grp = 3) AND f.val BETWEEN 100000 AND 600000)',
+    'SELECT count(*), sum(f.val) FROM f JOIN d ON f.id = d.id WHERE d.x = 7',
+    'SELECT count(*), sum(f.val) FROM d JOIN f ON f.id = d.id WHERE d.id = 7',
+    'SELECT d.x, count(*), sum(f.val) FROM f JOIN d ON d.id = f.k GROUP BY d.x ORDER BY d.x',
+    'SELECT d.x, count(*), sum(f.val) FROM f JOIN d ON d.id = f.k WHERE f.grp IN (1, 3, 5) GROUP BY d.x ORDER BY d.x',
+    'SELECT d.x, count(*) FROM f JOIN d ON d.id = f.k WHERE f.grp = 1 OR f.grp = 3 GROUP BY d.x ORDER BY d.x',
+    'SELECT d.label, count(DISTINCT f.grp) FROM f JOIN d ON d.id = f.k WHERE d.id <= 50 GROUP BY d.label ORDER BY d.label',
+    'SELECT d.x, sum(f.val) AS s FROM f JOIN d ON d.id = f.k GROUP BY d.x ORDER BY s DESC, d.x LIMIT 5',
+    'SELECT id FROM f WHERE id <= 10 ORDER BY id',
+    'SELECT count(*) FROM f',
+    'SELECT 1',
+]
+
+PARAMETERIZED = [
+    ('SELECT count(*) FROM f WHERE grp = %s OR grp = %s', [(1, 3), (2, 2), (9, 0), (1, 3)]),
+    ('SELECT count(*), sum(val) FROM f WHERE grp IN (%s, %s, %s)', [(1, 3, 5), (0, 0, 7), (1, 3, 5)]),
+    ('SELECT count(*) FROM f WHERE NOT (grp IN (%s, %s))', [(1, 2), (5, 6), (1, 2)]),
+    ('SELECT count(*) FROM f WHERE val BETWEEN %s AND %s', [(100000, 200000), (5, 70000), (200000, 100000), (100000, 200000)]),
+    ('SELECT count(*), sum(val) FROM f WHERE grp = %s AND val > %s', [(3, 990000), (4, 500000), (3, 990000)]),
+    ('SELECT id, val FROM f WHERE id = %s', [(1,), (4242,), (199999,), (0,), (70000,), (1,)]),
+    ('SELECT id, grp, name FROM f WHERE id = %s', [(4242,), (5,), (4242,)]),
+    ('SELECT id, val FROM f WHERE val < %s ORDER BY id', [(1500,), (40,), (1500,)]),
+    ('SELECT id, val FROM f WHERE grp = %s ORDER BY val DESC, id LIMIT 10', [(3,), (7,), (3,)]),
+    ('SELECT id, val FROM f WHERE grp = %s AND val < %s ORDER BY id', [(3, 3000), (8, 900), (3, 3000)]),
+    ('SELECT count(*) FROM d WHERE EXISTS (SELECT 1 FROM f WHERE f.k = d.id AND f.val > %s)', [(900000,), (999000,), (900000,)]),
+    ('SELECT d.x, count(*) FROM f JOIN d ON d.id = f.k WHERE f.grp = %s GROUP BY d.x ORDER BY d.x', [(1,), (6,), (1,)]),
+]
+
+WRITES = [
+    'UPDATE f SET val = val + 1, grp = (grp + 1) % 10 WHERE id % 1000 = 7',
+    'DELETE FROM f WHERE id % 5000 = 11',
+    "INSERT INTO f VALUES (900001, 17, 3, 999999, 'new-1'), (900002, 17, 1, 150000, 'new-2'), (900003, 4999, 5, 0, 'new-3')",
+    'UPDATE d SET x = 7 WHERE id IN (3, 4, 5)',
+    'UPDATE f SET val = 1000002 WHERE id = 4242',
+]
+
+
+def fact_row(i):
+    return (i, ((i * 7919 + 13) % 1000003) % DIM_ROWS + 1, i % 10, ((i * 1103515245 + 12345) % 2147483647) % 1000003, f'row-{i}')
+
+
+def connect(target, autocommit=True):
+    host, rest = target.split(':', 1)
+    port, database = rest.split('/', 1)
+    return psycopg.connect(host=host, port=int(port), dbname=database, user='postgres', autocommit=autocommit, prepare_threshold=2)
+
+
+def load(target, rows):
+    with connect(target) as c:
+        # Fresh servers: f takes the first table slot, d the second.
+        c.execute(FACT)
+        c.execute(DIM)
+        for low in range(1, rows + 1, 50):
+            values = ','.join("(%d,%d,%d,%d,'%s')" % fact_row(i) for i in range(low, min(rows, low + 49) + 1))
+            c.execute('INSERT INTO f VALUES ' + values)
+        for low in range(1, DIM_ROWS + 1, 50):
+            values = ','.join("(%d,%d,'label-%d')" % (i, i % 100, i) for i in range(low, min(DIM_ROWS, low + 49) + 1))
+            c.execute('INSERT INTO d VALUES ' + values)
+
+
+def simple(c, sql):
+    result = c.pgconn.exec_(sql.encode())
+    if result.status not in (psycopg.pq.ExecStatus.TUPLES_OK, psycopg.pq.ExecStatus.COMMAND_OK):
+        raise RuntimeError(result.error_message.decode(errors='replace').strip())
+    return [tuple(None if result.get_value(r, col) is None else result.get_value(r, col).decode() for col in range(result.nfields))
+            for r in range(result.ntuples)]
+
+
+def text(rows):
+    return [tuple(None if v is None else str(v) for v in row) for row in rows]
+
+
+class Check:
+    def __init__(self):
+        self.count = 0
+        self.failures = []
+        self.lock = threading.Lock()
+
+    def same(self, what, got, expected, detail=''):
+        with self.lock:
+            self.count += 1
+            if got != expected:
+                self.failures.append(what)
+                print(f'FAIL {what}\n  ramsql   {str(got)[:400]} {detail}\n  postgres {str(expected)[:400]}', flush=True)
+
+
+def answers(target, check=None, expected=None, tag=''):
+    """Every statement in every mode on one engine; returns {key: rows}."""
+    out = {}
+
+    def record(key, action, block=None):
+        detail = ''
+        try:
+            value = action()
+        except Exception as error:
+            # An error is a result too; the engines word theirs differently.
+            value, detail = 'ERROR', type(error).__name__ + ': ' + (str(error).splitlines() or [''])[0][:200]
+            if block is not None:
+                block.rollback()
+        out[key] = value
+        if check is not None:
+            check.same(f'{tag}{key}', value, expected.get(key), detail)
+
+    with connect(target) as c:
+        for n, sql in enumerate(STATEMENTS):
+            for repeat in range(2):
+                record(f's{n}.simple{repeat}: {sql}', lambda: simple(c, sql))
+            for repeat in range(3):
+                record(f's{n}.extended{repeat}: {sql}', lambda: text(c.execute(sql).fetchall()))
+        for n, (sql, sets) in enumerate(PARAMETERIZED):
+            for i, arguments in enumerate(sets):
+                record(f'p{n}.{i}{arguments}: {sql}', lambda: text(c.execute(sql, arguments, prepare=True).fetchall()))
+    for level in ('READ COMMITTED', 'REPEATABLE READ'):
+        with connect(target, autocommit=False) as c:
+            c.isolation_level = psycopg.IsolationLevel.READ_COMMITTED if level == 'READ COMMITTED' else psycopg.IsolationLevel.REPEATABLE_READ
+            for n, sql in enumerate(STATEMENTS):
+                record(f's{n}.block {level}: {sql}', lambda: text(c.execute(sql).fetchall()), c)
+            for n, (sql, sets) in enumerate(PARAMETERIZED):
+                record(f'p{n}.block {level}: {sql}', lambda: text(c.execute(sql, sets[0], prepare=True).fetchall()), c)
+            c.commit()
+    return out
+
+
+def snapshot_block(target, writes):
+    """A REPEATABLE READ block reads, another connection commits, the block reads again."""
+    out = {}
+    probes = [STATEMENTS[0], STATEMENTS[4], STATEMENTS[14], STATEMENTS[20], STATEMENTS[27], STATEMENTS[30], STATEMENTS[40], STATEMENTS[13]]
+    with connect(target, autocommit=False) as reader, connect(target, autocommit=False) as committed, connect(target) as writer:
+        reader.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        committed.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        for n, sql in enumerate(probes):
+            out[f'rr.before{n}: {sql}'] = text(reader.execute(sql).fetchall())
+            out[f'rc.before{n}: {sql}'] = text(committed.execute(sql).fetchall())
+        for sql in writes:
+            writer.execute(sql)
+        for n, sql in enumerate(probes):
+            out[f'rr.after{n}: {sql}'] = text(reader.execute(sql).fetchall())
+            out[f'rc.after{n}: {sql}'] = text(committed.execute(sql).fetchall())
+            if out[f'rr.after{n}: {sql}'] != out[f'rr.before{n}: {sql}']:
+                out[f'rr.stable{n}: {sql}'] = 'CHANGED'
+        reader.commit()
+        committed.commit()
+        for n, sql in enumerate(probes):
+            out[f'rr.next{n}: {sql}'] = text(reader.execute(sql).fetchall())
+        reader.commit()
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--ramsql', required=True)
+    p.add_argument('--postgres', required=True)
+    p.add_argument('--rows', type=int, default=200000)
+    a = p.parse_args()
+    for target in (a.postgres, a.ramsql):
+        load(target, a.rows)
+    check = Check()
+    expected = answers(a.postgres)
+    errors = sorted(k for k, v in expected.items() if v == 'ERROR')
+    if errors:
+        print('PostgreSQL rejected:', *errors, sep='\n  ')
+        return 2
+    answers(a.ramsql, check, expected, 'alone ')
+    threads = [threading.Thread(target=answers, args=(a.ramsql, check, expected, f'concurrent{i} ')) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    reference = snapshot_block(a.postgres, WRITES)
+    got = snapshot_block(a.ramsql, WRITES)
+    for key in sorted(set(reference) | set(got)):
+        check.same('snapshot ' + key, got.get(key), reference.get(key))
+    expected = answers(a.postgres)
+    answers(a.ramsql, check, expected, 'after writes ')
+    print(f'{check.count} comparisons, {len(check.failures)} failures')
+    return 1 if check.failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
