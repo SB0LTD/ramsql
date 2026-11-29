@@ -112,6 +112,16 @@ is still open.
   cancellation and `statement_timeout` after each step, so both stop it
   within about 10 ms; a sleeping statement holds the lane, as any
   statement does.
+- **Abandoned statements.** A statement whose client closes its connection
+  (no Terminate message) is canceled exactly as a CancelRequest would
+  cancel it, on the parallel read lane and on the exclusive lane alike:
+  after 10 ms of execution and then at most every 50 ms an execution
+  checkpoint peeks at the socket without consuming input. The session then
+  ends and rolls back its block. A client that sends Terminate before
+  closing (a fire-and-forget statement) is not abandoning its statement:
+  it runs to completion, as in PostgreSQL. Bytes the client pipelined
+  before closing are read first, so the close is only seen behind them.
+  `tools/test_abandoned.py` covers both lanes and the single reactor.
 - **Random values.** gen_random_uuid, uuidv7, pgcrypto's gen_random_bytes
   and gen_salt, and random()'s first seed read the operating system's
   CSPRNG (getrandom on Linux, BCryptGenRandom on Windows).

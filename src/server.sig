@@ -549,6 +549,9 @@ const Client = struct {
     database_binding: ?ClusterRegistry.Binding = null,
     reader:?*Reader=null,
     read_deadline:?i64=null,
+    /// Next execution checkpoint at which the running statement asks the
+    /// socket whether its client has gone (peerGone).
+    peer_check_at: i64 = 0,
     idle_transaction_deadline: ?i64 = null,
     idle_transaction_after_flush_ms: u32 = 0,
     output_len: usize = 0,
@@ -731,6 +734,9 @@ const Client = struct {
             pollWorkerInterrupts(self, self.connection.id);
         }
         running_control = &self.connection.execution;
+        self.startPeerChecks();
+        running_client = self;
+        defer running_client = null;
         const required = switch (self.session) {
             .postgres => |*session| try session.requiredCapacity(),
             .mysql => |*session| try session.requiredCapacity(),
@@ -818,6 +824,40 @@ const Client = struct {
         const requested=self.cancel_request.swap(0,.acq_rel);
         if(requested!=0 and requested==self.cancel_key.load(.acquire)) return error.QueryCanceled;
         if(self.read_deadline) |deadline| if(monotonicClock()>=deadline) return error.QueryCanceled;
+        if(self.peerGone()) return error.QueryCanceled;
+    }
+
+    /// A statement whose client closed the connection is canceled at an
+    /// execution checkpoint exactly as a CancelRequest cancels it (57014):
+    /// its work stops and its resources are released; the reactor then
+    /// sees the close and ends the session (rolling back any block). The
+    /// socket is asked without consuming pipelined input (ZPM
+    /// tcp_server.peerClosed), first after peer_check_delay_ns of
+    /// execution and then at most every peer_check_interval_ns.
+    fn peerGone(self: *Client) bool {
+        const now = monotonicClock();
+        if (now < self.peer_check_at) return false;
+        self.peer_check_at = now + peer_check_interval_ns;
+        return tcp.peerClosed(self.socket) and !self.terminateQueued();
+    }
+
+    /// A client that sent Terminate before closing (a fire-and-forget
+    /// statement) has not abandoned it: PostgreSQL finishes the statement
+    /// and then reads the Terminate.
+    fn terminateQueued(self: *const Client) bool {
+        if (self.protocol != .postgres) return false;
+        var rest = self.input[self.input_start..][0..self.input_len];
+        while (rest.len >= 5) {
+            if (rest[0] == 'X') return true;
+            const size = std.mem.readInt(u32, rest[1..5], .big);
+            if (size < 4 or size >= rest.len) return false;
+            rest = rest[size + 1 ..];
+        }
+        return false;
+    }
+
+    fn startPeerChecks(self: *Client) void {
+        self.peer_check_at = activityClock() + peer_check_delay_ns;
     }
     fn dispatchRead(self:*Client, prepared_only: bool) !bool {
         if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
@@ -870,6 +910,7 @@ const Client = struct {
         self.connection.execution.context=self;self.connection.execution.poll=pollRead;
         running_control = &self.connection.execution;
         self.read_deadline=if(self.connection.settings.statement_timeout_ms==0) null else monotonicClock()+@as(i64,self.connection.settings.statement_timeout_ms)*1000000;
+        self.startPeerChecks();
         // The retained key projection contains only direct columns. Even a
         // cache miss here hands off an ordinary Bind, which evaluates no SQL.
         const statement_us = if (key_exchange == null) wallClock() else null;
@@ -1398,7 +1439,16 @@ fn pollWorkerInterrupts(context: ?*anyopaque, _: u64) void {
     const client: *Client = @ptrCast(@alignCast(context.?));
     const requested = client.cancel_request.swap(0, .acq_rel);
     if (requested != 0 and requested == client.cancel_key.load(.acquire)) client.connection.requestCancel();
+    if (client.peerGone()) client.connection.requestCancel();
 }
+
+/// Abandoned statements: the first peer check after 10 ms of execution,
+/// then at most every 50 ms (one nonblocking system call each).
+const peer_check_delay_ns: i64 = 10 * 1000000;
+const peer_check_interval_ns: i64 = 50 * 1000000;
+/// The client whose statement this thread runs on the serialized lane of
+/// the single-reactor server (pollInterrupts asks its socket).
+threadlocal var running_client: ?*Client = null;
 
 fn responseBytes(rows: usize) !usize {
     const required = @max(try PG.responseCapacityFor(rows), @max(try MySQL.responseCapacityFor(rows), try TDS.responseCapacityFor(rows)));
@@ -1673,6 +1723,7 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
     const now = monotonicClock();
     if (now < next_interrupt_poll) return;
     next_interrupt_poll = now + 1000000;
+    if (running_client) |client| if (client.peerGone()) client.connection.requestCancel();
     if (interrupt_listener != tcp.invalid_socket)
         acceptConnections(interrupt_listener, .postgres, interrupt_max_clients, 4, null) catch {};
     pollOverflowCancels(now);
