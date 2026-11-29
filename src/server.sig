@@ -83,6 +83,22 @@ pub const Options = struct {
     typed_bank_memory_profile: bool = false,
     packed_hash_load_75: bool = false,
     query_refs: ?usize = null,
+    /// Write-set entries of the largest transaction (capacity lane, B12
+    /// wave 7); null follows the largest table's versions, so one
+    /// transaction can rewrite that table. Every slot keeps min(this,
+    /// -Dtx-writes) entries of its own; `bulk_write_sets` shared slices of
+    /// this size serve the transactions that outgrow theirs. Carved from
+    /// the storage region (Database.bindWriteSets).
+    tx_writes: ?usize = null,
+    /// Concurrent transactions that can exceed -Dtx-writes; null selects 2.
+    bulk_write_sets: ?usize = null,
+    /// Materialized cursor rows of all sessions (DECLARE, PL/pgSQL FOR
+    /// loops); null selects max(-Dcursor-rows, 2 x --result-rows).
+    cursor_rows: ?usize = null,
+    /// Change-record encode and recovery buffer bytes; null derives it from
+    /// the write sets (storagePlan). Never lower it below a value that wrote
+    /// the WAL: recovery needs the largest record.
+    transaction_bytes: ?usize = null,
     work_rows: usize = profile.work_rows,
     result_rows: usize = profile.result_rows,
     memory_budget: ?u64 = null,
@@ -126,22 +142,64 @@ const config: sql.Config = storageConfig(.{
     // Secondary indexes bind one slot run per index per table in the
     // external storage region (ZPM #118): 4 x pow2(2 x versions) x 4 bytes
     // per table. The storage plan already counts and binds them.
-    .external_indexes = 4,
+    .external_indexes = profile.table_indexes,
+    .table_indexes = profile.table_indexes,
     // ZPM's database-wide session and catalog pools default to test sizes
     // (4 cursors, 8 listening sessions, 8 routines, 32 catalog objects for
-    // the whole database). The server serves up to 60 clients at once.
-    .cursors = 64,
-    .cursor_rows = 1024,
+    // the whole database). The server serves up to 60 (128) clients at
+    // once; the build options (build.sig sql_options, CAPACITY.md) carry
+    // the production values (capacity lane, B12 wave 7).
+    .cursors = profile.cursors,
+    .cursor_rows = profile.cursor_rows,
+    .external_cursors = true,
     .prepared_statements = 32,
-    .listeners = 64,
-    .notify_queue = 1024,
-    .notify_pending = 256,
-    .advisory_locks = 256,
-    .routines = 128,
-    .triggers = 128,
-    .rules = 32,
-    .catalog_objects = 512,
+    .listeners = profile.client_ceiling + 2,
+    .notify_queue = profile.notify_queue,
+    .notify_pending = profile.notify_pending,
+    .advisory_locks = profile.advisory_locks,
+    .routines = profile.routines,
+    .triggers = profile.triggers,
+    .rules = profile.rules,
+    .catalog_objects = profile.catalog_objects,
+    .external_write_sets = true,
+    .subqueries = profile.subqueries,
+    .ctes = profile.ctes,
+    .expr_depth = profile.expr_depth,
+    .schemas = profile.schemas,
+    // Every existing schema of a search path is searched (no silent cut).
+    .search_path_schemas = profile.schemas + 8,
+    .schema_elements = 64,
+    .view_qualifiers = 64,
+    .table_constraints = profile.table_constraints,
+    .constraint_modes = profile.constraint_modes,
+    .savepoints = profile.savepoints,
+    .sequences = profile.sequences,
+    .expansion_bytes = profile.expansion_bytes,
+    .copy_line_bytes = profile.copy_line_bytes,
+    .casts = profile.casts,
+    .routine_bytes = profile.routine_bytes,
+    .routine_depth = profile.routine_depth,
+    .routine_args = profile.routine_args,
+    .routine_variables = profile.routine_variables,
+    .nested_statements = profile.nested_statements,
+    .object_text_bytes = profile.object_text_bytes,
+    .policy_roles = profile.policy_roles,
+    .listen_channels = profile.listen_channels,
+    .notify_payload_bytes = profile.notify_payload_bytes,
+    .share_holders = profile.share_holders,
+    // A temporary-schema slot for every transaction slot (RB-14): idle
+    // pooled sessions that once used a temporary table never block others.
+    .temp_sessions = profile.transactions,
+    .temp_relations = profile.temp_relations,
+    .json_depth = profile.json_depth,
+    .numeric_digits = profile.numeric_digits,
+    .jsonpath_nodes = profile.jsonpath_nodes,
+    .jsonpath_items = profile.jsonpath_items,
+    .pool_reserve_divisor = profile.pool_reserve_divisor,
 });
+comptime {
+    if (profile.sequences < profile.tables) @compileError("-Dsequences must be at least -Dtables (SERIAL / IDENTITY per table)");
+}
 
 fn storageConfig(defaults: sql.Config) sql.Config {
     if (comptime profile.integral_version_banks or profile.compact_version_stamps) {
@@ -812,7 +870,7 @@ fn maybeCheckpoint() void {
     defer group_commit.mutex.unlock();
     if (group_commit.flushing) return;
     last_checkpoint_attempt = sequence;
-    persistence.rotateCheckpoint(&recovery_buffer, null) catch |err| {
+    persistence.rotateCheckpoint(recovery_buffer, null) catch |err| {
         const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";
         dataNotice(@errorName(err), line);
     };
@@ -856,10 +914,12 @@ var cluster_leases: [capacity]ClusterRegistry.LeaseEntry = undefined;
 var cluster_catalog: ClusterCatalog = .{};
 var cluster_slots: [cluster_entries_capacity]ClusterSlot = @splat(.{});
 var writable_template_id: ?ClusterRegistry.Id = null;
-// profile.transaction_bytes sizes this recovery buffer, which Persistence also
-// hands to the store as the change-record encode buffer: any record written is
-// recoverable.
-var recovery_buffer: [profile.transaction_bytes]u8 = undefined;
+// StoragePlan.transaction_bytes (--transaction-bytes) sizes this recovery
+// buffer, which Persistence also hands to the store as the change-record
+// encode buffer: any record written is recoverable. Reserved once by
+// openStorage for the process lifetime, like the former static buffer.
+var recovery_region: owned_pages.Region = .{};
+var recovery_buffer: []u8 = &.{};
 var verifier: ?scram.Verifier = null;
 var catalog_verifiers: [config.catalog_objects]scram.Verifier = undefined;
 var catalog_credentials: ?scram.Credentials = null;
@@ -1659,11 +1719,30 @@ const StoragePlan = struct {
     table_bytes: usize,
     large_object_layout: ?sql.large_object_pages.Layout,
     large_object_start: usize,
+    /// Runtime write sets (Options.tx_writes) at the end of the storage
+    /// region, and the change-record buffer size (Options.transaction_bytes):
+    /// the one place both are decided.
+    write_set_start: usize,
+    /// WAL replay overlay for the largest record (a transaction's write
+    /// set, or a rewritten table) after the write sets, then the shared
+    /// cursor pool.
+    replay_start: usize,
+    cursor_start: usize,
+    cursor_rows: usize,
+    replay_entries: usize,
+    write_entries: usize,
+    write_base: usize,
+    write_bulk_count: usize,
+    transaction_bytes: usize,
     workspace_bytes: usize,
     result_bytes: usize,
     response_bytes: usize,
     read_cache: ReadCachePlan,
 };
+
+/// Runtime defaults that follow the table size stop here (capacity lane):
+/// larger tables set --work-rows / --tx-writes explicitly.
+pub const default_ceiling: usize = 1 << 20;
 
 fn storagePlan(options: Options) !StoragePlan {
     if ((options.checkpoint_stem == null) != (options.checkpoint_id == null) or
@@ -1718,14 +1797,60 @@ fn storagePlan(options: Options) !StoragePlan {
     const large_object_layout = if (options.large_object_pages == 0) null else try PageLayout.plan(options.large_object_pages);
     const padding = if (large_object_layout != null) (0 -% table_bytes) & (PageLayout.alignment - 1) else 0;
     const large_object_start = try std.math.add(usize, table_bytes, padding);
-    const bytes = try std.math.add(usize, large_object_start, if (large_object_layout) |layout| layout.bytes else 0);
+    const large_object_end = try std.math.add(usize, large_object_start, if (large_object_layout) |layout| layout.bytes else 0);
+    // Write sets follow the largest table's version arena, up to 1,048,576
+    // entries: one transaction can rewrite that table (UPDATE / DELETE /
+    // COPY of every row). Larger transactions set --tx-writes.
+    const write_entries = options.tx_writes orelse @max(profile.tx_writes, @min(max_versions, default_ceiling));
+    if (write_entries == 0 or write_entries > 0x7fffffff) return error.InvalidServerOptions;
+    const write_base = @min(profile.tx_writes, write_entries);
+    const write_bulk_count = if (write_entries > write_base) options.bulk_write_sets orelse 2 else 0;
+    if (write_bulk_count > Raw.transaction_capacity) return error.InvalidServerOptions;
+    const write_set_start = std.mem.alignForward(usize, large_object_end, @alignOf(u32));
+    const write_budget: Raw.WriteSetBudget = .{ .entries = write_base, .bulk_entries = if (write_bulk_count != 0) write_entries else 0, .bulk_count = write_bulk_count };
+    const write_set_end = try std.math.add(usize, write_set_start, Raw.writeSetBytes(write_budget) catch return error.InvalidServerOptions);
+    // About 512 encoded bytes per changed row, between the build minimum
+    // and 64 MiB; a larger record is 53200 with nothing changed.
+    const transaction_bytes = options.transaction_bytes orelse
+        @max(profile.transaction_bytes, @min(write_entries *| 512, 64 * 1024 * 1024));
+    if (transaction_bytes < 65540 or transaction_bytes > 1 << 32) return error.InvalidServerOptions;
+    // Replay validates the largest record: a transaction's write set, or a
+    // table rewrite (ALTER) listing every row. A record fits the change
+    // buffer and spends at least 8 bytes (its rowid) per row.
+    const replay_entries = @max(write_entries, @min(max_rows, transaction_bytes / 8));
+    // Both bindings align inside their own slack: no padding that would
+    // depend on the table layout.
+    const replay_start = write_set_end;
+    const replay_end = try std.math.add(usize, replay_start, Raw.replayScratchBytes(replay_entries) catch return error.InvalidServerOptions);
+    // One cursor or loop query holds at most --result-rows rows; twice that
+    // lets one fill a whole result within its fair share of the pool.
+    const cursor_rows = options.cursor_rows orelse @max(profile.cursor_rows, options.result_rows *| 2);
+    const cursor_start = replay_end;
+    const bytes = try std.math.add(usize, cursor_start, Raw.cursorBytes(cursor_rows) catch return error.InvalidServerOptions);
     return .{ .max_rows=max_rows, .versions = max_versions, .budgets=budgets, .refs = ref_count, .bytes = bytes,
         .table_bytes = table_bytes, .large_object_layout = large_object_layout, .large_object_start = large_object_start,
+        .write_set_start = write_set_start, .replay_start = replay_start, .replay_entries = replay_entries,
+        .cursor_start = cursor_start, .cursor_rows = cursor_rows,
+        .write_entries = write_entries, .write_base = write_base,
+        .write_bulk_count = write_bulk_count, .transaction_bytes = transaction_bytes,
         .workspace_bytes = Raw.queryWorkspaceBytes(options.work_rows) catch return error.InvalidServerOptions,
         .result_bytes = Raw.Result.rowBytes(options.result_rows) catch return error.InvalidServerOptions,
         .response_bytes = responseBytes(options.result_rows) catch return error.InvalidServerOptions,
         .read_cache = try planReadCache(options, has_large_projection),
     };
+}
+
+/// The SQL Config capacities of this binary and the runtime write-set
+/// budget (capacity lane, B12 wave 7; CAPACITY.md).
+fn writeSqlCapacity(out: sig.io.File, plan: *const StoragePlan) !void {
+    var buffer: [2048]u8 = undefined;
+    try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
+        ",\"runtime_tx_writes\":{d},\"bulk_write_sets\":{d},\"write_set_bytes\":{d},\"replay_overlay_bytes\":{d},\"runtime_transaction_bytes\":{d},\"schemas\":{d},\"table_indexes\":{d},\"table_constraints\":{d},\"expansion_bytes\":{d},\"routines\":{d},\"triggers\":{d},\"rules\":{d},\"casts\":{d},\"routine_bytes\":{d},\"routine_depth\":{d},\"routine_args\":{d},\"routine_variables\":{d},\"catalog_objects\":{d},\"object_text_bytes\":{d},\"policy_roles\":{d},\"cursors\":{d},\"cursor_rows\":{d},\"listen_channels\":{d},\"notify_queue\":{d},\"notify_payload_bytes\":{d},\"advisory_locks\":{d},\"share_holders\":{d},\"temp_sessions\":{d},\"temp_relations\":{d},\"pool_reserve_divisor\":{d}",
+        .{ plan.write_entries, plan.write_bulk_count, plan.replay_start - plan.write_set_start, plan.cursor_start - plan.replay_start, plan.transaction_bytes, config.schemas, config.table_indexes, config.table_constraints,
+            config.expansion_bytes, config.routines, config.triggers, config.rules, config.casts, config.routine_bytes, config.routine_depth,
+            config.routine_args, config.routine_variables, config.catalog_objects, config.object_text_bytes, config.policy_roles, config.cursors,
+            plan.cursor_rows, config.listen_channels, config.notify_queue, config.notify_payload_bytes, config.advisory_locks,
+            config.share_holders, config.temp_sessions, config.temp_relations, config.pool_reserve_divisor }));
 }
 
 fn readContextPayload(options: Options, plan: *const StoragePlan) !usize {
@@ -1738,7 +1863,7 @@ fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StorageP
     var buffer: [512]u8 = undefined;
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"large_object_pages\":{d},\"large_object_version_slots\":{d},\"large_object_backing_bytes\":{d}",
-        .{ options.large_object_pages, if (plan.large_object_layout) |layout| layout.versions else 0, plan.bytes - plan.table_bytes }));
+        .{ options.large_object_pages, if (plan.large_object_layout) |layout| layout.versions else 0, if (plan.large_object_layout) |layout| layout.bytes else 0 }));
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"typed_bank_memory_profile\":{s},\"query_refs\":{d},\"query_reference_bytes\":{d},\"read_context_payload_bytes_per_worker\":{d},\"max_prepared_transactions\":{d},\"prepared_transactions_ceiling\":{d},\"database_cluster\":{s},\"cluster_database_ceiling\":{d},\"compact_version_stamps\":{s},\"storage_version_bytes\":{d},\"packed_hash_load_percent\":{d},\"table_storage\":[",
         .{ if (options.typed_bank_memory_profile) "true" else "false", plan.refs, plan.refs * @sizeOf(u32), read_payload, options.max_prepared_transactions, Store.prepared_capacity - 1, if (options.database_cluster) "true" else "false", cluster_capacity, if (profile.compact_version_stamps) "true" else "false", @sizeOf(Raw.StorageVersion), @as(u8, if (options.packed_hash_load_75) 75 else 50) }));
@@ -1781,7 +1906,7 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
         break :blk try std.math.mul(u64, worker.rounded, options.workers);
     };
     const fixed = try machine_capacity.startupCharges(&.{
-        @sizeOf(Store), @sizeOf(Persistence), @sizeOf(@TypeOf(recovery_buffer)), @sizeOf(@TypeOf(overflow_cancels)),
+        @sizeOf(Store), @sizeOf(Persistence), plan.transaction_bytes, @sizeOf(@TypeOf(overflow_cancels)),
         @sizeOf(@TypeOf(reactors)), @sizeOf(@TypeOf(memory_slots)),
     }, 0);
     const live_regions = try std.math.add(u64, client_total, worker_total);
@@ -1814,7 +1939,7 @@ pub fn describe(requested: Options) !void {
     var buffer: [4096]u8 = undefined;
     const message = try sig.fmt.bufPrint(&buffer,
         "{{\"schema\":1,\"version\":\"{s}\",\"release_stage\":\"beta\",\"production_ready\":false,\"default_protocol\":\"postgres\",\"bind\":\"127.0.0.1\",\"tls\":{s},\"roles\":false,\"isolation\":\"read_committed\",\"workers\":{d},\"sql_execution_workers\":{d},\"exclusive_sql_workers\":1,\"parallel_simple_reads\":{s},\"native_workers_available\":{s},\"libc_linked\":{s},\"cpu_model\":\"{s}\",\"build_mode\":\"{s}\",\"rows_per_table\":{d},\"versions_per_table\":{d},\"tables\":{d},\"columns\":{d},\"projection_columns\":{d},\"result_rows\":{d},\"work_rows\":{d},\"text_bytes\":{d},\"name_bytes\":{d},\"clients\":{d},\"compiled_clients\":{d},\"transaction_bytes\":{d},\"tx_writes\":{d},\"row_locks\":{d},\"predicates\":{d},\"expr_nodes\":{d},\"expr_depth\":{d},\"relations\":{d},\"subqueries\":{d},\"ctes\":{d},\"savepoints\":{d},\"sequences\":{d},\"numeric_digits\":{d},\"json_depth\":{d},\"copy_line_bytes\":{d},\"pg_packet_bytes\":{d},\"pg_prepared_sql_bytes\":{d},\"pg_statements\":{d},\"pg_portals\":{d},\"pg_parameters\":{d},\"input_bytes\":{d},\"output_bytes_per_client\":{d},\"backing_bytes\":{d},\"query_workspace_bytes\":{d},\"result_bytes_per_client\":{d},\"client_metadata_bytes\":{d},\"summary_groups\":{d},\"compact_integral_scans\":{s},\"wal_checkpointing\":false,\"mysql_tds_authentication\":false,\"group_commit\":{s},\"admission_bytes_per_client\":{d}}}\n",
-        .{ @import("ramsql").version, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, profile.transaction_bytes, config.tx_writes, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans and config.columns <= 64) "true" else "false",
+        .{ @import("ramsql").version, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, plan.transaction_bytes, plan.write_entries, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans and config.columns <= 64) "true" else "false",
             if (options.workers > 1 and !options.memory and !options.database_cluster) "true" else "false", admission_charge });
     const out = sig.io.File.stdout();
     try out.writeStreamingAll(.{}, message[0..message.len-2]);
@@ -1823,6 +1948,7 @@ pub fn describe(requested: Options) !void {
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{if (options.tls_certificate_file == null) @as(usize, 0) else @sizeOf(postgres_tls.Slot)}));
     try out.writeStreamingAll(.{}, ",\"postgres_scram_catalog_roles\":true,\"postgres_scram_credential_limit\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{config.catalog_objects}));
+    try writeSqlCapacity(out, &plan);
     try out.writeStreamingAll(.{}, ",\"table_rows\":[");
     for (plan.budgets,0..) |budget,index| {
         if (index!=0) try out.writeStreamingAll(.{},",");
@@ -1914,7 +2040,7 @@ fn checkpointIdentity(options: Options) @import("persistence.sig").CheckpointIde
 
 fn openData(options: Options) !void {
     if (options.checkpoint_stem) |stem| {
-        _ = try persistence.initCheckpoint(stem, checkpointIdentity(options), &store, &recovery_buffer);
+        _ = try persistence.initCheckpoint(stem, checkpointIdentity(options), &store, recovery_buffer);
         checkpoint_every = options.checkpoint_every;
         last_checkpoint_attempt = persistence.sequence;
         dataNotice(stem, " (checkpoint generation opened)\n");
@@ -1922,7 +2048,7 @@ fn openData(options: Options) !void {
     }
     var path_buffer: [4096]u8 = undefined;
     const data_path = absolutePath(options.data, &path_buffer);
-    if (persistence.initExisting(options.data, &store, &recovery_buffer)) |recovery| {
+    if (persistence.initExisting(options.data, &store, recovery_buffer)) |recovery| {
         // RB-17: a damaged final record (never flushed intact) was dropped.
         if (recovery.corrupt_tail) dataNotice(data_path, " (discarded a damaged final WAL record)\n");
         dataNotice(data_path, " (opened)\n");
@@ -1932,7 +2058,7 @@ fn openData(options: Options) !void {
             dataNotice(data_path, " does not exist; pass --create-data to create a new database\n");
             return error.DataFileMissing;
         }
-        _ = try persistence.init(options.data, &store, &recovery_buffer);
+        _ = try persistence.init(options.data, &store, recovery_buffer);
         dataNotice(data_path, " (created)\n");
     }
 }
@@ -1941,14 +2067,22 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
     const plan = try storagePlan(options);
     try backing.reserve(&memory_ledger,plan.bytes);
     errdefer backing.close() catch @panic("lost failed storage ownership");
-    try bindStoragePlan(&store.database, &plan, backing.memory.bytes);
+    try bindStoragePlan(&store.database, &persistence.replay_scratch, &plan, backing.memory.bytes);
+    if (recovery_buffer.len == 0) {
+        try recovery_region.reserve(&memory_ledger, plan.transaction_bytes);
+        recovery_buffer = recovery_region.memory.bytes[0..plan.transaction_bytes];
+    }
 }
 
-fn bindStoragePlan(database: *Raw, plan: *const StoragePlan, bytes: []u8) !void {
+fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const StoragePlan, bytes: []u8) !void {
     try database.bindMemoryFor(bytes[0..plan.table_bytes], plan.budgets, plan.refs);
     if (plan.large_object_layout) |layout| {
-        try database.bindLargeObjectPages(try layout.backing(bytes[plan.large_object_start..plan.bytes]));
+        try database.bindLargeObjectPages(try layout.backing(bytes[plan.large_object_start..][0..layout.bytes]));
     }
+    try database.bindWriteSets(bytes[plan.write_set_start..plan.replay_start], .{ .entries = plan.write_base,
+        .bulk_entries = if (plan.write_bulk_count != 0) plan.write_entries else 0, .bulk_count = plan.write_bulk_count });
+    try Raw.bindReplayScratch(replay, bytes[plan.replay_start..plan.cursor_start], plan.replay_entries);
+    try database.bindCursorMemory(bytes[plan.cursor_start..plan.bytes], plan.cursor_rows);
 }
 
 fn clusterWalPath(oid: u32, buffer: []u8) ![]const u8 {
@@ -1961,7 +2095,7 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: 
     const identity: @import("persistence.sig").DatabaseIdentity = .{ .cluster = cluster_catalog.identity orelse return error.InvalidDatabaseCatalog, .oid = oid };
     if (std.mem.eql(u8, name, primary_database)) {
         store.database_oid = oid;
-        _ = try persistence.initDatabase(path, &store, &recovery_buffer, identity, create);
+        _ = try persistence.initDatabase(path, &store, recovery_buffer, identity, create);
         return &store;
     }
     const slot = &cluster_slots[id.index];
@@ -1974,13 +2108,13 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: 
     database.* = .{};
     slot.database = database;
     try slot.backing.reserve(&memory_ledger, plan.bytes);
-    try bindStoragePlan(&database.store.database, &plan, slot.backing.memory.bytes);
+    try bindStoragePlan(&database.store.database, &database.persistence.replay_scratch, &plan, slot.backing.memory.bytes);
     try slot.workspace.reserve(&memory_ledger, plan.workspace_bytes);
     try database.store.database.bindWorkspaceMemory(slot.workspace.memory.bytes, cluster_options.work_rows);
-    try slot.log_buffer.reserve(&memory_ledger, profile.transaction_bytes);
+    try slot.log_buffer.reserve(&memory_ledger, plan.transaction_bytes);
     configureStore(&database.store, cluster_options);
     database.store.database_oid = oid;
-    const log_buffer = slot.log_buffer.memory.bytes[0..profile.transaction_bytes];
+    const log_buffer = slot.log_buffer.memory.bytes[0..plan.transaction_bytes];
     if (template) |source| try source.forkDatabase(path, identity, log_buffer);
     _ = try database.persistence.initDatabase(path, &database.store, log_buffer, identity, create and template == null);
     return &database.store;
@@ -2499,9 +2633,9 @@ pub fn bootstrapCheckpoint(options: Options) !void {
     try workspace.reserve(&memory_ledger, plan.workspace_bytes);
     defer workspace.close() catch @panic("lost checkpoint workspace ownership");
     try store.database.bindWorkspaceMemory(workspace.memory.bytes, options.work_rows);
-    _ = try persistence.initExisting(options.data, &store, &recovery_buffer);
+    _ = try persistence.initExisting(options.data, &store, recovery_buffer);
     defer persistence.close();
-    try persistence.bootstrapCheckpoint(options.checkpoint_stem.?, checkpointIdentity(options), &recovery_buffer);
+    try persistence.bootstrapCheckpoint(options.checkpoint_stem.?, checkpointIdentity(options), recovery_buffer);
 }
 
 pub fn backup(options: Options, target: []const u8) !void {
@@ -2516,7 +2650,7 @@ pub fn backup(options: Options, target: []const u8) !void {
     defer workspace.close() catch @panic("lost backup workspace ownership");
     try store.database.bindWorkspaceMemory(workspace.memory.bytes, options.work_rows);
     store.prepared_limit = options.max_prepared_transactions;
-    _ = try persistence.initExisting(options.data, &store, &recovery_buffer);
+    _ = try persistence.initExisting(options.data, &store, recovery_buffer);
     defer persistence.close();
-    try @import("backup.sig").create(&persistence.file, target, &recovery_buffer);
+    try @import("backup.sig").create(&persistence.file, target, recovery_buffer);
 }

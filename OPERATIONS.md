@@ -119,6 +119,22 @@ across Parse, Bind, Execute and Sync requires separate compatibility work.
 PG cancellation is tested. TDS ATTENTION acknowledges an idle protocol request;
 it is not a general asynchronous running-query cancellation implementation.
 
+## Safety-checked build (opt-in, off by default)
+
+Release binaries are built ReleaseFast. A ReleaseSafe build keeps the runtime
+safety checks (bounds, integer overflow, `unreachable`), so a defect stops the
+process with a panic instead of running into undefined behaviour. It is opt-in
+and off by default because it costs about 20-34% on hot engine paths and 6-21%
+end-to-end (pgbench, 16 clients; measured for the wave-7 capacity work).
+
+- From source: `sig build -Doptimize=ReleaseSafe` (plus the usual profile options).
+- From the release workflow: run it manually with `optimize: ReleaseSafe`.
+  Tag pushes and default runs stay ReleaseFast.
+
+Input the engine can reach from clients (SQL, wire bytes, COPY data, WAL) is
+validated with returned errors in both builds; the safe build is a second line
+of defence for engine defects, not a substitute for that validation.
+
 ## Optional PostgreSQL read cache
 
 `--read-cache-bytes BYTES` reserves a shared cache for eligible PostgreSQL
@@ -252,6 +268,9 @@ cross-version migration/downgrade matrix is still absent. Preserve the old
 binary/WAL and test an unchanged copied WAL with this version before upgrading.
 Never downgrade the only copy of data or assume a successful open proves every
 future workload fits. Reopen/restore must cover historical capacity peaks.
+Restart with a `--transaction-bytes` (default: derived from `--tx-writes`) at
+least as large as the one that wrote the WAL: recovery reads its largest
+change record into that buffer and refuses to start otherwise.
 
 ## Failure diagnosis
 
