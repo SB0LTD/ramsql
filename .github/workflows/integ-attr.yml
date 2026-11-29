@@ -1,0 +1,71 @@
+name: Integration, attribution builds (diagnostic)
+
+# Diagnostic branch only: never merged. Builds RAMSQL revisions, optionally
+# with another ZPM revision pinned in the job (never committed), and runs
+# .github/bench/integ_attr_cmd.sh in each tree, to attribute a failing check
+# to the base, to one lane or to the merge.
+# .github/bench/integ_attr.txt: label, RAMSQL revision, ZPM revision or '-'.
+on:
+  push:
+    branches: ['bench/integ-attr*']
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          rows = [l.split() for l in open('.github/bench/integ_attr.txt') if l.strip() and not l.startswith('#')]
+          print('matrix=' + json.dumps({'include': [{'label': r[0], 'ramsql': r[1], 'zpm': r[2]} for r in rows]}))
+          PY
+  attr:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+      SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build ${{ matrix.label }} (RAMSQL ${{ matrix.ramsql }}, ZPM ${{ matrix.zpm }})
+        run: |
+          lscpu | grep 'Model name'
+          curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "$SIG_URL"
+          echo "$SIG_SHA256  $RUNNER_TEMP/sig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk" && tar -xJf "$RUNNER_TEMP/sig.tar.xz" -C "$RUNNER_TEMP/sdk"
+          SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          git worktree add "$RUNNER_TEMP/src" "${{ matrix.ramsql }}"
+          cp .github/bench/integ_attr_cmd.sh "$RUNNER_TEMP/cmd.sh"
+          cd "$RUNNER_TEMP/src"
+          if [ "${{ matrix.zpm }}" != "-" ]; then
+            url="https://github.com/SB0LTD/zpm/archive/${{ matrix.zpm }}.tar.gz"
+            hash=$(curl -fsSL "$url" | sha256sum | cut -d' ' -f1)
+            sed -i "s#https://github.com/SB0LTD/zpm/archive/[0-9a-f]*\.tar\.gz#$url#; s#\.hash = \"[0-9a-f]*\"#.hash = \"$hash\"#" build.sig.zon
+          fi
+          grep -A2 'zpm = ' build.sig.zon
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$RUNNER_TEMP/sig-runtime"
+          SIG_LIB_DIR="$RUNNER_TEMP/sig-runtime/lib" "$SIG" build -Doptimize=ReleaseSafe > "$RUNNER_TEMP/build.log" 2>&1 || { tail -60 "$RUNNER_TEMP/build.log"; exit 1; }
+          python -m pip install -q -r tools/requirements-test.txt
+      - name: Run the attribution command
+        run: |
+          cd "$RUNNER_TEMP/src"
+          rc=0; LABEL='${{ matrix.label }}' bash "$RUNNER_TEMP/cmd.sh" > "$RUNNER_TEMP/attr.log" 2>&1 || rc=$?
+          tail -80 "$RUNNER_TEMP/attr.log"
+          echo "RESULT ${{ matrix.label }} rc=$rc"
+          { echo "### ${{ matrix.label }} (RAMSQL ${{ matrix.ramsql }}, ZPM ${{ matrix.zpm }}): rc=$rc"; echo '```'; tail -25 "$RUNNER_TEMP/attr.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
