@@ -16,7 +16,7 @@ from test_auth import make_verifier
 from test_postgres_compat import docker, native_postgres
 from test_postgres_large_object_archives import expect_sqlstate
 from test_persistence import DurableServer
-from test_stock_postgres_tools import Tools, ramsql_settings
+from test_stock_postgres_tools import NewerServerRefused, Tools, ramsql_settings
 
 
 OID = 57000
@@ -579,7 +579,7 @@ def main():
     image = REFERENCES[args.reference]
     if not args.postgres_bin:
         docker("image", "inspect", image)
-    tools = Tools(root, args.postgres_bin, image)
+    tools = Tools(root, args.postgres_bin, image, int(args.reference))
     checks = {}
     wal = root / "candidate.wal"
     files = Files(root / "candidate-files")
@@ -653,7 +653,14 @@ def main():
                     verify_routine_defaults(dest)
                     verify_routine_schema_defaults(dest)
                 checks[f"native_to_ramsql_{label}"] = True
-                tools.run(f"ramsql-{label}-dump", "pg_dump", endpoint, "--no-owner", f"--format={fmt}", f"--file=ramsql-{label}.{suffix}")
+                try:
+                    tools.run(f"ramsql-{label}-dump", "pg_dump", endpoint, "--no-owner", f"--format={fmt}", f"--file=ramsql-{label}.{suffix}")
+                except NewerServerRefused as refusal:
+                    # An older reference's pg_dump refuses RAMSQL as it
+                    # refuses PostgreSQL of RAMSQL's major; the matching
+                    # reference job qualifies this round trip.
+                    checks[f"ramsql_to_native_{label}"] = {"newer_server_refused": str(refusal)}
+                    continue
                 with native_postgres(image, psycopg, binary_directory=args.postgres_bin, work_directory=root) as (dest, dest_metadata):
                     restore_roles(dest)
                     if fmt == "p":
