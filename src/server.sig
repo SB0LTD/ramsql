@@ -30,6 +30,7 @@ const wall_clock = @import("wall_clock");
 const timezones = @import("timezones.sig");
 const pages = @import("page_region");
 const threads = @import("worker_thread");
+const lane_pool = @import("lane_pool");
 const resource_budget = @import("resource_budget");
 const owned_pages = @import("budgeted_region");
 const machine_capacity = @import("capacity.sig");
@@ -539,6 +540,8 @@ const Reader=struct {
         // small built-in area.
         if (selected_reader_value_bytes != 0)
             contexts[0].bindValueMemory(self.scratch.memory.bytes[workspace..][0..selected_reader_value_bytes], selected_max_value_bytes);
+        contexts[0].workspace.query.lanes = if (lanes.count == 0) null else
+            .{ .ptr = &lanes, .helpers = lanes.count, .run = &@TypeOf(lanes).runOpaque };
         self.value_offset=if (selected_reader_value_bytes != 0) workspace else 0;
         self.context=&contexts[0];
     }
@@ -1230,7 +1233,10 @@ const Client = struct {
         if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
-        if (try self.dispatchRead(true)) {
+        _ = executing.fetchAdd(1, .monotonic);
+        const dispatched = self.dispatchRead(true);
+        _ = executing.fetchSub(1, .monotonic);
+        if (try dispatched) {
             reactor_stats.fast += 1;
             if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
             try self.flush();
@@ -1255,7 +1261,10 @@ const Client = struct {
             if (self.socket == tcp.invalid_socket) return false;
             const before = self.input_len;
             const previous_output = self.output_len;
-            self.dispatch() catch {
+            _ = executing.fetchAdd(1, .monotonic);
+            const dispatched = self.dispatch();
+            _ = executing.fetchSub(1, .monotonic);
+            dispatched catch {
                 self.close();
                 return false;
             };
@@ -1520,6 +1529,21 @@ var selected_max_value_bytes: usize = 0;
 var selected_work_rows:usize=profile.work_rows;
 var selected_read_refs:usize=0;
 var parallel = false;
+/// Statements being dispatched now, on any reactor. Scan lanes are granted
+/// only while these plus busy helpers leave CPUs of the worker budget idle.
+var executing: std.atomic.Value(u32) = .init(0);
+/// Helper threads for intra-query scan lanes: workers - 1 of them, with a
+/// CPU budget of `--workers`. A lone large scan or aggregate uses the idle
+/// workers' CPUs; a saturated server runs every scan on its own reactor.
+const max_lane_helpers = 15;
+var lanes: lane_pool.LanePool(max_lane_helpers) = .{};
+fn laneHelpers(workers: usize) usize {
+    return if (workers <= 1 or !threads.available) 0 else @min(workers - 1, max_lane_helpers);
+}
+/// Reactor stacks plus scan-lane helper stacks.
+fn threadBytes(workers: usize) u64 {
+    return if (workers > 1) (workers + laneHelpers(workers)) * worker_budget_each else 0;
+}
 var store_mutex: threads.Mutex = .{};
 var data_gate:threads.RwLock=.{};
 // Writers take store_mutex BEFORE the data gate, so a long statement that
@@ -2452,6 +2476,11 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
     reactor_count = options.workers;
     reactor_stats_enabled = options.reactor_stats;
     reactor_stop.store(false, .release); reactor_failed.store(false, .release);
+    // Helpers start before any reactor provisions a reader context; this
+    // defer runs after every reactor (and so every scan) has been joined.
+    // Without helpers every scan simply stays on its reactor.
+    lanes.start(laneHelpers(reactor_count), reactor_count, &executing) catch {};
+    defer lanes.stop();
     var started: usize = 0;
     defer {
         reactor_stop.store(true, .release);
@@ -2903,7 +2932,7 @@ pub fn describeMachine(requested:Options) !void {
     options.workers = try chooseWorkers(options, &plan, observed);
     try validateWorkers(options);
     const read_payload = try readContextPayload(options, &plan);
-    const worker_bytes=if(options.workers>1) options.workers*worker_budget_each else 0;
+    const worker_bytes=threadBytes(options.workers);
     const startup=try storageCharges(options, &plan, worker_bytes);
     var buffer: [4096]u8 = undefined;
     const machine = try machine_capacity.describe(&buffer, observed, startup, options.workers);
@@ -3350,7 +3379,7 @@ pub fn run(requested: Options) !void {
     options.workers = try chooseWorkers(options, &plan, observed);
     try validateWorkers(options);
     if (options.max_clients > standard_capacity) {
-        const worker_bytes = if (options.workers > 1) options.workers * worker_budget_each else 0;
+        const worker_bytes = threadBytes(options.workers);
         const startup = try storageCharges(options, &plan, worker_bytes);
         if (try expandedClientCharge(options, &plan, startup) > observed.new_region_bytes) return error.BudgetExceeded;
     }
@@ -3359,7 +3388,7 @@ pub fn run(requested: Options) !void {
     defer clearAuthentication();
     selected_work_rows=options.work_rows;selected_read_refs=plan.refs;
     var worker_grant:?resource_budget.Token=null;
-    if(parallel) worker_grant=try memory_ledger.acquire(options.workers*worker_budget_each);
+    if(parallel) worker_grant=try memory_ledger.acquire(threadBytes(options.workers));
     defer if(worker_grant) |grant| memory_ledger.release(grant) catch @panic("lost worker stack grant");
     var client_memory:owned_pages.Region=.{};
     try client_memory.reserve(&memory_ledger,options.max_clients * @sizeOf(Client));

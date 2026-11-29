@@ -352,7 +352,10 @@ maxima; inspect `table_rows` / `table_versions` for the actual layout.
 
 Fixed process storage, stack, code, OS socket buffers and page alignment come
 **in addition** to the reported bytes. The four-column compact integer
-projection adds about 41 backing bytes per row. Recovery and backup replay
+projection adds about 41 backing bytes per row. Integral columns are stored there at their narrowest
+width (1, 2, 4 or 8 bytes, as offsets from the column minimum) and larger TEXT
+columns as dictionary codes, all inside the same 8 bytes per row and column, so
+the narrow scan form adds no bytes (ZPM docs/SQL_NARROW_SCAN.md). Recovery and backup replay
 need enough capacity for historical peaks, not only the final row count. The
 WAL grows until a checkpoint generation replaces it.
 
