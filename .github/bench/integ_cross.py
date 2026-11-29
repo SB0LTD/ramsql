@@ -79,6 +79,10 @@ STATEMENTS = [
     'SELECT id FROM f WHERE id <= 10 ORDER BY id',
     'SELECT count(*) FROM f',
     'SELECT 1',
+    # No ORDER BY: compared as bags.
+    'SELECT id, val FROM f WHERE grp = 3 AND val > 990000',
+    'SELECT id, grp, val, name FROM f WHERE val > 999000',
+    'SELECT id, val FROM f WHERE grp IN (1, 3) AND val > 995000',
 ]
 
 PARAMETERIZED = [
@@ -99,6 +103,9 @@ PARAMETERIZED = [
     ('SELECT id, val FROM f WHERE id = (SELECT min(id) FROM f WHERE grp = %s AND val > %s)', [(3, 990000), (5, 10), (3, 990000)]),
     ('SELECT DISTINCT grp FROM f WHERE val > %s ORDER BY grp', [(999000,), (999990,), (999000,)]),
     ('SELECT id, val FROM f WHERE grp = %s ORDER BY val DESC, id LIMIT 5 OFFSET %s', [(3, 0), (3, 2), (7, 1), (3, 0)]),
+    # dbMeter's filter and PK shapes (no ORDER BY: compared as bags).
+    ('SELECT id, val FROM f WHERE grp = %s AND val > 990000', [(g,) for g in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 3)]),
+    ('SELECT id, grp, val, name FROM f WHERE id = %s', [(1,), (4242,), (199999,), (0,), (70000,), (900002,), (1,)]),
 ]
 
 WRITES = [
@@ -167,6 +174,8 @@ def answers(target, check=None, expected=None, tag=''):
         detail = ''
         try:
             value = action()
+            if 'ORDER BY' not in key:
+                value = sorted(value, key=repr)
         except Exception as error:
             # An error is a result too; the engines word theirs differently.
             value, detail = 'ERROR', type(error).__name__ + ': ' + (str(error).splitlines() or [''])[0][:200]
