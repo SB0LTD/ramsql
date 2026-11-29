@@ -21,9 +21,40 @@ is still open.
   every commit flushes synchronously. Linux uses `fdatasync`.
 - **Readers under write load.** Autocommit reads run on the parallel read
   lane. Writers hold the exclusive lane only while executing, not while
-  flushing, so reads keep their throughput under durable write load. Reads
-  inside a transaction block still use the exclusive lane, because the block's
-  `BEGIN` and `COMMIT` do.
+  flushing, so reads keep their throughput under durable write load.
+- **Read-only transaction blocks.** `BEGIN` / `START TRANSACTION` at READ
+  UNCOMMITTED, READ COMMITTED or REPEATABLE READ (READ ONLY or not) opens a
+  lazy block without a transaction slot. Its reads run on the parallel read
+  lane with PostgreSQL's snapshot rules: READ COMMITTED takes a snapshot per
+  statement, and REPEATABLE READ takes the block's snapshot at its first
+  statement. The `COMMIT` or `ROLLBACK` of a block that has only read never
+  enters the exclusive lane either. psycopg's default mode and ORMs wrap every
+  read this way, and they now scale like autocommit.
+  - **Upgrade.** The block's first statement that needs a transaction gives
+    it a slot without changing what it has seen: ACCESS SHARE on every table
+    it read and the snapshot of its first statement. Such statements are
+    writes, locks, `FOR UPDATE`, sequences, DDL, `SAVEPOINT`, `SET`, `SHOW`,
+    `PREPARE TRANSACTION` and `COPY`.
+  - **Writers.** A writer entering the exclusive lane first gives a slot to
+    every lazy block that has read something. So DDL waits for those blocks'
+    ACCESS SHARE as in PostgreSQL, and a REPEATABLE READ snapshot keeps its
+    row versions. Such a block's later statements and its `COMMIT` then take
+    the exclusive lane, as before this change.
+  - **Stay on the exclusive lane.** A lazy block reads serialized while a
+    writer statement is in progress. The exclusive lane also keeps these
+    blocks: SERIALIZABLE blocks (their reads are tracked for serialization
+    failures), blocks under `transaction_timeout`, `LISTEN` sessions, roles
+    set by `SET ROLE`, `BEGIN` inside a multi-statement query, and blocks
+    begun by JDBC's pipelined `BEGIN`, which take their slot at their first
+    statement.
+  - **Activity and limits.** pg_stat_activity shows lazy blocks with their
+    state, xact_start and last statement.
+    `idle_in_transaction_session_timeout` applies to them. If the
+    transaction slots are exhausted when a writer must give a lazy block its
+    slot, the block is aborted (25P02 until `ROLLBACK`).
+  - **Assertion.** `--reactor-stats` counts `exclusive` and `lazy` requests,
+    and `tools/test_lazy_blocks.py` asserts that read-only blocks never take
+    the exclusive lane.
 - **Long statements.** A long statement in the exclusive lane (a routine or `DO`
   loop, a large scan or sort) lets queued parallel reads run about once per
   millisecond. Other writers, statements inside written transaction blocks and
@@ -89,8 +120,9 @@ is still open.
   database, role, application_name, client_addr and client_port (the
   loopback peer), backend_start, xact_start, query_start, state_change,
   state, lock waits and the running or last statement (up to 1 KiB, as
-  PostgreSQL's track_activity_query_size). Reads served
-  on the parallel read lane do not update query, query_start or state.
+  PostgreSQL's track_activity_query_size). Autocommit reads
+  served on the parallel read lane do not update query, query_start or state;
+  statements of transaction blocks do on either lane.
   pg_locks names the pid of each lock holder; pg_stat_database counts the
   database's sessions. MySQL and TDS clients are not listed.
 - **pg_cancel_backend(pid)** delivers a cancel like a CancelRequest: a

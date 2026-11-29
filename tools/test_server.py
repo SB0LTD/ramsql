@@ -914,8 +914,8 @@ def test_activity_and_signals(binary):
                                [str(b_pid), "ramsql", "ramsql", "activity-b", "127.0.0.1/32", str(b_port), "t", "idle", "client backend"]],
                               key=lambda row: int(row[0]))
             a.ok(listing, expected)
-            # Statements of a transaction block run on the exclusive lane,
-            # which records them (parallel reads do not; OPERATIONS.md).
+            # Statements of a transaction block are recorded on either lane
+            # (autocommit parallel reads are not; OPERATIONS.md).
             b.ok("BEGIN", status=b"T")
             b.ok("SELECT 41 + 1", [["42"]], status=b"T")
             a.ok(f"SELECT query, state, xact_start IS NOT NULL FROM pg_stat_activity WHERE pid = {b_pid}",

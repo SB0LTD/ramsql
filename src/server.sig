@@ -291,6 +291,10 @@ const ReactorStats = struct {
     yields: u64 = 0,
     /// Requests answered on the fused detached-read path.
     fast: u64 = 0,
+    /// Requests that took the exclusive lane, and transaction control
+    /// statements of lazy blocks answered under the shared gate.
+    exclusive: u64 = 0,
+    lazy: u64 = 0,
 };
 threadlocal var reactor_stats: ReactorStats = .{};
 var reactor_stats_enabled = false;
@@ -298,10 +302,10 @@ var reactor_stats_enabled = false;
 fn reportReactorStats(index: usize) void {
     const s = reactor_stats;
     reactor_stats = .{};
-    if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0)) return;
-    var buffer: [320]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d}}}}}\n", .{
-        index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast,
+    if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
+    var buffer: [384]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d}}}}}\n", .{
+        index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -722,8 +726,14 @@ const Client = struct {
                 cancelBackend(key); self.consume(16); self.closing = true; return;
             }
         }
+        if (!self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
         if (!self.queuedSimpleQuery() and try self.dispatchRead(false)) return;
+        const flushes = lazy_flushes;
         lockStore();
+        reactor_stats.exclusive += 1;
+        // A writer entering the lane gave other sessions' lazy blocks their
+        // transaction slots (flushLazyBlocks), installing their sessions.
+        if (lazy_flushes != flushes) self.connection.installSession();
         var locked = true;
         defer if (locked) {
             maybeCheckpoint();
@@ -859,11 +869,35 @@ const Client = struct {
     fn startPeerChecks(self: *Client) void {
         self.peer_check_at = activityClock() + peer_check_delay_ns;
     }
+    /// BEGIN / START TRANSACTION, and the COMMIT or ROLLBACK of a lazy
+    /// block, as one simple Query: answered under the shared gate without
+    /// the exclusive lane (ZPM lazy transaction blocks). A block that needs
+    /// a transaction slot gets it on its first serialized statement.
+    fn dispatchLazyControl(self: *Client) !bool {
+        if (!parallel or self.protocol != .postgres) return false;
+        const session = &self.session.postgres;
+        const input = self.input[self.input_start..][0..self.input_len];
+        const control = session.detachedControl(input) orelse return false;
+        if (self.output.len - self.output_len < try session.requiredCapacity()) return false;
+        data_gate.lockRead();
+        defer data_gate.unlockRead();
+        const reply = (try session.handleDetachedControl(&self.connection, control, self.output[self.output_len..])) orelse return false;
+        if (reply.consumed > self.input_len) return error.InvalidReply;
+        self.consume(reply.consumed);
+        self.output_len += reply.written;
+        reactor_stats.lazy += 1;
+        // The block's idle-in-transaction timer, as after any request.
+        self.idle_transaction_deadline = null;
+        self.idle_transaction_after_flush_ms = session.idleTransactionTimeout(&self.connection);
+        return true;
+    }
+
     fn dispatchRead(self:*Client, prepared_only: bool) !bool {
         if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
         const input=self.input[self.input_start..][0..self.input_len];
-        const key_exchange = if (store.max_query_work == 0 and self.connection.settings.statement_timeout_ms == 0)
+        const key_exchange = if (store.max_query_work == 0 and self.connection.settings.statement_timeout_ms == 0 and
+            self.connection.transactionStatus() == 'I')
             session.detachedKeyExchange(input)
         else
             null;
@@ -896,11 +930,21 @@ const Client = struct {
             // COMMIT -10..14% (blocking) or -9% (try-lock), five reads per block
             // +24% / -5%. Block reads stay serialized until BEGIN and COMMIT of
             // read-only blocks leave the exclusive lane.
-            if (self.connection.transactionStatus() != 'I') return false;
+            // Lazy transaction blocks (round 3) read here. A block that took
+            // a transaction slot keeps the serialized lane (PERF-05 above).
+            if (self.connection.transactionStatus() != 'I' and !self.connection.lazyReadable()) return false;
             data_gate.lockRead();
         }
         defer data_gate.unlockRead();
         if (store.database.detachedReadsBlocked()) return false;
+        if (self.connection.transactionStatus() != 'I') {
+            // Re-checked under the gate: a writer may have materialized the
+            // block meanwhile. While a writer statement is in progress (it
+            // yields the gate at checkpoints) a lazy block reads serialized,
+            // so its snapshot and ACCESS SHARE are registered before the
+            // writer can reclaim versions or take ACCESS EXCLUSIVE.
+            if (prepared_only or !self.connection.lazyReadable() or writer_active.load(.acquire)) return false;
+        }
         const context=reader.context.?;
         // Protocol Describe may lend stack-local interpolation text. No plan
         // or source reference survives the complete codec call or worker reuse.
@@ -916,7 +960,8 @@ const Client = struct {
         const statement_us = if (key_exchange == null) wallClock() else null;
         context.session=self.connection.detachedReadSession(&self.connection.execution,statement_us);
         context.dialect=.postgres;
-        const snapshot: Raw.Snapshot = .{.csn=store.database.csn};
+        // A lazy REPEATABLE READ block reads at its first statement's csn.
+        const snapshot: Raw.Snapshot = .{.csn=self.connection.detachedReadCsn(store.database.csn)};
         var prepared_primary_key = false;
         if (comptime @hasDecl(PG, "detachedPrimaryKey") and @hasDecl(Raw.ReadContext, "preparePrimaryKey")) {
             // A failed hint must not spend a second parse budget on queries
@@ -1351,8 +1396,28 @@ var store_mutex: threads.Mutex = .{};
 var data_gate:threads.RwLock=.{};
 // Writers take store_mutex BEFORE the data gate, so a long statement that
 // yields the gate to readers (RB-12) still keeps every other writer out.
-fn lockStore() void { if (parallel) {store_mutex.lock();data_gate.lockWrite();next_reader_yield=monotonicClock()+reader_yield_interval_ns;} }
-fn unlockStore() void { if (parallel) {data_gate.unlockWrite();store_mutex.unlock();} }
+fn lockStore() void { if (parallel) {store_mutex.lock();data_gate.lockWrite();writer_active.store(true,.release);next_reader_yield=monotonicClock()+reader_yield_interval_ns;flushLazyBlocks();} }
+fn unlockStore() void { if (parallel) {writer_active.store(false,.release);data_gate.unlockWrite();store_mutex.unlock();} }
+/// The store_mutex holder is between lockStore and unlockStore, including
+/// while it yields the data gate to readers at a checkpoint.
+var writer_active: std.atomic.Value(bool) = .init(false);
+/// Incremented whenever a writer materialized lazy blocks (other sessions
+/// were installed in the shared engine meanwhile).
+var lazy_flushes: u64 = 0;
+
+/// Every lazy transaction block that has read something gets its
+/// transaction slot before a writer runs (ZPM Connection.materializeLazy):
+/// its snapshot becomes a reclamation point and the tables it read hold
+/// ACCESS SHARE, exactly as if it had begun on this lane. A block whose
+/// slot cannot be reserved (transaction capacity) is aborted instead.
+fn flushLazyBlocks() void {
+    if (store.lazyPending() == 0) return;
+    lazy_flushes +%= 1;
+    for (clients) |*client| {
+        if (client.protocol != .postgres or !client.connection.lazyNeedsMaterializing()) continue;
+        client.connection.materializeLazy() catch client.connection.abortLazy();
+    }
+}
 /// A statement holding the exclusive lane lets queued autocommit readers
 /// through at most this often, at execution checkpoints (RB-12).
 const reader_yield_interval_ns: i64 = 1000000;

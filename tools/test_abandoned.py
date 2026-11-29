@@ -80,7 +80,10 @@ def main():
     default = Path(__file__).resolve().parents[1] / "sig-out" / "bin" / ("ramsql.exe" if __import__("os").name == "nt" else "ramsql")
     p.add_argument("binary", nargs="?", default=default)
     a = p.parse_args()
-    seconds = {workers: run(a.binary, workers) for workers in (1, 2)}
+    binary = Path(a.binary).resolve()
+    if not binary.exists() and binary.with_suffix(".exe").exists():
+        binary = binary.with_suffix(".exe")
+    seconds = {workers: run(binary, workers) for workers in (1, 2)}
     print('{"suite": "abandoned", "pass": true, "seconds": %s}' % {str(k): v for k, v in seconds.items()}.__repr__().replace("'", '"'))
 
 

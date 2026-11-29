@@ -6,6 +6,52 @@ later binary.
 
 ## Unreleased
 
+- Read-only transaction blocks run on the parallel read lane, so psycopg's
+  default mode and ORMs scale like autocommit (ZPM lazy transaction blocks,
+  OPERATIONS.md).
+  - `BEGIN` / `START TRANSACTION` at READ COMMITTED or REPEATABLE READ takes
+    no transaction slot. Neither it nor the `COMMIT` or `ROLLBACK` of a block
+    that has only read enters the exclusive lane.
+  - The block's reads follow PostgreSQL's snapshot rules: a snapshot per
+    statement, or the snapshot of the block's first statement.
+  - The first write, lock, `FOR UPDATE`, `SAVEPOINT`, `SET` or DDL gives the
+    block its slot, with ACCESS SHARE on the tables it read and its first
+    snapshot. A writer entering the exclusive lane does the same for every
+    lazy block that has read something.
+  - SERIALIZABLE blocks keep the exclusive lane.
+  - `--reactor-stats` counts `exclusive` and `lazy` requests.
+    `tools/test_lazy_blocks.py` checks visibility under concurrent writers,
+    the upgrade path, ACCESS SHARE against DDL, pg_stat_activity and the
+    idle timeout. It also asserts that a read-only block never takes the
+    exclusive lane.
+- A statement whose client disconnected without Terminate is canceled at
+  its next execution checkpoint, as a CancelRequest cancels it (parallel
+  read lane, exclusive lane and single reactor); a fire-and-forget
+  statement still completes (ZPM tcp_server.peerClosed,
+  `tools/test_abandoned.py`).
+- PK request path, round 2:
+  - A reactor reads the clock once per pass.
+  - While every connection is settled, the reactor reuses its last wait set
+    for up to 1 ms.
+  - ZPM #393 overlaps the lookup's cache misses (prefetch). It also stops
+    each request from walking 65 portal slots and every reported
+    parameter.
+  - Server user time per prepared PK lookup on hosted runners:
+    - Xeon 6975P-C: 2.57 -> 2.06 µs (1 client), 2.41 -> 1.86 µs (8 clients).
+    - EPYC 9V45: 2.58 -> 2.06 µs and 2.12 -> 1.70 µs.
+  - Throughput on the same runner is +2-6% against round 1. The single-client
+    cases pass dbMeter's 2x gate on Xeon 6975P-C: 2.47x at 100K rows and
+    2.36x at 1M.
+- `--reactor-stats` prints each reactor's receive, send, wait, fused-read
+  and exclusive-lane counters when it goes idle. `tools/test_pk_path.py`
+  uses them to keep a prepared PK request at exactly one receive and one
+  send.
+- `tools/transport_floor.sig` is a zero-engine server that measures the
+  transport floor of the PK cases. The 8-client cases cannot reach 2x
+  PostgreSQL by server work on hosted 4-vCPU runners (OPERATIONS.md).
+- On Linux the store uses transparent huge pages (`MADV_HUGEPAGE`, aligned
+  to 2 MiB; `--no-huge-pages` turns it off). Eight-client PK lookups use
+  10-17% less server user time, at +1% resident memory.
 - Parallel reactors spin briefly before sleeping in the socket wait
   (`--reactor-spin-us`, default 200, adaptive; 0 restores always-sleeping
   reactors; OPERATIONS.md). A synchronous client's next request no longer
