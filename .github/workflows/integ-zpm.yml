@@ -32,6 +32,8 @@ jobs:
           - {group: scan-c, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-factor-cte sql-block-presence sql-compact-scan sql-stream-prefix sql-numeric-functions numeric-digit-count'}
           - {group: planner, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-decorrelate sql-equivalent-forms sql-executor sql-joined-projection sql-stream-group'}
           - {group: integration, optimize: ReleaseSafe, stack: 8192, contracts: 'sql-integration-order'}
+          # Native threads (no libc): the lane pool's helpers really run.
+          - {group: lanes-native, optimize: ReleaseSafe, stack: 8192, flags: '-Dlink-libc=false', contracts: 'lane-pool sql-scan-lanes parallel-read sql-integration-order'}
           - {group: stack-debug, optimize: Debug, stack: 4096, contracts: 'sql-large-object-pages sql-routines sql-pk-path page_region tcp_server'}
           - {group: stack-safe, optimize: ReleaseSafe, stack: 4096, contracts: 'sql-large-object-pages sql-routines sql-pk-path page_region tcp_server'}
     steps:
@@ -59,7 +61,7 @@ jobs:
           failed=""
           for c in ${{ matrix.contracts }}; do
             start=$(date +%s)
-            if ! /usr/bin/time -f "compile %e s, peak %M KiB" "$SIG" build contract-$c -Doptimize=${{ matrix.optimize }} --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1; then
+            if ! /usr/bin/time -f "compile %e s, peak %M KiB" "$SIG" build contract-$c -Doptimize=${{ matrix.optimize }} ${{ matrix.flags }} --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1; then
               echo "::error::contract-$c ${{ matrix.optimize }} BUILD FAILED"; tail -40 "$RUNNER_TEMP/$c.build.log"; failed="$failed $c(build)"; continue
             fi
             tail -1 "$RUNNER_TEMP/$c.build.log"
