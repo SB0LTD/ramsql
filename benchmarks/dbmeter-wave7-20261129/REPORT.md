@@ -61,6 +61,26 @@ report.
 
 ## Required fresh decision
 
+The [completed candidate campaign 46257946653](https://github.com/benor1470/dbMeter/actions/runs/46257946653)
+qualifies all original correctness on product `e868cb6e` / ZPM `211aeee7`:
+legacy JDBC, all original size/capacity and both sales suites, plus all six
+complete fetch-all results on RAMSQL, PostgreSQL and IRDB. Every row/value through
+1M is verified at unchanged 4,096 workspace / 2,048 result budgets. The complete
+advantage decision is red: **7/16** cases meet every performance condition.
+See `ci-46257946653/` for the actual decision and fetch-all provenance/counts.
+Single-client sales mixes remain below IRDB (subset 0.57x, full 0.88x); PK
+lookups remain below the 2x target. Sorting leads do not qualify other workloads.
+
+Product CI for that pin separately fails detached extended-protocol idle timer
+handling, read-only-transaction TypeInfo discovery and corrupt-final-WAL startup.
+The follow-up candidate pins ZPM `a9ba1164`: admitted read-only transaction
+Describe and explicit fail-closed corruption policies. RAMSQL shares command
+cycle bookkeeping between detached/regular paths, selects fail-closed recovery
+for ordinary/checkpoint/catalog WAL, and updates stale catalog fixtures to test
+real row-type links and all native access-method rows. Full stock PG16/18 and
+release CI must qualify the follow-up; earlier evidence does not transfer it.
+The pinned native SB0 compiler's AArch64 vector-register panic remains open.
+
 The mandatory fetch-all job must consume all six original query results and
 check every value, unique ID and exact count on all three engines. The 16 timed
 cases keep three original-duration trials, a median throughput at least 2x the

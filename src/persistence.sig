@@ -312,7 +312,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
                 try appendDatabaseIdentity(&self.file, created);
             }
             const kinds = accepted_kinds | if (identity != null) @as(u32, 1) << database_identity_kind else @as(u32, 0);
-            const recovery = try log.recoverFramesWithFinish(&self.file, recovery_buffer, self, Self.replay, Self.finishRecovery, kinds);
+            const recovery = try log.recoverFramesWithFinishPolicy(&self.file, recovery_buffer, self, Self.replay, Self.finishRecovery, kinds, .fail_closed);
             self.attach(store, recovery_buffer, recovery, true);
             return recovery;
         }
@@ -386,7 +386,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
                 .offset = selection.anchor_offset, .sequence = try selection.anchorSequence(),
                 .kind = selection.anchor_kind, .payload_len = selection.anchor_length,
             };
-            const recovery = try log.recoverAfterFrame(&self.file, recovery_buffer, anchor, &state, CheckpointReplay.verify, CheckpointReplay.apply, null, @as(u32, 1) << change_kind);
+            const recovery = try log.recoverAfterFramePolicy(&self.file, recovery_buffer, anchor, &state, CheckpointReplay.verify, CheckpointReplay.apply, null, @as(u32, 1) << change_kind, .fail_closed);
             self.checkpoint_layout = layout;
             self.checkpoint_selection = selection;
             self.attach(store, recovery_buffer, recovery, false);

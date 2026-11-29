@@ -1,0 +1,38 @@
+{
+  "pass": true,
+  "postgres_reference": null,
+  "ramsql": [
+    {
+      "workers": 1,
+      "observed": {
+        "active_value_change": "25P04",
+        "equal_idle": "25P04",
+        "earlier_idle": "25P03",
+        "rearmed": "25P04",
+        "aborted_block": "survived",
+        "implicit_lock_wait": "25P04",
+        "earlier_statement_and_lock": [
+          "57014",
+          "55P03"
+        ],
+        "implicit_copy": "25P04"
+      }
+    },
+    {
+      "workers": 4,
+      "observed": {
+        "active_value_change": "25P04",
+        "equal_idle": "25P04",
+        "earlier_idle": "25P03",
+        "rearmed": "25P04",
+        "aborted_block": "survived",
+        "implicit_lock_wait": "25P04",
+        "earlier_statement_and_lock": [
+          "57014",
+          "55P03"
+        ],
+        "implicit_copy": "25P04"
+      }
+    }
+  ]
+}

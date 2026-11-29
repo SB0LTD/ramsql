@@ -39,7 +39,7 @@ pub fn Catalog(comptime capacity: usize, comptime name_capacity: usize) type {
             };
             errdefer self.close();
             var scratch: [@max(header + name_capacity, 17)]u8 = undefined;
-            const replayed = try log.recoverKind(&self.file, &scratch, self, &replay, kind);
+            const replayed = try log.recoverKindPolicy(&self.file, &scratch, self, &replay, kind, .fail_closed);
             self.sequence = replayed.sequence;
         }
 

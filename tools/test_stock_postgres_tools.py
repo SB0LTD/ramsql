@@ -50,7 +50,7 @@ def ramsql_settings(server):
 class Tools:
     def __init__(self, root, native_bin, image):
         self.root = root
-        self.native_bin = native_bin
+        self.native_bin = native_bin.resolve(strict=True) if native_bin else None
         self.image = image
 
     def run(self, label, command, arguments, *options):
@@ -604,6 +604,7 @@ def check_quoted_archives(binary, tools, native):
 def check_relation_discovery(binary, native):
     with running_ramsql(binary, extra_arguments=("--workers", "1")) as candidate:
         seed(candidate)
+        seed(native)
         with psycopg.connect(**native) as pg, psycopg.connect(**candidate) as ram:
             spaces = "SELECT oid, spcname, spcowner, spcacl IS NULL, spcoptions IS NULL FROM pg_tablespace ORDER BY oid"
             assert pg.execute(spaces).fetchall() == ram.execute(spaces).fetchall()
@@ -619,7 +620,15 @@ def check_relation_discovery(binary, native):
                 "WHERE c.relname='accounts'"
             )
             cur = ram.execute(query)
-            assert cur.fetchall() == [("accounts", 10, 0, -1, 0, 0, "0", "0", None, 0, None, None)]
+            rows = cur.fetchall()
+            assert len(rows) == 1 and rows[0][:9] == ("accounts", 10, 0, -1, 0, 0, "0", "0", None), rows
+            assert rows[0][10:] == (None, None), rows
+            # The newer engine exposes real table row types. Require the
+            # pg_class/pg_type cross-link rather than the old placeholder 0.
+            row_type = ("SELECT t.typname,t.typrelid=c.oid FROM pg_class c "
+                        "JOIN pg_type t ON t.oid=c.reltype WHERE c.relname='accounts'")
+            assert rows[0][9] > 16383, rows
+            assert pg.execute(row_type).fetchall() == ram.execute(row_type).fetchall() == [("accounts", True)]
             assert [c.type_code for c in cur.description] == [19, 26, 23, 700, 23, 23, 28, 28, 1034, 26, 1009, 19]
 
 
@@ -815,7 +824,10 @@ def check_access_method_discovery(binary, native):
                 ref, actual = pg.execute(query), ram.execute(query)
                 assert ref.fetchall() == actual.fetchall(), query
                 assert [c.type_code for c in ref.description] == [c.type_code for c in actual.description], query
-            assert ram.execute("SELECT COUNT(*) FROM pg_am").fetchone() == (2,)
+            # All implemented index methods now appear, with native handler
+            # OIDs. Validate every row instead of the former two-row snapshot.
+            all_methods = "SELECT oid,amname,amtype,amhandler::text FROM pg_am ORDER BY oid"
+            assert pg.execute(all_methods).fetchall() == ram.execute(all_methods).fetchall()
             binary_query = "SELECT amhandler FROM pg_am WHERE amname IN ('heap','btree') ORDER BY oid"
             ref, actual = pg.execute(binary_query, binary=True), ram.execute(binary_query, binary=True)
             assert ref.description[0].type_code == actual.description[0].type_code == 24
@@ -1159,9 +1171,19 @@ def check_conversion(binary, native):
             try:
                 ram.execute("SET client_encoding TO 'LATIN1'")
             except psycopg.Error as error:
-                assert error.sqlstate == "22023", (error.sqlstate, str(error))
+                assert error.sqlstate == "0A000", (error.sqlstate, str(error))
             else:
                 raise AssertionError("RamSQL accepted an unsupported client encoding")
+            # Valid encodings without a conversion are distinct from unknown
+            # encoding names. Verify both SQLSTATEs against stock PostgreSQL.
+            for conn in (pg, ram):
+                for encoding, sqlstate in (("MULE_INTERNAL", "0A000"), ("not_an_encoding", "22023")):
+                    try:
+                        conn.execute("SET client_encoding TO '" + encoding + "'")
+                    except psycopg.Error as error:
+                        assert error.sqlstate == sqlstate, (encoding, error.sqlstate, str(error))
+                    else:
+                        raise AssertionError("Unsupported encoding accepted: " + encoding)
             assert ram.execute("SHOW client_encoding").fetchone() == ("UTF8",)
             assert ram.execute("SHOW server_encoding").fetchone() == ("UTF8",)
 

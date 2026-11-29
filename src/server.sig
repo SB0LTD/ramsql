@@ -419,11 +419,7 @@ const Client = struct {
         };
         notification_sequence.store(store.database.notificationSequence(), .release);
         if (reply.consumed > self.input_len or reply.written > output.len) return error.InvalidReply;
-        if (self.protocol == .postgres and (reply.consumed != 0 or reply.written != 0 or reply.blocked)) {
-            self.idle_transaction_deadline = null;
-            self.idle_transaction_after_flush_ms = if (reply.close) 0 else
-                self.session.postgres.idleTransactionTimeout(&self.connection);
-        }
+        self.noteProtocolProgress(reply);
         if (reply.blocked) {
             // Only a parked COPY row consumes input (through that row).
             if (reply.written != 0 or !self.connection.blocked() or (reply.consumed != 0 and !self.connection.copyBlocked())) return error.InvalidReply;
@@ -531,9 +527,19 @@ const Client = struct {
         else
             try session.handle(&self.connection, input, output);
         if(reply.consumed>self.input_len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
+        self.noteProtocolProgress(reply);
         if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
         self.output_len+=reply.written;self.closing=reply.close;
         return true;
+    }
+
+    fn noteProtocolProgress(self: *Client, reply: anytype) void {
+        if (self.protocol != .postgres or (reply.consumed == 0 and reply.written == 0 and !reply.blocked)) return;
+        // Detached metadata/reads enter the same command cycle as the regular
+        // path. Parse/Flush are active until Sync, even in a read-only block.
+        self.idle_transaction_deadline = null;
+        self.idle_transaction_after_flush_ms = if (reply.close) 0 else
+            self.session.postgres.idleTransactionTimeout(&self.connection);
     }
 
     fn consume(self: *Client, count: usize) void {

@@ -6,6 +6,14 @@ later binary.
 
 ## Unreleased
 
+- Requalify the merged-wave boundary after hosted fetch-all passes every
+  original query through 1M. Fix detached command-cycle idle bookkeeping and
+  read-only transaction Describe; use explicit fail-closed ZPM recovery for
+  checksum-damaged complete WAL frames, retaining repair of incomplete appends.
+  Update archive checks for real table row types, native access methods and
+  unsupported-conversion SQLSTATEs. Follow-up CI is pending. The completed
+  preceding dbMeter campaign passes correctness but only 7/16 performance gates.
+
 - Qualify the merged ZPM wave through `fc47291b` together with bounded
   PostgreSQL direct-projection streaming. The candidate preserves MVCC snapshots
   across owned result batches and portal suspension, and releases held resources
