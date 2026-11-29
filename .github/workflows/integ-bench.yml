@@ -61,16 +61,42 @@ jobs:
   cross:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # cand: the integrated candidate. The others attribute a difference:
+        # the same statements on the base (w7/capacity-ramsql) and on each
+        # RAMSQL lane alone, built here with the same flags.
+        include:
+          - {engine: cand, revision: ''}
+          - {engine: base, revision: eb69062adbb5a3db1c0bb22a1f97ae746d3f5c68}
+          - {engine: pk-lookup, revision: 37c7822f0295653d25bf1e0cff54eb8bf085ea5b}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
+        if: matrix.engine == 'cand'
         with:
           name: integ-binary
           path: ${{ runner.temp }}/binary
+      - name: Build ${{ matrix.engine }} (same flags)
+        if: matrix.engine != 'cand'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "$SIG_URL"
+          echo "$SIG_SHA256  $RUNNER_TEMP/sig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk" && tar -xJf "$RUNNER_TEMP/sig.tar.xz" -C "$RUNNER_TEMP/sdk"
+          SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$RUNNER_TEMP/sig-runtime"
+          git worktree add "$RUNNER_TEMP/src" "${{ matrix.revision }}"
+          cd "$RUNNER_TEMP/src"
+          SIG_LIB_DIR="$RUNNER_TEMP/sig-runtime/lib" "$SIG" build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dtables=32 -Dcolumns=9 -Dtext-bytes=200 -Dintegral-version-banks=true --prefix "$RUNNER_TEMP/eng"
+          mkdir "$RUNNER_TEMP/binary" && cp "$RUNNER_TEMP/eng/bin/ramsql" "$RUNNER_TEMP/binary/ramsql"
+          echo "ramsql ${{ matrix.revision }} (${{ matrix.engine }})" > "$RUNNER_TEMP/binary/provenance.txt"
       - name: Cross-lane results against PostgreSQL 18.3
         run: |
           lscpu | grep 'Model name'
@@ -78,18 +104,19 @@ jobs:
           python -m pip install -q -r tools/requirements-test.txt
           docker run -d --name cross-pg --network host -e POSTGRES_HOST_AUTH_METHOD=trust -e PGPORT=55620 "$PG_IMAGE" postgres -c port=55620 -c listen_addresses=127.0.0.1 > /dev/null
           rows=$(python -c "print(','.join(['210000','5100']+['1']*30))"); versions=$(python -c "print(','.join(['420000','10200']+['2']*30))")
-          "$RUNNER_TEMP/binary/ramsql" --serve --memory --insecure-local --port 55630 --workers 4 --max-clients 12 --idle-ms 300000 \
-            --table-rows "$rows" --table-versions "$versions" --work-rows 65536 --result-rows 2048 > "$RUNNER_TEMP/cross-server.log" 2>&1 &
+          "$RUNNER_TEMP/binary/ramsql" --serve --memory --insecure-local --port 55630 --workers 4 --max-clients 12 --idle-ms 300000             --table-rows "$rows" --table-versions "$versions" --work-rows 65536 --result-rows 2048 > "$RUNNER_TEMP/cross-server.log" 2>&1 &
           for i in $(seq 1 300); do docker exec cross-pg pg_isready -h 127.0.0.1 -p 55620 -U postgres > /dev/null 2>&1 && break; sleep .2; done
           sleep 3; docker exec cross-pg pg_isready -h 127.0.0.1 -p 55620 -U postgres
           rc=0; python .github/bench/integ_cross.py --ramsql 127.0.0.1:55630/ramsql --postgres 127.0.0.1:55620/postgres > "$RUNNER_TEMP/cross.log" 2>&1 || rc=$?
-          tail -150 "$RUNNER_TEMP/cross.log"; echo "cross rc=$rc"; tail -5 "$RUNNER_TEMP/cross-server.log"
-          { echo '### Cross-lane results against PostgreSQL'; echo '```'; tail -60 "$RUNNER_TEMP/cross.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -c '^FAIL' "$RUNNER_TEMP/cross.log" || true
+          grep '^FAIL' "$RUNNER_TEMP/cross.log" | sed 's/^FAIL [a-z0-9 ]*\(s[0-9]*\|p[0-9]*\|rr\|rc\)\.[^:]*: //' | sort | uniq -c | sort -rn | head -80 || true
+          tail -40 "$RUNNER_TEMP/cross.log"; echo "cross rc=$rc"; tail -5 "$RUNNER_TEMP/cross-server.log"
+          { echo "### Cross-lane results against PostgreSQL, ${{ matrix.engine }}"; echo '```'; grep '^FAIL' "$RUNNER_TEMP/cross.log" | cut -c1-200 | sort | uniq | head -100 || true; tail -3 "$RUNNER_TEMP/cross.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: integ-cross
+          name: integ-cross-${{ matrix.engine }}
           path: |
             ${{ runner.temp }}/cross.log
             ${{ runner.temp }}/cross-server.log
