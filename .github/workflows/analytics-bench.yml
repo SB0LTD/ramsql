@@ -60,6 +60,14 @@ jobs:
             (cd "$dir" && SIG_LIB_DIR="$GITHUB_WORKSPACE/prepared/lib" /usr/bin/time -v "$SIG" build $flags --prefix "$RUNNER_TEMP/eng-$label" 2> "$RUNNER_TEMP/ab/build-$label.time")
             echo "$label $(cd "$dir" && git rev-parse HEAD) $(grep -E 'Elapsed|Maximum resident' "$RUNNER_TEMP/ab/build-$label.time" | tr -s ' ' | tr '\n' ' ')" | tee -a "$RUNNER_TEMP/ab/builds.txt"
           done
+      - name: Bandwidth probe and oracle kernels (this machine)
+        continue-on-error: true
+        run: |
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
+          SIG_LIB_DIR="$PWD/prepared/lib" "$SIG" build ramsql-scan-oracle ramsql-scan-bandwidth $flags --prefix "$RUNNER_TEMP/tools"
+          mode=filter; [ "${{ matrix.suite }}" = sales-subset ] && mode=subset; [ "${{ matrix.suite }}" = sales-full ] && mode=full
+          ( "$RUNNER_TEMP/tools/bin/ramsql-scan-bandwidth"; "$RUNNER_TEMP/tools/bin/ramsql-scan-oracle" $mode 5 ) | tee "$RUNNER_TEMP/ab/oracle-${{ matrix.suite }}.jsonl"
+          { echo '```'; cat "$RUNNER_TEMP/ab/oracle-${{ matrix.suite }}.jsonl"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Build the unchanged reviewer dbMeter
         run: |
           git clone -q https://github.com/benor1470/dbMeter "$RUNNER_TEMP/dbMeter"
