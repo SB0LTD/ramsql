@@ -1340,6 +1340,9 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
         try entropy.fill(&secret);
         client.cancel_secret = std.mem.readInt(u32, &secret, .little);
         client.session.postgres.configureBackendKey(@intCast(slot + 1), client.cancel_secret);
+        // Frames up to the input buffer (tag byte included); larger Query,
+        // Parse, Bind and FunctionCall frames are drained and answered 54000.
+        if (comptime @hasDecl(PG, "configureMaxMessage")) client.session.postgres.configureMaxMessage(input_capacity - 1);
         if (catalog_credentials != null or verifier != null) {
             var random: [24]u8 = undefined;
             try entropy.fill(&random);
