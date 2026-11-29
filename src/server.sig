@@ -1250,6 +1250,8 @@ var executing: std.atomic.Value(u32) = .init(0);
 const max_lane_helpers = 15;
 var lanes: lane_pool.LanePool(max_lane_helpers) = .{};
 fn laneHelpers(workers: usize) usize {
+    // Diagnostic knob (bench branch only, never merged): RAMSQL_LANE_HELPERS=N.
+    if (std.posix.getenv("RAMSQL_LANE_HELPERS")) |text| return @min(std.fmt.parseInt(usize, text, 10) catch 0, max_lane_helpers);
     return if (workers <= 1 or !threads.available) 0 else @min(workers - 1, max_lane_helpers);
 }
 /// Reactor stacks plus scan-lane helper stacks.
