@@ -613,6 +613,7 @@ const Client = struct {
     /// Next execution checkpoint at which the running statement asks the
     /// socket whether its client has gone (peerGone).
     peer_check_at: i64 = 0,
+    peer_polls: u32 = 0,
     /// --reactor-stats: when the bytes of the request being answered
     /// arrived (0: none pending).
     request_at: i64 = 0,
@@ -913,6 +914,12 @@ const Client = struct {
     /// tcp_server.peerClosed), first after peer_check_delay_ns of
     /// execution and then at most every peer_check_interval_ns.
     fn peerGone(self: *Client) bool {
+        // A clock read on every execution poll cost more than the checks
+        // it guards (a 1M-row scan polls thousands of times: ~10% of its
+        // user time in vDSO clock reads): look at the clock every
+        // peer_poll_stride polls only.
+        self.peer_polls +%= 1;
+        if (self.peer_polls % peer_poll_stride != 0) return false;
         const now = monotonicClock();
         if (now < self.peer_check_at) return false;
         self.peer_check_at = now + peer_check_interval_ns;
@@ -936,6 +943,7 @@ const Client = struct {
 
     fn startPeerChecks(self: *Client) void {
         self.peer_check_at = activityClock() + peer_check_delay_ns;
+        self.peer_polls = 0;
     }
     /// BEGIN / START TRANSACTION, and the COMMIT or ROLLBACK of a lazy
     /// block, as one simple Query: answered under the shared gate without
@@ -1673,6 +1681,9 @@ fn pollWorkerInterrupts(context: ?*anyopaque, _: u64) void {
 /// then at most every 50 ms (one nonblocking system call each).
 const peer_check_delay_ns: i64 = 10 * 1000000;
 const peer_check_interval_ns: i64 = 50 * 1000000;
+/// Execution polls between two looks at the clock for the peer check (a
+/// poll comes every 256 checkpoints, or every pg_sleep step of 10 ms).
+const peer_poll_stride: u32 = 32;
 /// The client whose statement this thread runs on the serialized lane of
 /// the single-reactor server (pollInterrupts asks its socket).
 threadlocal var running_client: ?*Client = null;

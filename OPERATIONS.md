@@ -207,8 +207,11 @@ is still open.
 - **Abandoned statements.** A statement whose client closes its connection
   (no Terminate message) is canceled exactly as a CancelRequest would
   cancel it, on the parallel read lane and on the exclusive lane alike:
-  after 10 ms of execution and then at most every 50 ms an execution
-  checkpoint peeks at the socket without consuming input. The session then
+  an execution checkpoint peeks at the socket without consuming input. The
+  first peek comes after 10 ms of execution and later ones at most every
+  50 ms. The clock is read only every 32 execution polls, so a sleeping
+  statement (one poll per 10 ms step) notices within about a third of a
+  second. The session then
   ends and rolls back its block. A client that sends Terminate before
   closing (a fire-and-forget statement) is not abandoning its statement:
   it runs to completion, as in PostgreSQL. Bytes the client pipelined
