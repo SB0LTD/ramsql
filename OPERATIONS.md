@@ -43,6 +43,16 @@ is still open.
   connection is active: up to one busy processor per reactor whose clients
   send within the window. `--reactor-spin-us 0` restores always-sleeping
   reactors. The single-reactor server (`--workers 1`) always sleeps.
+  Why spinning and not another wait strategy: on GitHub's hosted 4-vCPU
+  runners, `tools/transport_floor.sig` (a zero-engine server with the same
+  JDBC client) measured spinning as the fastest strategy for one client on
+  every runner type (2.15x to 2.54x native PostgreSQL), and within 4% of the
+  best one (CPU-affine blocking on Xeon) for eight clients. io_uring with one
+  enter per request, speculative receives and affine pinning did not beat it
+  at one client. `--reactor-stats` prints each reactor's socket and request
+  counters (one JSON line on stderr when it becomes idle);
+  `tools/test_pk_path.py` uses them to keep a prepared primary-key request at
+  exactly one receive and one send.
 - **Pre-startup connections.** Connections that have not sent a startup packet
   wait in a bounded queue. A silent connection older than 50 ms is replaced
   when the queue is full. While nothing can be replaced, new connections wait in

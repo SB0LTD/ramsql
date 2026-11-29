@@ -46,6 +46,7 @@ guarantee that every statement fits.
 | `--max-query-work N` | 0 (unlimited) | Execution checkpoints per statement | 54000 (QueryWorkLimit) |
 | `--idle-ms N` | 30,000 | Idle socket timeout | connection closed |
 | `--reactor-spin-us N` | 200 (0..100,000; 0 always sleeps) | How long a parallel reactor keeps probing its sockets after traffic before sleeping (adaptive, see OPERATIONS.md) | startup error |
+| `--reactor-stats` | off | One JSON line of socket/request counters per parallel reactor when it becomes idle (diagnostics, contracts) | none |
 | `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at startup or accept |
 
 Write sets: every transaction slot owns `-Dtx-writes` (4,096) entries of 12
