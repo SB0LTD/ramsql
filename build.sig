@@ -384,6 +384,18 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
     const profile_reads=try ctx.addStep("profile-reads","ramsql-read-profile",&runBinary);
     try ctx.addDependency(profile_reads,read_profile);
+    // Analytics proof tools (docs/ANALYTICS_PROOF.md): oracle kernels over
+    // the narrow committed columns, and the machine's streaming read bound.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "src/scan_oracle.sig", .output_name = "ramsql-scan-oracle",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
+        .imports = &.{ importEntry("sql", sql_path), importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("profile", profile_path), importEntry("postgres", pg_path) }, .compiler_path = "",
+    });
+    _ = try ctx.addCompileStep(.{
+        .source_path = "src/scan_bandwidth.sig", .output_name = "ramsql-scan-bandwidth",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
+        .imports = &.{ importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("worker_thread", workers_path) }, .compiler_path = "",
+    });
     var test_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     inline for (.{ "postgres", "mysql", "tds", "db_store", "tcp_server", "sql_index", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "sql_storage", "sql_change_log", "sql_expr", "sql_mvcc", "sql_types", "sql_json_operators", "sql_window_offsets", "sql_window_ranking", "sql_named_windows", "sql_window_values", "sql_conditional_ddl", "sql_numeric_functions", "sql_square_root", "sql_planner_demand", "sql_aggregate_demand", "sql_query", "sql_stream_group", "sql_integer_topk", "sql_layout_order", "sql_summary", "sql_dense_group", "sql_rollup", "sql_ordered_probes", "sql_compact_scan", "sql_runtime_workspace", "sql_dml", "sql_catalog", "wall_clock", "pg_copy" }) |name| {
         const path = try zpm.modulePath("tests/test_" ++ name ++ ".sig", &test_buf);
