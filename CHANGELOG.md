@@ -16,6 +16,13 @@ later binary.
   (1.3x -> 2.2x, profiled), EPYC 9V45 33.5k -> 42.8k (1.15x -> 1.5x,
   profiled). Eight clients on four vCPUs gain 1-10% (1.2-1.8x): the
   co-located JDBC client and loopback TCP dominate there.
+- One read can use several cores (ZPM scan lanes): `--workers N` starts N - 1
+  lane helpers, granted only while CPUs of the N-worker budget are idle, so
+  concurrent clients keep one worker each. Large filtered scans, aggregates
+  before joins, dimension grouping, per-label DISTINCT, single-key grouping,
+  fused CTE aggregates and dimension key maps split their scans; dense
+  NULL-free scans fold in column-at-a-time blocks. Helper stacks are charged
+  with the reactor stacks.
 - Integrate ZPM wave 7 (B12 production readiness). gen_random_uuid, uuidv7
   and pgcrypto read the OS CSPRNG; pg_sleep sleeps instead of spinning and
   stops within 10 ms on cancel or statement_timeout. pg_stat_activity lists

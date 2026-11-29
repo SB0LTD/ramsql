@@ -139,6 +139,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     var workers_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const workers_path = try zpm.modulePath("src/platform/worker_thread.sig", &workers_buf);
     _ = try ctx.addModule("worker_thread", workers_path);
+    var lanes_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const lanes_path = try zpm.modulePath("src/platform/lane_pool.sig", &lanes_buf);
+    const lanes_module = try ctx.addModule("lane_pool", lanes_path);
+    try ctx.addImport(lanes_module, "worker_thread", workers_path);
     var resource_facts_buf:[sig_build.PATH_BUF_SIZE]u8=undefined;
     var resource_budget_buf:[sig_build.PATH_BUF_SIZE]u8=undefined;
     var machine_resources_buf:[sig_build.PATH_BUF_SIZE]u8=undefined;
@@ -262,6 +266,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("profile", profile_path),
             importEntry("page_region", pages_path),
             importEntry("worker_thread", workers_path),
+            importEntry("lane_pool", lanes_path),
             importEntry("machine_resources",machine_resources_path),
             importEntry("resource_budget",resource_budget_path),
             importEntry("budgeted_region",budgeted_region_path),
