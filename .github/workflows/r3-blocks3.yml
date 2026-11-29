@@ -1,0 +1,58 @@
+name: Round 3 read path (diagnostic)
+
+# Diagnostic branch only: never merged. Measures reads inside transaction
+# blocks (base = 37c7822, before fused PK reads in lazy blocks; candidate = this head) on a hosted
+# runner and runs the Linux fast checks of this head.
+on:
+  push:
+    branches: ['bench/r3-blocks3*']
+
+permissions:
+  contents: read
+
+env:
+  SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+  SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+  BASE_REVISION: 37c7822
+
+jobs:
+  blocks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig and the no-libc runtime
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
+      - name: Build base and candidate (ReleaseFast, dbMeter flags)
+        run: |
+          git worktree add ../base "$BASE_REVISION"
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
+          (cd ../base && SIG_LIB_DIR="$GITHUB_WORKSPACE/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/base")
+          SIG_LIB_DIR="$PWD/prepared/lib" "$SIG" build $flags --prefix "$RUNNER_TEMP/candidate"
+          git rev-parse HEAD
+      - name: Reads in blocks against autocommit
+        run: |
+          lscpu | grep 'Model name'
+          python .github/bench/blocks_bench.py --engine "base=$RUNNER_TEMP/base/bin/ramsql" \
+            --engine "candidate=$RUNNER_TEMP/candidate/bin/ramsql" --trials 3 --duration 5 --queries pk --out "$RUNNER_TEMP/blocks"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blocks-${{ matrix.rep }}
+          path: ${{ runner.temp }}/blocks
+
