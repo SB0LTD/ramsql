@@ -35,15 +35,17 @@ jobs:
     # ZPM waves 5-7 made each SQL engine compile about 1.6x longer; with the
     # contracts stripped, Linux jobs take 46-49 minutes and macOS and Windows
     # jobs reach their last step at the 60-minute mark (CI run 46286678720).
+    # Linux x86 varies with the runner's CPU model: 46 minutes in that run and
+    # 59 min 53 s in run 46292408271, so every native job gets 75 minutes.
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            timeout_minutes: 60
+            timeout_minutes: 75
           - os: ubuntu-24.04-arm
-            timeout_minutes: 60
+            timeout_minutes: 75
           - os: macos-latest
             timeout_minutes: 75
           - os: windows-latest

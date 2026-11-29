@@ -24,7 +24,7 @@ CI does not publish anything and has no write permissions.
 | --- | --- | --- |
 | Triggers | `ci.yml:3-13` | push to `main`, `pull_request` to `main`, `workflow_dispatch`, `workflow_call(skip_differential)` |
 | Job `postgres` | `ci.yml:19-21` | calls `postgres.yml` unless `skip_differential` is true |
-| Job `native` ("Native Sig (os)") | `ci.yml:23-181` | matrix `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, `windows-latest`; 60 min timeout (75 on macOS and Windows) |
+| Job `native` ("Native Sig (os)") | `ci.yml:23-181` | matrix `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, `windows-latest`; 75 min timeout |
 | `postgres.yml` trigger | `postgres.yml:3-12` | `workflow_call` only; inputs `artifact_name` (exact release artifact) and `revision` |
 | Job `differential` ("PG<ref> <mode>") | `postgres.yml:18-84` | matrix PG `16`, `18` × `memory`, `durable-scram`; `ubuntu-latest`; 45 min timeout; uploads `qualification/**` for 30 days |
 
