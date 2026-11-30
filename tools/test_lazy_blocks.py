@@ -150,6 +150,29 @@ def test_counters(binary, blocks):
                 pg.ok("COMMIT")
                 pg.sock.sendall(packet(b"E", cstr("") + U32.pack(0)) + packet(b"S"))
                 expect_error(pg.ready(), "34000")
+            # The fused read's portal is bound only when a message could see
+            # it, as it stood: here a Parse replaces the unnamed statement it
+            # was bound from, and its Describe still shows that statement's
+            # one column. A Close of the unnamed portal and a new Bind drop it.
+            # (Parse after BEGIN: a simple Query drops the unnamed statement.)
+            pg.ok("BEGIN", status=b"T")
+            pg.sock.sendall(packet(b"P", cstr("") + cstr("SELECT val FROM lazy_t WHERE id = $1") + U16.pack(1) + U32.pack(23)) + packet(b"S"))
+            pg.ready()
+            for _ in range(3):
+                pg.sock.sendall(packet(b"B", cstr("") + cstr("") + U16.pack(1) + U16.pack(1) + U16.pack(1) + U32.pack(4) + struct.pack("!i", 9) + U16.pack(0))
+                                + packet(b"E", cstr("") + U32.pack(0)) + packet(b"S"))
+                messages = pg.ready()
+                check(not errors(messages) and rows(messages) == [["90"]], f"unnamed-statement PK lookup in a block: {messages!r}")
+            pg.sock.sendall(packet(b"P", cstr("") + cstr("SELECT id, val, id FROM lazy_t") + U16.pack(0)) + packet(b"D", b"P" + cstr("")) + packet(b"S"))
+            messages = pg.ready()
+            described = [body for tag, body in messages if tag == b"T"]
+            check(not errors(messages) and len(described) == 1 and U16.unpack(described[0][:2])[0] == 1,
+                  f"the deferred portal keeps the statement it was bound from: {messages!r}")
+            pg.sock.sendall(packet(b"C", b"P" + cstr("")) + packet(b"E", cstr("") + U32.pack(0)) + packet(b"S"))
+            messages = pg.ready()
+            check((b"3", b"") in messages, f"Close of the unnamed portal: {messages!r}")
+            expect_error(messages, "34000")
+            pg.ok("ROLLBACK")
 
         portal = session_counts(server, portal_after_sync)
         check(portal["fast"] - idle["fast"] >= 4, f"fused PK reads before the portal checks {portal['fast']}: {portal!r}")

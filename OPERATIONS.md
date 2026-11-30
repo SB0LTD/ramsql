@@ -75,9 +75,15 @@ is still open.
   - **PK lookups.** A prepared PK lookup in a lazy block (pgjdbc's unnamed
     Bind, Execute and Sync) takes the fused read that autocommit takes, at
     the block's snapshot. The block keeps its unnamed portal, run to
-    completion, until the next Bind or the block's end, as in PostgreSQL. A
-    lazy `BEGIN` or `COMMIT` drops the unnamed statement and portal as every
-    simple Query does.
+    completion, until the next Bind or the block's end, as in PostgreSQL.
+    That portal is bound only when a later message could observe it
+    (Execute, Describe, Parse, ...); the next lookup's Bind replaces it
+    unbound. A lazy `BEGIN` or `COMMIT` drops the unnamed statement and
+    portal as every simple Query does.
+  - **Embedders.** ZPM starts lazy blocks only for a store whose embedder
+    gives them their slots before a writer runs (`lazy_blocks_enabled`).
+    RAMSQL sets it for the standalone store; `--database-cluster`
+    databases keep slotted blocks.
   - **Activity and limits.** pg_stat_activity shows lazy blocks with their
     state, xact_start and last statement.
     `idle_in_transaction_session_timeout` applies to them. If the
