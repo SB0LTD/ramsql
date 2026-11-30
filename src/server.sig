@@ -30,6 +30,7 @@ const wall_clock = @import("wall_clock");
 const timezones = @import("timezones.sig");
 const pages = @import("page_region");
 const threads = @import("worker_thread");
+const lane_pool = @import("lane_pool");
 const resource_budget = @import("resource_budget");
 const owned_pages = @import("budgeted_region");
 const machine_capacity = @import("capacity.sig");
@@ -67,6 +68,15 @@ pub const Options = struct {
     tls_certificate_file: ?[]const u8 = null,
     tls_key_file: ?[]const u8 = null,
     idle_ms: u32 = 30000,
+    /// Upper bound of a reactor's spin-before-sleep window in microseconds
+    /// (Reactor.wait); zero always blocks in the socket wait.
+    reactor_spin_us: u32 = default_reactor_spin_us,
+    /// Print each reactor's socket/request counters (one JSON line on
+    /// stderr) whenever it becomes idle (diagnostics and contracts).
+    reactor_stats: bool = false,
+    /// Linux: back large fully charged regions (the store) with transparent
+    /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
+    huge_pages: bool = true,
     /// Execution checkpoints per statement; zero disables the work limit.
     max_query_work: u64 = 0,
     /// Caller-selected budget for shared PostgreSQL read results.
@@ -116,6 +126,9 @@ pub const Options = struct {
     /// POSIX TZ strings only).
     timezone_dir: ?[]const u8 = default_timezone_dir,
 };
+/// Spin window of a reactor after socket traffic (Reactor.wait).
+pub const default_reactor_spin_us: u32 = 200;
+pub const max_reactor_spin_us: u32 = 100000;
 pub const default_timezone_dir: ?[]const u8 = if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) "/usr/share/zoneinfo" else null;
 // Integer 0/1 BOOLEAN assignment is per session: the ZPM MySQL/TDS sessions
 // set Store.Connection.dialect themselves; PostgreSQL keeps the default.
@@ -267,6 +280,67 @@ const DarwinSleep = struct {
 /// dispatchRead set it), for the sleep hook.
 threadlocal var running_control: ?*Raw.ExecutionControl = null;
 
+/// Per-reactor socket and request counters (--reactor-stats). Plain thread
+/// locals: each reactor owns its connections, so no atomics are needed.
+const ReactorStats = struct {
+    /// Receives that returned bytes, would-block receives and sends.
+    recv_data: u64 = 0,
+    recv_empty: u64 = 0,
+    sends: u64 = 0,
+    /// Blocking readiness waits, zero-timeout spin probes and yields.
+    waits: u64 = 0,
+    probes: u64 = 0,
+    yields: u64 = 0,
+    /// Requests answered on the fused detached-read path.
+    fast: u64 = 0,
+    /// Requests that took the exclusive lane, and transaction control
+    /// statements of lazy blocks answered under the shared gate.
+    exclusive: u64 = 0,
+    lazy: u64 = 0,
+    /// Response path: bytes the kernel accepted, sends that left bytes for
+    /// a later writable pass, responses fully handed to the kernel, serve
+    /// turns, and (sums, ns) the wall time from a request's arrival to its
+    /// last byte handed to the kernel against the time spent inside the
+    /// protocol session (execution and encoding).
+    send_bytes: u64 = 0,
+    partial_sends: u64 = 0,
+    responses: u64 = 0,
+    turns: u64 = 0,
+    response_ns: u64 = 0,
+    session_ns: u64 = 0,
+    /// Pages returned to the OS (PERF-16 idle release) and pages kept
+    /// resident beyond an admission charge, charged as a surplus grant.
+    pages_released: u64 = 0,
+    surplus_charges: u64 = 0,
+};
+/// Statements the reactor's read context parsed and bound, and requests it
+/// served from a retained PK plan, since its last report.
+const PlanCounts = struct { prepares: u64 = 0, plan_hits: u64 = 0 };
+fn readerCounts(reader: *Reader) PlanCounts {
+    if (comptime !@hasField(Raw.ReadContext, "prepare_count")) return .{};
+    const context = reader.context orelse return .{};
+    const reuses: u64 = if (comptime @hasField(Raw.ReadContext, "plan_reuses")) context.plan_reuses else 0;
+    const counts: PlanCounts = .{ .prepares = context.prepare_count, .plan_hits = context.primary_key_cache_hits + reuses };
+    context.prepare_count = 0;
+    context.primary_key_cache_hits = 0;
+    if (comptime @hasField(Raw.ReadContext, "plan_reuses")) context.plan_reuses = 0;
+    return counts;
+}
+threadlocal var reactor_stats: ReactorStats = .{};
+var reactor_stats_enabled = false;
+
+fn reportReactorStats(index: usize, reader: *Reader) void {
+    const s = reactor_stats;
+    reactor_stats = .{};
+    const plans = readerCounts(reader);
+    if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
+    var buffer: [768]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d}}}}}\n", .{
+        index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
+        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges,
+    }) catch return;
+    sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
+}
 /// Store.sleep (pg_sleep): ZPM sleeps in steps of at most 10 ms with one
 /// execution checkpoint per step. Without this hook it would spin on the
 /// wall clock for the whole sleep.
@@ -286,6 +360,24 @@ fn sleepMicroseconds(microseconds: u64) void {
     // every poll_interval (256) checkpoints, which would be 2.56 s of
     // sleep: poll at the next one, so both take effect within one step.
     if (running_control) |control| control.until_poll = 0;
+}
+
+const ThreadYield = struct {
+    extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
+    extern "c" fn sched_yield() c_int;
+};
+
+/// Offer the rest of this time slice to another runnable thread. Returns at
+/// once when none is runnable on this processor.
+fn yieldProcessor() void {
+    const target = @import("builtin");
+    if (target.os.tag == .linux) {
+        _ = std.os.linux.sched_yield();
+    } else if (target.os.tag == .windows) {
+        _ = ThreadYield.SwitchToThread();
+    } else if (target.os.tag == .macos) {
+        _ = ThreadYield.sched_yield();
+    } else std.atomic.spinLoopHint();
 }
 
 /// pg_stat_activity, pg_locks and the backend signal functions see every
@@ -422,6 +514,11 @@ const Reader=struct {
     retry_at:i64=0,
     /// Offset of the statement value scratch in `scratch` (0: none).
     value_offset:usize=0,
+    /// Largest value scratch use since the last release, when it happened,
+    /// and its charge beyond the reader's admission charge.
+    values_high:usize=0,
+    values_at:i64=0,
+    surplus:Surplus=.{},
     fn provision(self:*Reader) !void {
         if(self.context!=null) return;
         lockMemory();defer unlockMemory();
@@ -444,18 +541,39 @@ const Reader=struct {
         // small built-in area.
         if (selected_reader_value_bytes != 0)
             contexts[0].bindValueMemory(self.scratch.memory.bytes[workspace..][0..selected_reader_value_bytes], selected_max_value_bytes);
+        contexts[0].workspace.query.lanes = if (lanes.count == 0) null else
+            .{ .ptr = &lanes, .helpers = lanes.count, .run = &@TypeOf(lanes).runOpaque };
         self.value_offset=if (selected_reader_value_bytes != 0) workspace else 0;
         self.context=&contexts[0];
     }
     /// After a read that built more than the response charge of large
     /// values, return those scratch pages (PERF-16).
+    /// With the idle rule (round 3): the pages stay while reads keep
+    /// building large values (charged as a surplus), and go once the
+    /// reactor has built none for idle_release_ns (releaseIdleValues).
     fn releaseValues(self:*Reader) void {
         const context=self.context orelse return;
-        if(self.value_offset==0 or context.workspace.query.values.used<=client_output_charge) return;
+        if(self.value_offset==0) return;
+        const used=context.workspace.query.values.used;
+        if(used<=client_output_charge) return;
+        self.values_high=@max(self.values_high,used);
+        self.values_at=activityClock();
+        if(!self.surplus.cover(self.values_high-client_output_charge)) self.releaseIdleValues(self.values_at+idle_release_ns);
+    }
+    /// Called every reactor pass: return the value pages once idle.
+    fn releaseIdleValues(self:*Reader,now:i64) void {
+        if(self.values_high==0 or now-self.values_at<idle_release_ns) return;
         const bytes=self.scratch.memory.bytes;
-        self.scratch.memory.discard(self.value_offset,bytes.len-self.value_offset) catch {};
+        if(self.value_offset!=0 and bytes.len>self.value_offset) {
+            self.scratch.memory.discard(self.value_offset,bytes.len-self.value_offset) catch {};
+            noteReleased(self.values_high);
+        }
+        self.values_high=0;
+        self.surplus.drop();
     }
     fn close(self:*Reader) void {
+        self.surplus.drop();
+        self.values_high=0;
         lockMemory();defer unlockMemory();
         self.context=null;
         self.value_offset=0;
@@ -493,6 +611,23 @@ const Client = struct {
     database_binding: ?ClusterRegistry.Binding = null,
     reader:?*Reader=null,
     read_deadline:?i64=null,
+    /// What ended the read request's statement, while read_deadline is
+    /// read_ended (endRead). Not reset between requests: each request
+    /// sets read_deadline anew, and that is what makes this valid.
+    read_ending: Store.Connection.DetachedEnding = .cancel_request,
+    /// Storage for the connection's retained prepared PK plans (round 3).
+    pk_plans: if (@hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) DB.PrimaryKeyPlanStorage else void =
+        if (@hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) .{} else {},
+    /// Next execution checkpoint at which the running statement asks the
+    /// socket whether its client has gone (peerGone).
+    peer_check_at: i64 = 0,
+    peer_polls: u32 = 0,
+    /// --reactor-stats: when the bytes of the request being answered
+    /// arrived (0: none pending).
+    request_at: i64 = 0,
+    /// Result and response pages kept resident beyond the admission charges
+    /// while the connection is active (PERF-16).
+    surplus: Surplus = .{},
     idle_transaction_deadline: ?i64 = null,
     idle_transaction_after_flush_ms: u32 = 0,
     output_len: usize = 0,
@@ -534,6 +669,7 @@ const Client = struct {
     }
 
     fn close(self: *Client) void {
+        self.surplus.drop();
         const active = self.state.load(.acquire) == 2;
         if (active) lockStore();
         self.cancel_key.store(0, .release);
@@ -676,8 +812,14 @@ const Client = struct {
                 cancelBackend(key); self.consume(16); self.closing = true; return;
             }
         }
+        if (!self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
         if (!self.queuedSimpleQuery() and try self.dispatchRead(false)) return;
+        const flushes = lazy_flushes;
         lockStore();
+        reactor_stats.exclusive += 1;
+        // A writer entering the lane gave other sessions' lazy blocks their
+        // transaction slots (flushLazyBlocks), installing their sessions.
+        if (lazy_flushes != flushes) self.connection.installSession();
         var locked = true;
         defer if (locked) {
             maybeCheckpoint();
@@ -688,6 +830,9 @@ const Client = struct {
             pollWorkerInterrupts(self, self.connection.id);
         }
         running_control = &self.connection.execution;
+        self.startPeerChecks();
+        running_client = self;
+        defer running_client = null;
         const required = switch (self.session) {
             .postgres => |*session| try session.requiredCapacity(),
             .mysql => |*session| try session.requiredCapacity(),
@@ -698,6 +843,10 @@ const Client = struct {
         const input = self.input[self.input_start..][0..self.input_len];
         const output = self.output[self.output_len..];
         self.connection.store.now_ns = sig.os.clockMonotonicNs();
+        const session_start = if (reactor_stats_enabled) monotonicClock() else 0;
+        defer if (reactor_stats_enabled) {
+            reactor_stats.session_ns += @intCast(@max(monotonicClock() - session_start, 0));
+        };
         const reply: Reply = switch (self.session) {
             .postgres => |*session| blk: {
                 const r = try session.handle(&self.connection, input, output);
@@ -766,17 +915,107 @@ const Client = struct {
         }
     }
 
+    /// The read lane's execution poll. Its statement timer, a cancel
+    /// request and a gone peer each end the statement, and the client is
+    /// told which (endRead): a passed timer before a cancel request that
+    /// is pending as well, as PostgreSQL's ProcessInterrupts reports them
+    /// and as ZPM's exclusive lane does. A poll that ends nothing does
+    /// exactly what it did before the causes were told apart: one
+    /// exchange of the cancel flag, the deadline test, the peer check.
     fn pollRead(raw:?*anyopaque) Raw.SqlError!void {
         const self:*Client=@ptrCast(@alignCast(raw.?));
         const requested=self.cancel_request.swap(0,.acq_rel);
-        if(requested!=0 and requested==self.cancel_key.load(.acquire)) return error.QueryCanceled;
-        if(self.read_deadline) |deadline| if(monotonicClock()>=deadline) return error.QueryCanceled;
+        const canceled=requested!=0 and requested==self.cancel_key.load(.acquire);
+        if(self.read_deadline) |deadline| if(monotonicClock()>=deadline) return self.endRead(.statement_timeout);
+        if(canceled) return self.endRead(.cancel_request);
+        if(self.peerGone()) return self.endRead(.peer_gone);
     }
+
+    /// This request's statement ends here. ZPM words the cause in the
+    /// worker's read context (never in the database's shared report); a
+    /// gone peer gets no text. The first cause stands for the request: the
+    /// deadline is left in the past, so every later poll of the request
+    /// ends the statement again with the same words. A cancel request is
+    /// consumed by the poll that sees it, and without this a caller that
+    /// went on to another way of preparing the statement (the key-plan
+    /// hint is tried before the ordinary prepare) would run it.
+    fn endRead(self: *Client, cause: Store.Connection.DetachedEnding) Raw.SqlError {
+        const first = if (self.read_deadline == read_ended) self.read_ending else cause;
+        self.read_ending = first;
+        self.read_deadline = read_ended;
+        return Store.Connection.detachedEnding(self.reader.?.context.?, first);
+    }
+
+    /// A statement whose client closed the connection is canceled at an
+    /// execution checkpoint exactly as a CancelRequest cancels it (57014):
+    /// its work stops and its resources are released; the reactor then
+    /// sees the close and ends the session (rolling back any block). The
+    /// socket is asked without consuming pipelined input (ZPM
+    /// tcp_server.peerClosed), first after peer_check_delay_ns of
+    /// execution and then at most every peer_check_interval_ns.
+    fn peerGone(self: *Client) bool {
+        // A clock read on every execution poll cost more than the checks
+        // it guards (a 1M-row scan polls thousands of times: ~10% of its
+        // user time in vDSO clock reads): look at the clock every
+        // peer_poll_stride polls only.
+        self.peer_polls +%= 1;
+        if (self.peer_polls % peer_poll_stride != 0) return false;
+        const now = monotonicClock();
+        if (now < self.peer_check_at) return false;
+        self.peer_check_at = now + peer_check_interval_ns;
+        return tcp.peerClosed(self.socket) and !self.terminateQueued();
+    }
+
+    /// A client that sent Terminate before closing (a fire-and-forget
+    /// statement) has not abandoned it: PostgreSQL finishes the statement
+    /// and then reads the Terminate.
+    fn terminateQueued(self: *const Client) bool {
+        if (self.protocol != .postgres) return false;
+        var rest = self.input[self.input_start..][0..self.input_len];
+        while (rest.len >= 5) {
+            if (rest[0] == 'X') return true;
+            const size = std.mem.readInt(u32, rest[1..5], .big);
+            if (size < 4 or size >= rest.len) return false;
+            rest = rest[size + 1 ..];
+        }
+        return false;
+    }
+
+    fn startPeerChecks(self: *Client) void {
+        self.peer_check_at = activityClock() + peer_check_delay_ns;
+        self.peer_polls = 0;
+    }
+    /// BEGIN / START TRANSACTION, and the COMMIT or ROLLBACK of a lazy
+    /// block, as one simple Query: answered under the shared gate without
+    /// the exclusive lane (ZPM lazy transaction blocks). A block that needs
+    /// a transaction slot gets it on its first serialized statement.
+    fn dispatchLazyControl(self: *Client) !bool {
+        if (!parallel or self.protocol != .postgres) return false;
+        const session = &self.session.postgres;
+        const input = self.input[self.input_start..][0..self.input_len];
+        const control = session.detachedControl(input) orelse return false;
+        if (self.output.len - self.output_len < try session.requiredCapacity()) return false;
+        data_gate.lockRead();
+        defer data_gate.unlockRead();
+        const reply = (try session.handleDetachedControl(&self.connection, control, self.output[self.output_len..])) orelse return false;
+        if (reply.consumed > self.input_len) return error.InvalidReply;
+        self.consume(reply.consumed);
+        self.output_len += reply.written;
+        reactor_stats.lazy += 1;
+        // The block's idle-in-transaction timer, as after any request.
+        self.idle_transaction_deadline = null;
+        self.idle_transaction_after_flush_ms = session.idleTransactionTimeout(&self.connection);
+        return true;
+    }
+
     fn dispatchRead(self:*Client, prepared_only: bool) !bool {
         if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
         const input=self.input[self.input_start..][0..self.input_len];
-        const key_exchange = if (store.max_query_work == 0 and self.connection.settings.statement_timeout_ms == 0)
+        // Autocommit or a lazy block (its fused read takes the block's
+        // snapshot and records the table for ACCESS SHARE).
+        const key_exchange = if (store.max_query_work == 0 and self.connection.settings.statement_timeout_ms == 0 and
+            (self.connection.transactionStatus() == 'I' or self.connection.lazyReadable()))
             session.detachedKeyExchange(input)
         else
             null;
@@ -802,33 +1041,50 @@ const Client = struct {
         } else {
             if(reader.context==null and monotonicClock()<reader.retry_at) return false;
             reader.provision() catch {reader.retry_at=monotonicClock()+1000000000;return false;};
-            // PERF-05 (not enabled): ZPM can run a read inside a READ COMMITTED
-            // block detached (shadow ACCESS SHARE), but BEGIN and COMMIT still
-            // take the exclusive lane, so each block would switch the gate
-            // writer -> reader -> writer. Measured at 16 clients: BEGIN;SELECT;
-            // COMMIT -10..14% (blocking) or -9% (try-lock), five reads per block
-            // +24% / -5%. Block reads stay serialized until BEGIN and COMMIT of
-            // read-only blocks leave the exclusive lane.
-            if (self.connection.transactionStatus() != 'I') return false;
+            // Lazy transaction blocks (round 3) read here: their BEGIN and
+            // COMMIT are answered under the shared gate (dispatchLazyControl).
+            // A block that took a transaction slot keeps the serialized lane.
+            // PERF-05 measured reads of slotted blocks on this lane while
+            // BEGIN and COMMIT took the exclusive lane: each block switched
+            // the gate writer -> reader -> writer, -9..14% at 16 clients.
+            if (self.connection.transactionStatus() != 'I' and !self.connection.lazyReadable()) return false;
             data_gate.lockRead();
         }
         defer data_gate.unlockRead();
         if (store.database.detachedReadsBlocked()) return false;
+        if (self.connection.transactionStatus() != 'I') {
+            // Re-checked under the gate: a writer may have materialized the
+            // block meanwhile. While a writer statement is in progress (it
+            // yields the gate at checkpoints) a lazy block reads serialized,
+            // so its snapshot and ACCESS SHARE are registered before the
+            // writer can reclaim versions or take ACCESS EXCLUSIVE.
+            if (!self.connection.lazyReadable() or writer_active.load(.acquire)) return false;
+        }
         const context=reader.context.?;
+        // --reactor-stats: preparation, execution and encoding of the read.
+        const session_start = if (reactor_stats_enabled) monotonicClock() else 0;
+        defer if (reactor_stats_enabled) {
+            reactor_stats.session_ns += @intCast(@max(monotonicClock() - session_start, 0));
+        };
+        // The connection lends its retained PK plans for this request.
+        if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = self.connection.primaryKeyPlans();
         // Protocol Describe may lend stack-local interpolation text. No plan
         // or source reference survives the complete codec call or worker reuse.
-        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();}
+        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();
+            if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = null;}
         self.cancel_request.store(0,.release);
         self.connection.execution.reset(store.max_query_work);
         self.connection.execution.context=self;self.connection.execution.poll=pollRead;
         running_control = &self.connection.execution;
         self.read_deadline=if(self.connection.settings.statement_timeout_ms==0) null else monotonicClock()+@as(i64,self.connection.settings.statement_timeout_ms)*1000000;
+        self.startPeerChecks();
         // The retained key projection contains only direct columns. Even a
         // cache miss here hands off an ordinary Bind, which evaluates no SQL.
         const statement_us = if (key_exchange == null) wallClock() else null;
         context.session=self.connection.detachedReadSession(&self.connection.execution,statement_us);
         context.dialect=.postgres;
-        const snapshot: Raw.Snapshot = .{.csn=store.database.csn};
+        // A lazy REPEATABLE READ block reads at its first statement's csn.
+        const snapshot: Raw.Snapshot = .{.csn=self.connection.detachedReadCsn(store.database.csn)};
         var prepared_primary_key = false;
         if (comptime @hasDecl(PG, "detachedPrimaryKey") and @hasDecl(Raw.ReadContext, "preparePrimaryKey")) {
             // A failed hint must not spend a second parse budget on queries
@@ -864,6 +1120,10 @@ const Client = struct {
         if (prepared_only and fused_reply == null) return false;
         const reply = if (fused_reply) |completed| completed else if (prepared_primary_key)
             try session.handleDetachedExecuteSync(&self.connection, input, output)
+        else if (candidate == .describe and comptime @hasDecl(PG, "handleDetachedDescribeExecuteSync"))
+            // Describe, Execute and Sync of one portal share the plan bound
+            // above: Describe copies its row description (round 3).
+            try session.handleDetachedDescribeExecuteSync(&self.connection, input, output)
         else
             try session.handle(&self.connection, input, output);
         if(reply.consumed>self.input_len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
@@ -917,14 +1177,20 @@ const Client = struct {
             return;
         }
         if (self.output_len != 0) {
-            const sent = try tcp.send(self.socket, self.output[self.output_sent..self.output_len]) orelse return;
+            reactor_stats.sends += 1;
+            const sent = try tcp.send(self.socket, self.output[self.output_sent..self.output_len]) orelse {
+                reactor_stats.partial_sends += 1;
+                return;
+            };
             if (sent == 0) return error.SendFailed;
             self.output_sent += sent;
-            self.touched = sig.os.clockMonotonicNs();
+            reactor_stats.send_bytes += sent;
+            self.touched = activityClock();
             if (self.output_sent == self.output_len) {
                 self.output_len = 0;
                 self.output_sent = 0;
-            }
+                if (reactor_stats_enabled) self.noteResponse();
+            } else reactor_stats.partial_sends += 1;
         }
         if (self.output_len != 0) return;
         if (self.closing) {
@@ -933,6 +1199,17 @@ const Client = struct {
         }
         // ReadyForQuery enters the idle read phase only once output drains.
         self.armIdleTimeoutAfterFlush();
+    }
+
+    /// --reactor-stats: a response's last byte reached the kernel.
+    fn noteResponse(self: *Client) void {
+        reactor_stats.responses += 1;
+        if (self.request_at != 0) {
+            const now = monotonicClock();
+            reactor_stats.response_ns += @intCast(@max(now - self.request_at, 0));
+            // Pipelined requests still buffered start their clock now.
+            self.request_at = if (self.input_len != 0) now else 0;
+        }
     }
 
     fn pullTls(self: *Client, transport: *postgres_tls.Transport) !void {
@@ -948,6 +1225,14 @@ const Client = struct {
             // PostgreSQL codec must see the binding before any startup bytes.
             try self.session.postgres.configureChannelBinding(tls_credentials.endpoint(), false);
         }
+    }
+
+    /// Nothing left for a full reactor pass: active, no buffered input or
+    /// unsent output, no lock wait, not closing, plaintext. Its wait set
+    /// entry (read interest only) is what a full pass would build.
+    fn settled(self: *const Client) bool {
+        return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and
+            self.output_len == 0 and !self.blocked and !self.closing and self.transport == null;
     }
 
     fn wantsRead(self: *const Client) bool {
@@ -976,8 +1261,10 @@ const Client = struct {
         if (try tcp.recv(self.socket, self.input[self.input_len..])) |received| {
             if (received == 0) return error.EndOfStream;
             self.input_len += received;
-            self.touched = monotonicClock();
-        }
+            self.touched = activityClock();
+            reactor_stats.recv_data += 1;
+            if (reactor_stats_enabled and self.request_at == 0) self.request_at = monotonicClock();
+        } else reactor_stats.recv_empty += 1;
     }
 
     /// Readability starts a bounded protocol turn for a single, already
@@ -986,10 +1273,20 @@ const Client = struct {
     fn receiveReady(self: *Client) !void {
         const empty = self.input_len == 0;
         try self.receive();
+        try self.dispatchReceived(empty);
+    }
+
+    /// The bounded protocol turn after a receive into a buffer that was
+    /// `empty` before it (receiveReady, or a reactor spin probe).
+    fn dispatchReceived(self: *Client, empty: bool) !void {
         if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
-        if (try self.dispatchRead(true)) {
+        _ = executing.fetchAdd(1, .monotonic);
+        const dispatched = self.dispatchRead(true);
+        _ = executing.fetchSub(1, .monotonic);
+        if (try dispatched) {
+            reactor_stats.fast += 1;
             if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
             try self.flush();
         }
@@ -1006,13 +1303,17 @@ const Client = struct {
             }
         }
         if (!self.closing and self.terminateRequested()) self.applyTerminate(self.output_len);
+        reactor_stats.turns += 1;
         var frames: usize = 0;
         while (frames < 32) : (frames += 1) {
             if (self.sessionDeadline() != null) self.expireSessionTimeout(monotonicClock());
             if (self.socket == tcp.invalid_socket) return false;
             const before = self.input_len;
             const previous_output = self.output_len;
-            self.dispatch() catch {
+            _ = executing.fetchAdd(1, .monotonic);
+            const dispatched = self.dispatch();
+            _ = executing.fetchSub(1, .monotonic);
+            dispatched catch {
                 self.close();
                 return false;
             };
@@ -1069,24 +1370,46 @@ const Client = struct {
     /// result storage again before rewriting it, return the pages beyond the
     /// admission charge to the OS. Idle pooled connections then stay near
     /// their charge instead of ratcheting to their largest result.
+    /// Only after the connection has been idle for idle_release_ns (round 3):
+    /// releasing right after every response made each large query fault its
+    /// result pages back in. A 1,000-row result of dbMeter's filter case is
+    /// about 2 MB of result rows, and refaulting it cost ~1.3 ms of kernel
+    /// time per query, more than the query itself.
     fn releaseIdlePages(self: *Client) void {
         if (self.socket == tcp.invalid_socket or self.output_len != 0 or self.closing or self.blocked) return;
-        if (self.output_high > client_output_charge and self.output_region.memory.bytes.len > client_output_charge) {
-            const keep = client_output_charge;
-            self.output_region.memory.discard(keep, self.output_region.memory.bytes.len - keep) catch {};
-            self.output_high = 0;
-        }
+        const output_over = self.output_high > client_output_charge and self.output_region.memory.bytes.len > client_output_charge;
         // Large out-of-line values of a result live after its rows (value
         // heap lane): a result that used more than the response charge of
         // them returns those pages too.
-        if ((self.result_rows_high > client_result_charge_rows or self.result_values_high > client_output_charge) and
-            self.protocol == .postgres and self.session.postgres.resultStorageIdle())
-        {
+        const result_over = (self.result_rows_high > client_result_charge_rows or self.result_values_high > client_output_charge) and
+            self.protocol == .postgres and self.session.postgres.resultStorageIdle();
+        if (!output_over and !result_over) return;
+        // Active: keep the pages, charged to the ledger as a surplus.
+        if (activityClock() - self.touched < idle_release_ns and self.surplus.cover(self.residentSurplus())) return;
+        if (output_over) {
+            const keep = client_output_charge;
+            const len = self.output_region.memory.bytes.len - keep;
+            self.output_region.memory.discard(keep, len) catch {};
+            noteReleased(@min(len, self.output_high - keep));
+            self.output_high = 0;
+        }
+        if (result_over) {
             const keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
-            if (self.result_region.memory.bytes.len > keep) self.result_region.memory.discard(keep, self.result_region.memory.bytes.len - keep) catch {};
+            if (self.result_region.memory.bytes.len > keep) {
+                self.result_region.memory.discard(keep, self.result_region.memory.bytes.len - keep) catch {};
+                noteReleased(self.result_rows_high * @sizeOf(Raw.Result.ResultRow) -| keep + self.result_values_high);
+            }
             self.result_rows_high = 0;
             self.result_values_high = 0;
         }
+        self.surplus.drop();
+    }
+
+    /// Bytes of result and response pages resident beyond their charges.
+    fn residentSurplus(self: *const Client) u64 {
+        const result_keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
+        const rows = self.result_rows_high * @sizeOf(Raw.Result.ResultRow) + self.result_values_high;
+        return (rows -| result_keep) + (self.output_high -| client_output_charge);
     }
 };
 // The store, its persistence and the pre-startup queue live in all-zero
@@ -1256,12 +1579,47 @@ var selected_max_value_bytes: usize = 0;
 var selected_work_rows:usize=profile.work_rows;
 var selected_read_refs:usize=0;
 var parallel = false;
+/// Statements being dispatched now, on any reactor. Scan lanes are granted
+/// only while these plus busy helpers leave CPUs of the worker budget idle.
+var executing: std.atomic.Value(u32) = .init(0);
+/// Helper threads for intra-query scan lanes: workers - 1 of them, with a
+/// CPU budget of `--workers`. A lone large scan or aggregate uses the idle
+/// workers' CPUs; a saturated server runs every scan on its own reactor.
+const max_lane_helpers = 15;
+var lanes: lane_pool.LanePool(max_lane_helpers) = .{};
+fn laneHelpers(workers: usize) usize {
+    return if (workers <= 1 or !threads.available) 0 else @min(workers - 1, max_lane_helpers);
+}
+/// Reactor stacks plus scan-lane helper stacks.
+fn threadBytes(workers: usize) u64 {
+    return if (workers > 1) (workers + laneHelpers(workers)) * worker_budget_each else 0;
+}
 var store_mutex: threads.Mutex = .{};
 var data_gate:threads.RwLock=.{};
 // Writers take store_mutex BEFORE the data gate, so a long statement that
 // yields the gate to readers (RB-12) still keeps every other writer out.
-fn lockStore() void { if (parallel) {store_mutex.lock();data_gate.lockWrite();next_reader_yield=monotonicClock()+reader_yield_interval_ns;} }
-fn unlockStore() void { if (parallel) {data_gate.unlockWrite();store_mutex.unlock();} }
+fn lockStore() void { if (parallel) {store_mutex.lock();data_gate.lockWrite();writer_active.store(true,.release);next_reader_yield=monotonicClock()+reader_yield_interval_ns;flushLazyBlocks();} }
+fn unlockStore() void { if (parallel) {writer_active.store(false,.release);data_gate.unlockWrite();store_mutex.unlock();} }
+/// The store_mutex holder is between lockStore and unlockStore, including
+/// while it yields the data gate to readers at a checkpoint.
+var writer_active: std.atomic.Value(bool) = .init(false);
+/// Incremented whenever a writer materialized lazy blocks (other sessions
+/// were installed in the shared engine meanwhile).
+var lazy_flushes: u64 = 0;
+
+/// Every lazy transaction block that has read something gets its
+/// transaction slot before a writer runs (ZPM Connection.materializeLazy):
+/// its snapshot becomes a reclamation point and the tables it read hold
+/// ACCESS SHARE, exactly as if it had begun on this lane. A block whose
+/// slot cannot be reserved (transaction capacity) is aborted instead.
+fn flushLazyBlocks() void {
+    if (store.lazyPending() == 0) return;
+    lazy_flushes +%= 1;
+    for (clients) |*client| {
+        if (client.protocol != .postgres or !client.connection.lazyNeedsMaterializing()) continue;
+        client.connection.materializeLazy() catch client.connection.abortLazy();
+    }
+}
 /// A statement holding the exclusive lane lets queued autocommit readers
 /// through at most this often, at execution checkpoints (RB-12).
 const reader_yield_interval_ns: i64 = 1000000;
@@ -1283,7 +1641,7 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
 }
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
-var memory_slots:[capacity*2+max_reactors*2+4]resource_budget.Slot=undefined;
+var memory_slots:[capacity*3+max_reactors*3+4]resource_budget.Slot=undefined;
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
@@ -1320,6 +1678,48 @@ fn refreshMemoryBudget() !void {
 /// is sent (PERF-16). So `--max-clients` is the limit on small hosts, not
 /// free memory / worst-case result.
 const client_result_charge_rows: usize = 64;
+/// A connection keeps the pages of its large results while it is active;
+/// they return to the OS once it has been idle this long (PERF-16).
+const idle_release_ns: i64 = 250 * 1000000;
+
+/// Resident pages an owner keeps beyond its region's admission charge
+/// (PERF-16 with the idle rule): charged to the memory ledger as one grant,
+/// resized upward as the resident high-water mark grows and released with
+/// the pages. If the ledger cannot grant it, the owner returns the pages at
+/// once instead, as before, so the ledger never undercounts.
+const Surplus = struct {
+    token: ?resource_budget.Token = null,
+    bytes: u64 = 0,
+
+    /// Cover `wanted` bytes (page-rounded); false when the ledger is full.
+    fn cover(self: *Surplus, wanted: u64) bool {
+        if (wanted <= self.bytes) return true;
+        const page: u64 = pages.pageSize();
+        const rounded = (wanted + page - 1) / page * page;
+        lockMemory();
+        defer unlockMemory();
+        const token = memory_ledger.acquire(rounded) catch return false;
+        if (self.token) |old| memory_ledger.release(old) catch @panic("lost surplus grant");
+        self.token = token;
+        self.bytes = rounded;
+        reactor_stats.surplus_charges += 1;
+        return true;
+    }
+
+    fn drop(self: *Surplus) void {
+        const token = self.token orelse return;
+        lockMemory();
+        defer unlockMemory();
+        memory_ledger.release(token) catch @panic("lost surplus grant");
+        self.token = null;
+        self.bytes = 0;
+    }
+};
+
+fn noteReleased(bytes: usize) void {
+    const page = pages.pageSize();
+    if (page != 0) reactor_stats.pages_released += (bytes + page - 1) / page;
+}
 const client_output_charge: usize = 1024 * 1024;
 
 fn clientResultCharge(rows: usize) !usize {
@@ -1348,7 +1748,22 @@ fn pollWorkerInterrupts(context: ?*anyopaque, _: u64) void {
     const client: *Client = @ptrCast(@alignCast(context.?));
     const requested = client.cancel_request.swap(0, .acq_rel);
     if (requested != 0 and requested == client.cancel_key.load(.acquire)) client.connection.requestCancel();
+    if (client.peerGone()) client.connection.requestCancel();
 }
+
+/// Abandoned statements: the first peer check after 10 ms of execution,
+/// then at most every 50 ms (one nonblocking system call each).
+const peer_check_delay_ns: i64 = 10 * 1000000;
+const peer_check_interval_ns: i64 = 50 * 1000000;
+/// Execution polls between two looks at the clock for the peer check (a
+/// poll comes every 256 checkpoints, or every pg_sleep step of 10 ms).
+const peer_poll_stride: u32 = 32;
+/// Client.read_deadline once a poll has ended the read request's statement
+/// (Client.endRead): a deadline every later poll of the request has passed.
+const read_ended: i64 = std.math.minInt(i64);
+/// The client whose statement this thread runs on the serialized lane of
+/// the single-reactor server (pollInterrupts asks its socket).
+threadlocal var running_client: ?*Client = null;
 
 fn responseBytes(rows: usize) !usize {
     const required = @max(try PG.responseCapacityFor(rows), @max(try MySQL.responseCapacityFor(rows), try TDS.responseCapacityFor(rows)));
@@ -1419,6 +1834,14 @@ fn cancelBackend(key: pg.Cancel) void {
 
 fn monotonicClock() i64 {
     return sig.os.clockMonotonicNs();
+}
+
+/// The current reactor pass's clock (taken once after its socket wait),
+/// for activity stamps that only need idle-timeout precision. Threads that
+/// are not reactors read the clock.
+threadlocal var pass_clock: i64 = 0;
+fn activityClock() i64 {
+    return if (pass_clock != 0) pass_clock else monotonicClock();
 }
 
 fn deadlinePollMs(now: i64, due: i64, ceiling: u32) u32 {
@@ -1615,6 +2038,7 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
     const now = monotonicClock();
     if (now < next_interrupt_poll) return;
     next_interrupt_poll = now + 1000000;
+    if (running_client) |client| if (client.peerGone()) client.connection.requestCancel();
     if (interrupt_listener != tcp.invalid_socket)
         acceptConnections(interrupt_listener, .postgres, interrupt_max_clients, 4, null) catch {};
     pollOverflowCancels(now);
@@ -1724,6 +2148,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.blocked = false;
     client.connection.initInPlace(store, next_id);
     client.connection.postgres_version = selected_postgres_compat;
+    if (comptime @hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) client.connection.bindPrimaryKeyPlans(&client.pk_plans);
     next_id +%= 1;
     if (next_id == 0) next_id = 1;
     // Each branch selects the union member, then initializes it in place:
@@ -1867,6 +2292,105 @@ const Reactor = struct {
     reader:Reader=.{},
     index: usize = 0,
     idle_ms: u32 = 30000,
+    /// Spin-before-sleep: the configured bound, the adaptive window and
+    /// the last socket progress. `received` reports a receive the spin
+    /// already performed for the single-socket probe.
+    spin_limit_ns: i64 = 0,
+    spin_window_ns: i64 = 0,
+    last_io: i64 = 0,
+    received: bool = false,
+    received_into_empty: bool = false,
+    /// Steady-state passes reuse the last full pass's wait set while every
+    /// connection stays settled (see run). The set, its timeout, the signal
+    /// epoch it was built under and when.
+    set_sockets: [capacity]tcp.Socket = undefined,
+    set_readable: [capacity]bool = undefined,
+    set_writable: [capacity]bool = undefined,
+    set_owners: [capacity]usize = undefined,
+    set_len: usize = 0,
+    set_timeout_ms: u32 = 10,
+    set_epoch: u32 = 0,
+    set_built: i64 = 0,
+    settled: bool = false,
+
+    const min_spin_window_ns: i64 = 8000;
+    /// Upper bound between full passes (timers, cancels, notifications,
+    /// idle timeouts and new connections are checked at least this often).
+    const full_pass_interval_ns: i64 = 1000000;
+
+    /// Socket readiness for one reactor pass. After socket progress the
+    /// reactor keeps probing its sockets without sleeping for the adaptive
+    /// spin window. A synchronous request/response peer then finds it
+    /// awake: delivering the next request needs no scheduler wakeup, timer
+    /// re-arm or cross-processor interrupt on either side. Between empty
+    /// probes the reactor offers its time slice to other runnable threads,
+    /// so on a fully loaded machine spinning costs scheduling rounds, not
+    /// starved peers. The window halves when traffic returns only after
+    /// the reactor gave up and slept beyond the bound, so idle or sparse
+    /// connections stop spinning; it doubles (up to the bound) when a
+    /// sleep ended within the bound. A spin never outlasts `timeout_ms`,
+    /// which bounds admission, cancellation and timer latency as before.
+    /// Requests, ordering and results are unchanged: a probe is the same
+    /// readiness test with a zero timeout, or the receive itself.
+    fn wait(self: *Reactor, owners: []const usize, sockets: []const tcp.Socket, readable: []bool, writable: []bool, timeout_ms: u32) !void {
+        self.received = false;
+        const start = sig.os.clockMonotonicNs();
+        if (timeout_ms != 0 and self.spin_window_ns != 0 and start - self.last_io < self.spin_window_ns) {
+            const until = @min(self.last_io + self.spin_window_ns, start + @as(i64, timeout_ms) * 1000000);
+            // One plaintext socket that only reads: its receive attempt is
+            // the probe (no separate readiness call before the data).
+            const single: ?*Client = if (sockets.len == 1 and readable[0] and !writable[0] and clients[owners[0]].transport == null) &clients[owners[0]] else null;
+            var want_read: [capacity]bool = undefined;
+            var want_write: [capacity]bool = undefined;
+            @memcpy(want_read[0..sockets.len], readable);
+            @memcpy(want_write[0..sockets.len], writable);
+            var first = true;
+            while (true) {
+                if (!first) {
+                    const before = sig.os.clockMonotonicNs();
+                    if (before >= until) break;
+                    reactor_stats.yields += 1;
+                    yieldProcessor();
+                    // Nothing else wanted this processor: pace the next
+                    // probe with pause hints instead of back-to-back system
+                    // calls, leaving a sibling hardware thread its units.
+                    if (sig.os.clockMonotonicNs() - before < 2000) {
+                        for (0..32) |_| std.atomic.spinLoopHint();
+                    }
+                }
+                first = false;
+                reactor_stats.probes += 1;
+                if (single) |client| {
+                    const before = client.input_len;
+                    // A failed receive leaves the error to the reader pass.
+                    client.receive() catch return;
+                    if (client.input_len != before) {
+                        self.received = true;
+                        self.received_into_empty = before == 0;
+                        return;
+                    }
+                    continue;
+                }
+                @memcpy(readable, want_read[0..sockets.len]);
+                @memcpy(writable, want_write[0..sockets.len]);
+                _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, 0);
+                for (readable, writable) |r, w| if (r or w) return;
+            }
+            @memcpy(readable, want_read[0..sockets.len]);
+            @memcpy(writable, want_write[0..sockets.len]);
+        }
+        const idle_since = self.last_io;
+        if (timeout_ms != 0) reactor_stats.waits += 1;
+        _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, timeout_ms);
+        if (self.spin_limit_ns == 0 or idle_since == 0) return;
+        for (readable, writable) |r, w| if (r or w) {
+            const gap = sig.os.clockMonotonicNs() - idle_since;
+            self.spin_window_ns = if (gap <= self.spin_limit_ns)
+                @min(self.spin_limit_ns, @max(self.spin_window_ns * 2, min_spin_window_ns))
+            else if (@divTrunc(self.spin_window_ns, 2) < min_spin_window_ns) 0 else @divTrunc(self.spin_window_ns, 2);
+            return;
+        };
+    }
 
     fn entry(context: ?*anyopaque) void {
         const self: *Reactor = @ptrCast(@alignCast(context.?));
@@ -1889,86 +2413,129 @@ const Reactor = struct {
             var buffered = false;
             var poll_timeout_ms: u32 = 10;
             const now = sig.os.clockMonotonicNs();
-            // Shared store state, timers and cancellation are read only while
-            // holding the same mutex used for execution and disconnection.
-            var woken: [capacity]usize = undefined;
-            var woken_count: usize = 0;
-            var check_waiters = false;
-            var slot = self.index;
-            while (slot < clients.len) : (slot += reactor_count) {
-                const client = &clients[slot];
-                if (!client.activeAfterService()) continue;
-                check_waiters = check_waiters or client.blocked or client.cancel_request.load(.acquire) != 0;
-            }
-            // Runnable connections handle interrupts during dispatch. Only a
-            // blocked connection or an already published cancel needs a pass
-            // under the shared store lock before processing socket traffic.
-            if (check_waiters and store_mutex.tryLock()) {
-                store.now_ns = now;
+            pass_clock = now;
+            // Steady state: the last pass answered every request on the
+            // fused read path and left each connection settled (no input,
+            // output, lock wait, close or TLS state), nothing was admitted,
+            // and a full pass ran within the last millisecond. The full
+            // pass would rebuild the same wait set, so wait on it directly;
+            // timers, cancels, notifications and idle timeouts keep their
+            // millisecond checks.
+            if (self.settled and epoch == self.set_epoch and now - self.set_built < full_pass_interval_ns) {
+                active = self.set_len;
+                @memcpy(sockets[0..active], self.set_sockets[0..active]);
+                @memcpy(readable[0..active], self.set_readable[0..active]);
+                @memcpy(writable[0..active], self.set_writable[0..active]);
+                @memcpy(owners[0..active], self.set_owners[0..active]);
+                poll_timeout_ms = self.set_timeout_ms;
+            } else {
+                // Shared store state, timers and cancellation are read only while
+                // holding the same mutex used for execution and disconnection.
+                var woken: [capacity]usize = undefined;
+                var woken_count: usize = 0;
+                var check_waiters = false;
+                var slot = self.index;
+                while (slot < clients.len) : (slot += reactor_count) {
+                    const client = &clients[slot];
+                    if (!client.activeAfterService()) continue;
+                    check_waiters = check_waiters or client.blocked or client.cancel_request.load(.acquire) != 0;
+                }
+                // Runnable connections handle interrupts during dispatch. Only a
+                // blocked connection or an already published cancel needs a pass
+                // under the shared store lock before processing socket traffic.
+                if (check_waiters and store_mutex.tryLock()) {
+                    store.now_ns = now;
+                    slot = self.index;
+                    while (slot < clients.len) : (slot += reactor_count) {
+                        const client = &clients[slot];
+                        if (client.state.load(.acquire) != 2) continue;
+                        if (client.cancel_request.load(.acquire) != 0)
+                            pollWorkerInterrupts(client, client.connection.id);
+                        if (!client.blocked or !client.connection.wakeReady()) continue;
+                        var position = woken_count;
+                        while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1)
+                            woken[position] = woken[position - 1];
+                        woken[position] = slot;
+                        woken_count += 1;
+                    }
+                    store_mutex.unlock();
+                }
+                for (woken[0..woken_count]) |index| {
+                    const client = &clients[index];
+                    client.blocked = false;
+                    if (client.serve()) buffered = true;
+                }
                 slot = self.index;
                 while (slot < clients.len) : (slot += reactor_count) {
                     const client = &clients[slot];
-                    if (client.state.load(.acquire) != 2) continue;
-                    if (client.cancel_request.load(.acquire) != 0)
-                        pollWorkerInterrupts(client, client.connection.id);
-                    if (!client.blocked or !client.connection.wakeReady()) continue;
-                    var position = woken_count;
-                    while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1)
-                        woken[position] = woken[position - 1];
-                    woken[position] = slot;
-                    woken_count += 1;
+                    if (!client.activeAfterService()) continue;
+                    client.pollResultStream(now);
+                    client.expireSessionTimeout(now);
+                    if (!client.activeAfterService()) continue;
+                    if (client.blocked) client.touched = now;
+                    if (now-client.touched >= @as(i64,self.idle_ms)*1000000) {
+                        client.close();
+                        _ = client.activeAfterService();
+                        continue;
+                    }
+                    if (client.serve()) buffered = true;
+                    if (!client.activeAfterService()) continue;
+                    if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
+                    sockets[active] = client.socket;
+                    readable[active] = client.wantsRead();
+                    writable[active] = client.wantsWrite();
+                    owners[active] = slot;
+                    active += 1;
                 }
-                store_mutex.unlock();
+                if (active == 0) { self.settled = false; reportReactorStats(self.index, &self.reader); self.reader.close();self.signal.wait(epoch, 100); continue; }
+                self.reader.releaseIdleValues(activityClock());
+                @memcpy(self.set_sockets[0..active], sockets[0..active]);
+                @memcpy(self.set_readable[0..active], readable[0..active]);
+                @memcpy(self.set_writable[0..active], writable[0..active]);
+                @memcpy(self.set_owners[0..active], owners[0..active]);
+                self.set_len = active;
+                self.set_timeout_ms = poll_timeout_ms;
+                self.set_epoch = epoch;
+                self.set_built = now;
             }
-            for (woken[0..woken_count]) |index| {
-                const client = &clients[index];
-                client.blocked = false;
-                if (client.serve()) buffered = true;
-            }
-            slot = self.index;
-            while (slot < clients.len) : (slot += reactor_count) {
-                const client = &clients[slot];
-                if (!client.activeAfterService()) continue;
-                client.pollResultStream(now);
-                client.expireSessionTimeout(now);
-                if (!client.activeAfterService()) continue;
-                if (client.blocked) client.touched = now;
-                if (now-client.touched >= @as(i64,self.idle_ms)*1000000) {
-                    client.close();
-                    _ = client.activeAfterService();
-                    continue;
-                }
-                if (client.serve()) buffered = true;
-                if (!client.activeAfterService()) continue;
-                if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
-                sockets[active] = client.socket;
-                readable[active] = client.wantsRead();
-                writable[active] = client.wantsWrite();
-                owners[active] = slot;
-                active += 1;
-            }
-            if (active == 0) { self.reader.close();self.signal.wait(epoch, 100); continue; }
             // Finite poll bounds new admission, cancellation and shutdown
             // latency without introducing a second socket wakeup protocol.
-            _ = try waitServer(tcp.invalid_socket, sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
+            try self.wait(owners[0..active], sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
             // A reactor owns these slots through the wait. Newly admitted
             // clients have no readiness result until the next iteration.
+            pass_clock = sig.os.clockMonotonicNs();
+            var progress = false;
+            var settled = !buffered;
             for (owners[0..active], readable[0..active], writable[0..active]) |owner, can_read, can_write| {
                 const client = &clients[owner];
-                if (can_write) client.flush() catch client.close();
-                if (!client.activeAfterService()) continue;
-                if (can_read) client.receiveReady() catch {
+                const touched = client.touched;
+                if (can_write) {
+                    settled = false;
+                    client.flush() catch client.close();
+                }
+                if (!client.activeAfterService()) { progress = true; settled = false; continue; }
+                if (can_read) (if (self.received) client.dispatchReceived(self.received_into_empty) else client.receiveReady()) catch {
                     client.close();
                     _ = client.activeAfterService();
                 };
+                if (self.received or client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
+                if (!client.settled()) settled = false;
             }
+            self.settled = settled;
+            if (progress) self.last_io = pass_clock;
         }
     }
 };
 
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
     reactor_count = options.workers;
+    reactor_stats_enabled = options.reactor_stats;
     reactor_stop.store(false, .release); reactor_failed.store(false, .release);
+    // Helpers start before any reactor provisions a reader context; this
+    // defer runs after every reactor (and so every scan) has been joined.
+    // Without helpers every scan simply stays on its reactor.
+    lanes.start(laneHelpers(reactor_count), reactor_count, &executing) catch {};
+    defer lanes.stop();
     var started: usize = 0;
     defer {
         reactor_stop.store(true, .release);
@@ -1976,7 +2543,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         for (reactors[0..started]) |*reactor| reactor.thread.join() catch @panic("cannot release live reactor ownership");
     }
     for (reactors[0..reactor_count], 0..) |*reactor, index| {
-        reactor.* = .{ .index = index, .idle_ms = options.idle_ms };
+        reactor.* = .{ .index = index, .idle_ms = options.idle_ms, .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000, .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000 };
     }
     for (reactors[0..reactor_count]) |*reactor| {
         try reactor.thread.start(&Reactor.entry, reactor);
@@ -2422,7 +2989,7 @@ pub fn describeMachine(requested:Options) !void {
     options.workers = try chooseWorkers(options, &plan, observed);
     try validateWorkers(options);
     const read_payload = try readContextPayload(options, &plan);
-    const worker_bytes=if(options.workers>1) options.workers*worker_budget_each else 0;
+    const worker_bytes=threadBytes(options.workers);
     const startup=try storageCharges(options, &plan, worker_bytes);
     var buffer: [4096]u8 = undefined;
     const machine = try machine_capacity.describe(&buffer, observed, startup, options.workers);
@@ -2786,6 +3353,10 @@ fn configureStore(target: *Store, options: Options) void {
     if (wall_clock.available) target.wall_clock = &wallClock;
     target.monotonic_clock = &monotonicClock;
     target.max_query_work = options.max_query_work;
+    // Lazy transaction blocks: lockStore gives every lazy block with a
+    // pending read its slot before a writer runs (flushLazyBlocks), which
+    // covers the standalone store, not a cluster's databases.
+    if (comptime @hasField(Store, "lazy_blocks_enabled")) target.lazy_blocks_enabled = !options.database_cluster;
     target.prepared_limit = options.max_prepared_transactions;
     target.interrupt_poll = if (parallel) &pollWorkerExecution else &pollInterrupts;
     target.zone_provider = .{ .context = @ptrCast(&zones), .lookup = &Zones.lookup };
@@ -2854,6 +3425,7 @@ fn loadAuthentication(options: Options) !void {
 }
 
 pub fn run(requested: Options) !void {
+    pages.transparent_huge_pages = requested.huge_pages;
     resetGlobals();
     selected_postgres_compat = requested.postgres_compat;
     var options = requested;
@@ -2869,7 +3441,7 @@ pub fn run(requested: Options) !void {
     options.workers = try chooseWorkers(options, &plan, observed);
     try validateWorkers(options);
     if (options.max_clients > standard_capacity) {
-        const worker_bytes = if (options.workers > 1) options.workers * worker_budget_each else 0;
+        const worker_bytes = threadBytes(options.workers);
         const startup = try storageCharges(options, &plan, worker_bytes);
         if (try expandedClientCharge(options, &plan, startup) > observed.new_region_bytes) return error.BudgetExceeded;
     }
@@ -2878,7 +3450,7 @@ pub fn run(requested: Options) !void {
     defer clearAuthentication();
     selected_work_rows=options.work_rows;selected_read_refs=plan.refs;
     var worker_grant:?resource_budget.Token=null;
-    if(parallel) worker_grant=try memory_ledger.acquire(options.workers*worker_budget_each);
+    if(parallel) worker_grant=try memory_ledger.acquire(threadBytes(options.workers));
     defer if(worker_grant) |grant| memory_ledger.release(grant) catch @panic("lost worker stack grant");
     var client_memory:owned_pages.Region=.{};
     try client_memory.reserve(&memory_ledger,options.max_clients * @sizeOf(Client));

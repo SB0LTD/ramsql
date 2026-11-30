@@ -45,6 +45,9 @@ guarantee that every statement fits.
 | `--read-cache-bytes N` | 0 | Shared read-result cache | falls back to execution |
 | `--max-query-work N` | 0 (unlimited) | Execution checkpoints per statement | 54000 (QueryWorkLimit) |
 | `--idle-ms N` | 30,000 | Idle socket timeout | connection closed |
+| `--reactor-spin-us N` | 200 (0..100,000; 0 always sleeps) | How long a parallel reactor keeps probing its sockets after traffic before sleeping (adaptive, see OPERATIONS.md) | startup error |
+| `--no-huge-pages` | huge pages on (Linux) | Back the store (regions of 64 MiB or more whose budget covers them) with transparent huge pages via `MADV_HUGEPAGE`; this flag keeps 4 KiB pages | none |
+| `--reactor-stats` | off | One JSON line of socket/request counters per parallel reactor when it becomes idle (diagnostics, contracts) | none |
 | `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at startup or accept |
 
 Write sets: every transaction slot owns `-Dtx-writes` (4,096) entries of 12
@@ -98,8 +101,11 @@ scratch of the same size, charged to admission only while a statement uses
 it, like client results (`read_context_payload_bytes_per_worker` includes
 it). Every client's result region grows by `--max-value-bytes` and its
 response buffer by twice that (text output of bytea is twice its size);
-admission still charges the bounded working set, and the pages are returned
-once the response is sent. `--transaction-bytes` defaults to at least two
+admission charges the bounded working set. Pages a connection keeps resident
+beyond it are charged as a surplus grant while the connection is active, and
+returned, with the grant, once it has been idle for 250 ms (OPERATIONS.md,
+client memory admission). Each client and each read worker hold at most one
+such grant, so the ledger has three slots per client and per worker. `--transaction-bytes` defaults to at least two
 maximum values plus 64 KiB, because a change record carries every value a
 transaction writes; with the stock profile its default (4 MiB) is already
 larger. An explicit smaller `--transaction-bytes` lowers the default
@@ -141,16 +147,45 @@ them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 | `-Dprojection-columns` | 48 | SELECT result columns | 54000 |
 | `-Dtext-bytes` | 128 (hosted 200; 1..65,535) | Inline threshold: text, varchar, json, jsonb and bytea values up to this size stay in their cell; longer ones go out of line (see Out-of-line values). With `--value-heap-bytes 0`, and for arrays, records, ranges, xml and producers that do not spill yet, it bounds every value | 54000 (TextCapacity) |
 | `-Drelations` | 16 | FROM items per query block | 54001 |
-| `-Dsubqueries` | 32 | Query blocks per statement: subqueries, CTE bodies, 2 per UNION branch (so 16 branches) | 54001 |
-| `-Dctes` | 16 | CTEs per statement | 54001 |
+| `-Dsubqueries` | 256 (1..1,024) | Query blocks a statement binds to: the statement, every WITH query, derived table and subquery take one, a UNION branch two (so about 127 branches). A statement may be written in twice as many blocks (512), because identical uncorrelated subqueries share one. One expression still nests at most `-Dexpr-depth` deep: about 63 operands in one AND, OR or arithmetic chain, 31 nested scalar subqueries | 54001 (the message names the limit) |
+| `-Dctes` | 64 (1..1,024) | WITH queries per statement | 54001 |
 | `-Dpredicates` | 8 | Leaf predicates one compact-scan filter holds. WHERE, JOIN ON, MERGE ON and policy conditions take any number; a condition with more leaves uses general evaluation | none (slower) |
-| `-Dexpr-nodes` | 16,384 (max 65,535) | Expression nodes per statement; a multi-row VALUES of about 4,000 three-column rows | 54001 |
+| `-Dexpr-nodes` | 32,768 (max 65,535: node handles are 16 bits) | Expression nodes per statement, all query blocks together; a multi-row VALUES of about 8,000 three-column rows | 54001 |
 | `-Dexpr-depth` | 64 | Parser nesting depth | 54001 |
 | `-Dexpansion-bytes` | 32,768 | One view definition, and statement text plus every view expansion it reads | 54000 (TextCapacity) |
 | `-Dcopy-line-bytes` | max(8,192, a full-width row escaped) | One COPY FROM data row | 54000 |
 | `-Dnumeric-digits` | 64 (1..76) | NUMERIC significant digits; scale is at most 120 | 54000 |
 | `-Djson-depth` | 64 | JSON nesting | 54001 |
 | `-Djsonpath-nodes` / `-Djsonpath-items` | 512 / 512 | One jsonpath and its evaluation | 54001 / 54000 |
+
+`-Dsubqueries`, `-Dctes` and `-Dexpr-nodes` size the statement workspace:
+the parsed blocks, plans and expression nodes of the statement being run.
+There is one per database and one in every read worker's context, so the
+defaults are paid `1 + workers` times. With ZPM's reference configuration
+(8 columns, 48 projection columns, 8 relations, 128-byte text, 8,192
+expression nodes) a workspace is 2,368,832 bytes at 32 / 16 and 7,906,048
+bytes at 256 / 64; one unit of `-Dsubqueries` is 23,776 bytes (two parsed
+blocks, one plan and its share of the statement pools), one unit of `-Dctes`
+3,888 bytes and one expression node 168 bytes (ZPM `docs/SQL_CAPACITY.md`).
+Measured on the hosted profile (9 columns, 16 relations, 200-byte text):
+
+| | bytes |
+| --- | ---: |
+| one unit of `-Dsubqueries` | 33,496 |
+| one unit of `-Dctes` | 4,004 at 32 blocks, 4,900 at 256 |
+| one expression node | 168 |
+| `read_context_payload_bytes_per_worker` at 32 / 16 / 16,384 (the former defaults) | 40,200,752 |
+| `read_context_payload_bytes_per_worker` at 256 / 64 / 32,768 | 50,691,568 |
+
+So the defaults above add 10,490,816 bytes to every read worker's context
+(charged to admission with the worker) and 10,566,368 bytes to the server's
+static memory, where the database's own workspace lives (the executable's
+zero-initialized data grows from 39,418,405 to 49,984,773 bytes; it is not
+part of the memory ledger and becomes resident as statements use it). Client
+metadata, result and response buffers, `backing_bytes` and
+`query_workspace_bytes` (the row workspace, `--work-rows`) do not depend on
+them. To build for small machines, lower the three options together:
+`-Dsubqueries=32 -Dctes=16 -Dexpr-nodes=16384` restores the former sizes.
 
 ### Catalog
 
@@ -259,7 +294,12 @@ for the final combined profile. At `--result-rows 8192`:
 | --- | ---: |
 | `result_bytes_per_client` | 87,083,104 (83 MiB) |
 | `output_bytes_per_client` | 260,250,128 (248 MiB) |
-| client metadata (`client_metadata_bytes / max_clients`) | 1,373,712 |
+| client metadata (`client_metadata_bytes / max_clients`) | 1,387,088 |
+
+Client metadata includes the connection's retained prepared PK plans (eight
+of them, each a bound plan plus up to 256 bytes of statement text). They let
+a client that cycles through its set of prepared lookups skip parsing and
+binding (OPERATIONS.md).
 
 The result region also holds `result_value_bytes_per_client`
 (`--max-value-bytes`) for the out-of-line values of one result, and the
@@ -268,7 +308,10 @@ The result and response pages are mapped when a client is accepted and
 released when it disconnects. Lower `--result-rows` to admit more clients in
 less memory. Raising `--result-rows`, `-Dprojection-columns`,
 `-Dtext-bytes` or `-Dcatalog-objects` multiplies this cost. Each read worker
-adds `read_context_payload_bytes_per_worker` (one query workspace).
+adds `read_context_payload_bytes_per_worker`: its statement workspace, one
+query workspace and its value scratch, 50,691,568 bytes for the hosted
+profile at the default `--work-rows` (40,200,752 before `-Dsubqueries`,
+`-Dctes` and `-Dexpr-nodes` were raised; Build options has the cost of each).
 
 Eligible PostgreSQL direct column projections from one physical table stream
 through owned result batches, retaining one MVCC statement snapshot through
@@ -345,8 +388,17 @@ recovery. In asymmetric mode `rows_per_table` / `versions_per_table` report
 maxima; inspect `table_rows` / `table_versions` for the actual layout.
 
 Fixed process storage, stack, code, OS socket buffers and page alignment come
-**in addition** to the reported bytes. The four-column compact integer
-projection adds about 41 backing bytes per row. Recovery and backup replay
+**in addition** to the reported bytes. The fixed storage is the executable's
+zero-initialized data, which the process holds before any admission and
+`--machine-capacity` does not count: 49,984,773 bytes for the hosted profile
+(x86_64 Linux). It includes the database's own statement workspace (the
+256 / 64 / 32,768 defaults of `-Dsubqueries`, `-Dctes` and `-Dexpr-nodes`
+are 10,566,368 bytes more than 32 / 16 / 16,384; Build options) and becomes
+resident only as it is touched. The four-column compact integer
+projection adds about 41 backing bytes per row. Integral columns are stored there at their narrowest
+width (1, 2, 4 or 8 bytes, as offsets from the column minimum) and larger TEXT
+columns as dictionary codes, all inside the same 8 bytes per row and column, so
+the narrow scan form adds no bytes (ZPM docs/SQL_NARROW_SCAN.md). Recovery and backup replay
 need enough capacity for historical peaks, not only the final row count. The
 WAL grows until a checkpoint generation replaces it.
 

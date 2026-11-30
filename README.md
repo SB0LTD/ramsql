@@ -249,11 +249,22 @@ transactions, COPY, suspended portals and dynamic time-zone resolution retain ex
 A reader/writer gate prevents publication or reclamation while readers execute.
 Worker read storage is reused between clients and released when its reactor
 becomes idle or stops. It is charged to the machine budget; insufficient headroom
-falls back to exclusive execution. macOS/native SB0 still use one worker.
+falls back to exclusive execution. macOS workers run on pthreads (it links libc);
+native SB0 still uses one worker.
 Check `parallel_simple_reads`, `parallel_extended_reads`, `sql_execution_workers` and
-`native_workers_available` in `--capabilities`. This is inter-query concurrency;
-one query does not yet distribute its work across cores. Benchmark improvements
-must be measured for the actual workload.
+`native_workers_available` in `--capabilities`.
+
+With more than one worker, large scans inside one read also split across cores
+(ZPM scan lanes): filtered scans of the committed integer columns, aggregates
+before unique-key joins, dimension grouping (including formatted dates and
+ROLLUP), DISTINCT counts per dimension label, single-key grouping and fused
+CTE producer/consumer aggregates, plus the dimension key maps they build.
+`--workers N` starts N - 1 helper threads (at most 15) with a CPU budget of N:
+a statement gets only idle helpers, and only while the statements running on
+all workers plus busy helpers leave CPUs free, so a saturated server runs each
+scan on its own worker. Helpers only read data the statement's read gate
+protects and write per-lane scratch from the statement's workspace.
+Benchmark improvements must be measured for the actual workload.
 
 ## Bounded joined aggregates in development
 
