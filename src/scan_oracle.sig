@@ -754,14 +754,161 @@ fn joinShapes() !void {
     }
 }
 
+/// Stage 2.4: IN (subquery) and item E. `i_keys` holds 1,000 values of
+/// `val`, one fact row each; `d_dim` (joinShapes) gives three dense ids.
+const SetShape = enum { dense, bits, keys, key_join };
+var set_answer: [2]i64 = .{ 0, 0 };
+var set_map: [(1_000_003 + 64) / 64]u64 = undefined;
+
+fn oracleSet(comptime shape: SetShape) void {
+    const t = &db.tables[0];
+    const grp = Typed(u8).of(DB.scanColumn(t, 1));
+    const val = Typed(u32).of(DB.scanColumn(t, 2));
+    var count: i64 = 0;
+    var sum: i64 = 0;
+    switch (shape) {
+        .dense => {
+            const mask: u64 = (1 << 6) | (1 << 8) | (1 << 9);
+            for (0..fact_rows) |slot| {
+                const g: u6 = @intCast(grp.at(slot));
+                const hit: i64 = @intCast((mask >> g) & 1);
+                count += hit;
+                sum += hit * val.at(slot);
+            }
+        },
+        .bits, .keys => {
+            // The set as a bitmap over val's range, built per statement.
+            @memset(&set_map, 0);
+            for (1..1001) |i| {
+                const v: u64 = (i * 7919) % 1_000_003;
+                const key = if (shape == .bits) v else v * 997;
+                if (key < 1_000_003) set_map[key / 64] |= @as(u64, 1) << @intCast(key % 64);
+            }
+            for (0..fact_rows) |slot| {
+                const v: u64 = @intCast(val.at(slot));
+                const hit: i64 = @intCast((set_map[v / 64] >> @intCast(v % 64)) & 1);
+                count += hit;
+                sum += hit * grp.at(slot);
+            }
+        },
+        .key_join => {
+            const key: i64 = (77 * 7919) % 1_000_003;
+            for (0..fact_rows) |slot| {
+                if (val.at(slot) == key) {
+                    count += 1;
+                    sum += grp.at(slot);
+                }
+            }
+        },
+    }
+    set_answer = .{ count, sum };
+}
+
+fn setShapes() !void {
+    try exec("CREATE TABLE i_keys (id INT PRIMARY KEY, v INT NOT NULL)");
+    try exec("INSERT INTO i_keys SELECT i, (i * 7919) % 1000003 FROM generate_series(1, 1000) i");
+    const cases = [_]struct { name: []const u8, sql: []const u8, shape: SetShape }{
+        .{ .name = "i_in_dense", .sql = "SELECT COUNT(*), SUM(val) FROM t_1000000 WHERE grp IN (SELECT id FROM d_dim WHERE w > 5)", .shape = .dense },
+        .{ .name = "i_in_bits", .sql = "SELECT COUNT(*), SUM(grp) FROM t_1000000 WHERE val IN (SELECT v FROM i_keys)", .shape = .bits },
+        .{ .name = "i_in_keys", .sql = "SELECT COUNT(*), SUM(grp) FROM t_1000000 WHERE val IN (SELECT v * 997 FROM i_keys)", .shape = .keys },
+        .{ .name = "e_key_join", .sql = "SELECT COUNT(*), SUM(t.grp) FROM i_keys k JOIN t_1000000 t ON t.val = k.v WHERE k.id = 77", .shape = .key_join },
+    };
+    var bytes: usize = 0;
+    inline for (cases) |case| {
+        if (want(case.name) or want("vector")) {
+            const ns = try timeSql(case.sql, &bytes);
+            const stats = db.workspace.query.stream_stats;
+            const oracle = timeOracle(oracleSet, .{case.shape});
+            try same(integerOf(&result.rows[0].cells[0]) == set_answer[0] and
+                (if (result.rows[0].cells[1] == .null_value) set_answer[0] == 0 else integerOf(&result.rows[0].cells[1]) == set_answer[1]));
+            const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+            const oracle_query: u64 = @intCast(@divTrunc(oracle, @as(i64, @intCast(repeat))));
+            // The row path on the same statement (pipeline off), or its error.
+            sql.vector_pipeline.enabled = false;
+            var row_ps: u64 = 0;
+            var row_error: []const u8 = "";
+            if (timeSql(case.sql, &bytes)) |row_ns| {
+                row_ps = @intCast(@divTrunc(@divTrunc(row_ns, @as(i64, @intCast(repeat))) * 1000, @as(i64, @intCast(fact_rows))));
+            } else |err| row_error = @errorName(err);
+            sql.vector_pipeline.enabled = true;
+            print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"executor_over_oracle_x100\":{d},\"vector_plans\":{d},\"vector_in_sets\":{d},\"vector_key_joins\":{d},\"matches\":{d},\"vector_bytes_per_row_x100\":{d},\"row_path_ps_per_row\":{d},\"row_path_error\":\"{s}\",\"checked\":true}}\n", .{
+                case.name, fact_rows, per_query, per_query * 1000 / fact_rows, oracle_query, oracle_query * 1000 / fact_rows,
+                per_query * 100 / @max(oracle_query, 1), stats.vector_plans, stats.vector_in_sets, stats.vector_key_joins, set_answer[0], stats.vector_column_bytes * 100 / fact_rows,
+                row_ps, row_error,
+            });
+        }
+    }
+}
+
 /// The probe's text shapes. `name` ('row-' || id) is unique, past the
-/// dictionary's limit: the row path. `tag` has 1,000 values: dictionary
-/// codes. The oracles read the codes (counts by code, a match per entry).
-const TextShape = enum { eq, like, group };
+/// dictionary's limit: the prefix form (8 bytes per row). `tag` has 1,000
+/// values: dictionary codes. The tag oracles read the codes (counts by code,
+/// a match per entry); the name oracles read the prefixes.
+const TextShape = enum { eq, like, group, range, between };
 var text_count: i64 = 0;
 var text_groups: [1000]i64 = undefined;
+/// The ten smallest name prefixes (a lower bound for any prefix method of
+/// GROUP BY name LIMIT 10: it still has to group the candidates).
+var name_smallest: [10]u64 = undefined;
+
+fn prefixOf(bytes: []const u8) u64 {
+    var padded: [8]u8 = @splat(0);
+    const n = @min(bytes.len, 8);
+    @memcpy(padded[0..n], bytes[0..n]);
+    return std.mem.readInt(u64, &padded, .big);
+}
+
+fn oracleName(comptime shape: TextShape) void {
+    const prefixes = DB.textPrefixes(&db.tables[0], 3).?;
+    text_count = 0;
+    switch (shape) {
+        .eq => {
+            const value = prefixOf("row-777");
+            for (prefixes[0..fact_rows]) |prefix| text_count += @intFromBool(prefix == value);
+        },
+        .like => {
+            const value = prefixOf("row-1");
+            const mask: u64 = ~(~@as(u64, 0) >> 40);
+            for (prefixes[0..fact_rows]) |prefix| text_count += @intFromBool(prefix & mask == value);
+        },
+        .range => {
+            const low = prefixOf("row-2");
+            const high = prefixOf("row-3");
+            for (prefixes[0..fact_rows]) |prefix| text_count += @intFromBool(prefix >= low and prefix < high);
+        },
+        .between => {
+            const low = prefixOf("row-5");
+            const high = prefixOf("row-6");
+            for (prefixes[0..fact_rows]) |prefix| text_count += @intFromBool(prefix >= low and prefix <= high);
+        },
+        .group => {
+            // Sorted ascending; a prefix enters only below the largest kept.
+            var kept: usize = 0;
+            for (prefixes[0..fact_rows]) |prefix| {
+                if (kept == 10 and prefix >= name_smallest[9]) continue;
+                var at = if (kept == 10) 9 else kept;
+                if (kept < 10) kept += 1;
+                while (at > 0 and name_smallest[at - 1] > prefix) : (at -= 1) name_smallest[at] = name_smallest[at - 1];
+                name_smallest[at] = prefix;
+            }
+        },
+    }
+}
+
+/// The ids in [1, rows] whose decimal digits start with `digit`.
+fn leadingDigit(rows: usize, digit: usize) i64 {
+    var total: i64 = 0;
+    var span: usize = 1;
+    while (digit * span <= rows) : (span *= 10) {
+        const first = digit * span;
+        const last = @min((digit + 1) * span - 1, rows);
+        total += @intCast(last - first + 1);
+    }
+    return total;
+}
 
 fn oracleText(comptime shape: TextShape) void {
+    if (shape == .range or shape == .between) return;
     const t = &db.tables[0];
     const view = DB.textCodes(t, 4).?;
     var matches: [1024]bool = undefined;
@@ -771,6 +918,7 @@ fn oracleText(comptime shape: TextShape) void {
             .eq => std.mem.eql(u8, bytes, "tag-777"),
             .like => std.mem.startsWith(u8, bytes, "tag-1"),
             .group => true,
+            .range, .between => false,
         };
     }
     text_count = 0;
@@ -785,6 +933,8 @@ fn textShapes() !void {
         .{ .name = "x_eq_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name = 'row-777'", .shape = .eq, .unique = true },
         .{ .name = "x_like_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name LIKE 'row-1%'", .shape = .like, .unique = true },
         .{ .name = "x_group_name", .sql = "SELECT name, COUNT(*) FROM t_1000000 GROUP BY name LIMIT 10", .shape = .group, .unique = true },
+        .{ .name = "x_range_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name >= 'row-2' AND name < 'row-3'", .shape = .range, .unique = true },
+        .{ .name = "x_between_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name BETWEEN 'row-5' AND 'row-6'", .shape = .between, .unique = true },
         .{ .name = "x_eq_tag", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE tag = 'tag-777'", .shape = .eq, .unique = false },
         .{ .name = "x_like_tag", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE tag LIKE 'tag-1%'", .shape = .like, .unique = false },
         .{ .name = "x_group_tag", .sql = "SELECT tag, COUNT(*) FROM t_1000000 GROUP BY tag LIMIT 10", .shape = .group, .unique = false },
@@ -794,7 +944,21 @@ fn textShapes() !void {
         if (want(case.name) or want("vector")) {
             const ns = try timeSql(case.sql, &bytes);
             const stats = db.workspace.query.stream_stats;
-            const oracle = timeOracle(oracleText, .{case.shape});
+            const oracle = if (case.unique) timeOracle(oracleName, .{case.shape}) else timeOracle(oracleText, .{case.shape});
+            if (case.unique) switch (case.shape) {
+                // The ten smallest names, one row each.
+                .group => {
+                    try same(result.row_count == 10);
+                    for (result.rows[0..10], 0..) |row, k| {
+                        try same(prefixOf(row.cells[0].text.slice()) == name_smallest[k] and integerOf(&row.cells[1]) == 1);
+                    }
+                },
+                .eq => try same(integerOf(&result.rows[0].cells[0]) == text_count and text_count == @intFromBool(fact_rows >= 777)),
+                .like => try same(integerOf(&result.rows[0].cells[0]) == text_count and text_count == leadingDigit(fact_rows, 1)),
+                .range => try same(integerOf(&result.rows[0].cells[0]) == text_count and text_count == leadingDigit(fact_rows, 2)),
+                // 'row-6' itself is the one name past the 5s.
+                .between => try same(integerOf(&result.rows[0].cells[0]) == text_count and text_count == leadingDigit(fact_rows, 5) + 1),
+            };
             if (!case.unique) switch (case.shape) {
                 .group => {
                     // The first ten tags in text order: all have counts.
@@ -808,6 +972,7 @@ fn textShapes() !void {
                         try same(integerOf(&row.cells[1]) == text_groups[code]);
                     }
                 },
+                .range, .between => unreachable,
                 else => try same(integerOf(&result.rows[0].cells[0]) == text_count),
             };
             const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
@@ -1191,6 +1356,7 @@ fn filter() !void {
     try topShapes();
     try filterShapes();
     try joinShapes();
+    try setShapes();
     try textShapes();
     if (want("s1000000_topn")) {
         const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
@@ -1278,19 +1444,28 @@ fn resultPath() !void {
     @memcpy(startup[8..][0..fields.len], fields);
     const ready = try wire.handle(&wire_db, startup[0 .. 8 + fields.len], output_region.bytes);
     if (ready.close) return error.WireFailed;
+    // The per-cell DataRow encoder, then batches (ZPM pg.batch_rows).
+    for ([_]bool{ false, true }) |batch| {
+        pg.batch_rows = batch;
+        try resultPathOnce(output_region.bytes, batch);
+    }
+    pg.batch_rows = true;
+}
+
+fn resultPathOnce(output: []u8, batch: bool) !void {
     var rows: usize = 0;
     var bytes: usize = 0;
     // The same scan returning ~1,000 rows, one row, and 2,000 rows.
-    const listed = try wireQuery("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", output_region.bytes, &rows, &bytes);
+    const listed = try wireQuery("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", output, &rows, &bytes);
     const listed_rows = rows;
     const listed_bytes = bytes;
-    const counted = try wireQuery("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000", output_region.bytes, &rows, &bytes);
+    const counted = try wireQuery("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000", output, &rows, &bytes);
     const executor_listed = try timeSqlBest("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000");
     const executor_counted = try timeSqlBest("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000");
     const per_row = (listed -| counted) / @max(listed_rows - 1, 1);
     const encode_per_row = ((listed -| executor_listed) -| (counted -| executor_counted)) / @max(listed_rows - 1, 1);
-    print("{{\"result_path\":\"s1000000_filter\",\"rows\":{d},\"wire_bytes\":{d},\"server_ns\":{d},\"count_server_ns\":{d},\"executor_ns\":{d},\"count_executor_ns\":{d},\"server_ns_per_returned_row\":{d},\"encode_ns_per_returned_row\":{d}}}\n", .{
-        listed_rows, listed_bytes, listed, counted, executor_listed, executor_counted, per_row, encode_per_row });
+    print("{{\"result_path\":\"s1000000_filter\",\"batch_rows\":{},\"rows\":{d},\"wire_bytes\":{d},\"server_ns\":{d},\"count_server_ns\":{d},\"executor_ns\":{d},\"count_executor_ns\":{d},\"server_ns_per_returned_row\":{d},\"encode_ns_per_returned_row\":{d}}}\n", .{
+        batch, listed_rows, listed_bytes, listed, counted, executor_listed, executor_counted, per_row, encode_per_row });
 }
 
 /// Best single execution of `repeat` (after one warm run).
@@ -1326,9 +1501,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (filtering) {
         // Small tables for the vector pipeline's fixed cost.
         budgets[1] = .{ .rows = 512, .versions = 1024 };
-        budgets[2] = .{ .rows = 64, .versions = 128 };
+        // i_keys (1,000 rows) is table 2 or 5, after the fixed-cost tables.
+        budgets[2] = .{ .rows = 1024, .versions = 2048 };
         budgets[3] = .{ .rows = 128, .versions = 256 };
         budgets[4] = .{ .rows = 64, .versions = 128 };
+        budgets[5] = .{ .rows = 1024, .versions = 2048 };
     }
     if (!filtering) {
         budgets[1] = .{ .rows = 64, .versions = 128 };
