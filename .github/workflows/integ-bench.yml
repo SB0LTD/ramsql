@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
@@ -38,7 +39,20 @@ jobs:
           SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)
           echo "SIG=$SIG" >> "$GITHUB_ENV"
           python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$RUNNER_TEMP/sig-runtime" --github-env "$GITHUB_ENV"
+      - name: Reuse the measured binary of an earlier run, if one is named
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(tr -d '[:space:]' < .github/bench/integ_binary_run.txt 2>/dev/null || true)
+          if [ -n "$run" ]; then
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n integ-binary -D "$RUNNER_TEMP/binary"
+            echo "reused from run $run"; cat "$RUNNER_TEMP/binary/provenance.txt"; sha256sum "$RUNNER_TEMP/binary/ramsql"
+            test "$(sed -n 's/^ramsql //p' "$RUNNER_TEMP/binary/provenance.txt")" = "$(sed -n 's/^ramsql //p' .github/bench/candidate.txt)"
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build the candidate (dbMeter's hosted profile, ReleaseFast)
+        if: steps.reuse.outputs.reused != 'true'
         run: |
           lscpu | grep 'Model name'
           flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dtables=32 -Dcolumns=9 -Dtext-bytes=200 -Dintegral-version-banks=true"
@@ -56,6 +70,7 @@ jobs:
       - name: Page churn of the measured binary (tools/test_page_faults.py)
         continue-on-error: true
         run: |
+          chmod +x "$RUNNER_TEMP/binary/ramsql"
           python -m pip install -q -r tools/requirements-test.txt
           python tools/test_page_faults.py "$RUNNER_TEMP/binary/ramsql" | tee "$RUNNER_TEMP/binary/page-faults.json"
           { echo '### Page faults per request, measured binary'; echo '```'; cat "$RUNNER_TEMP/binary/page-faults.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
