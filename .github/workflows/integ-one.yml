@@ -36,11 +36,13 @@ jobs:
           failed=""
           for c in $contracts; do
             start=$(date +%s)
-            if ! "$SIG" build contract-$c -Doptimize=$optimize $flags --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1; then
+            if ! /usr/bin/time -v -o "$RUNNER_TEMP/$c.time" "$SIG" build contract-$c -Doptimize=$optimize $flags --prefix "$RUNNER_TEMP/out-$c" --Sig-lib-dir "$LIB" > "$RUNNER_TEMP/$c.build.log" 2>&1; then
               echo "::error::contract-$c BUILD FAILED"; tail -60 "$RUNNER_TEMP/$c.build.log"; failed="$failed $c(build)"; continue
             fi
             rc=0; "$RUNNER_TEMP/out-$c/bin/contract-$c" > "$RUNNER_TEMP/$c.run.log" 2>&1 || rc=$?
             echo "contract-$c $optimize rc=$rc in $(( $(date +%s) - start )) s"; tail -30 "$RUNNER_TEMP/$c.run.log"
+            # The largest single process of the build (the compiler): its peak resident memory.
+            echo "contract-$c build: $(grep -E 'Maximum resident set size' "$RUNNER_TEMP/$c.time" | sed 's/^[[:space:]]*//'); $(grep -E 'Elapsed' "$RUNNER_TEMP/$c.time" | sed 's/^[[:space:]]*//'); runner $(free -m | awk '/Mem:/ {print $2}') MiB"
             [ $rc -eq 0 ] || failed="$failed $c(run)"
           done
           [ -z "$failed" ] || { echo "FAILED:$failed"; exit 1; }
