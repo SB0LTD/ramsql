@@ -496,7 +496,11 @@ with upstream AArch64 fixes. Both native protocol suites pass locally (SB0X:
 20 tests/1,010 assertions; SB0K: 17/996). ZPM initializes the PL011 receive FIFO
 before readiness. QEMU tests carry serial bytes over a binary socket backend
 to preserve control bytes on Windows; the guest still executes its actual UART
-or delegated channel. Fresh full-matrix CI remains required for publication.
+or delegated channel. The complete
+[matrix 46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075)
+published a [review prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46498718075.1).
+Its notes disclose a subsequently discovered macOS recursion-guard issue. The
+development dependency fixes that issue and requires fresh full-matrix CI.
 
 Publication waits for hosted tests, exact packaged binary execution on all six
 hosted targets, PostgreSQL 16/18 qualification, native SB0X/SB0K execution and

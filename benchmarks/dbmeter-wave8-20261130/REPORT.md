@@ -1,5 +1,22 @@
 # Consolidated SQL wave qualification
 
+## 1 December follow-up
+
+Source [46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147)
+and full release [46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075)
+passed for `5d415591` / ZPM `e9cd2290`, including all native jobs, six hosted
+artifacts with 19 programs each, native SB0, four exact PG16/18 lanes, COPY,
+benchmark and attestation. The 29-asset prerelease was published. A subsequent
+ZPM platform safety contract exposed missing macOS recursion guards; the release
+notes disclose it. The candidate pins the allocator-free fix `3907f70d` (archive
+SHA256 `c26fccc5a70e2f87662e8457f43dce4103256f84c4f0cdc3de89b4beb51414c2`)
+and requires fresh complete qualification. Windows/Linux Debug and ReleaseSafe
+safety contracts pass locally, including actual Linux 4 MiB stacks. These are
+correctness checks, not new benchmark measurements. The 14/16 decision below
+still applies only to its recorded pins.
+
+## Original combined candidate
+
 Candidate source includes the team's planner, analytics and PK/read integration
 through ZPM `1dafda72`, plus pending streaming, typed PG16/18 tooling profiles,
 strict WAL corruption handling, temporary toast namespaces and CLI argument

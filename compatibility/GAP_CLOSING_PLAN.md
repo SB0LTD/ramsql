@@ -1,22 +1,28 @@
 # RAMSQL gap-closing plan
 
-## Consolidated wave — qualification checkpoint, 30 November 2026
+## Consolidated wave — qualification checkpoint, 1 December 2026
 
-RAMSQL `35df4dd1` pins ZPM `aa904f94`, combining planner/analytics/PK work with
+The candidate pins ZPM `3907f70d`, combining planner/analytics/PK work with
 bounded direct-projection result streaming, matching-major tooling profiles and
 strict WAL corruption refusal. Source CI
-[46465790931](https://github.com/SB0LTD/ramsql/actions/runs/46465790931) passes
+[46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147) passes
 PG16/PG18 memory and durable lanes. Each major completes 50 stock, 10 large-object
 archive and 13 file/permission checks, with real plain/custom archive round trips
 both directions and no version-refusal substitute. Strict inventory
-[46465790154](https://github.com/SB0LTD/ramsql/actions/runs/46465790154) is green.
-The native Windows source job hit its 75-minute deadline compiling remaining
-tools after the main contracts/client/durability checks passed. All six hosted
-artifacts, COPY, SB0X/SB0K and exact Linux PG16/18 lanes passed in release run
-46465790981; its full native gate remains incomplete. The candidate keeps every
-check, raises the native ceiling to 105 minutes, and advances ZPM to CI/TDD-only
-`e9cd2290` to reduce ReleaseSafe contract debug overhead. Fresh CI must qualify
-that follow-up.
+[46498716975](https://github.com/SB0LTD/ramsql/actions/runs/46498716975) is green.
+The complete [release matrix 46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075)
+also passes all native source suites, six hosted artifacts with 19 integration
+programs each, COPY, SB0X/SB0K, exact Linux PG16/18 and bundle attestation.
+Its [29-asset prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46498718075.1)
+is published. This qualifies the preceding `5d415591`/ZPM `e9cd2290` candidate.
+
+Broader ZPM [46500784351](https://github.com/SB0LTD/zpm/actions/runs/46500784351)
+then exposed a real macOS recursion crash in one of 15 mandatory shards.
+ZPM `3907f70d` adds allocator-free pthread stack discovery and thread-local
+guards; Windows and actual Linux 4 MiB Debug/ReleaseSafe each pass 358 safety
+assertions/63 replayed records. Mandatory macOS tests and all 15 shards must
+pass, and RamSQL must repeat its complete source/release/PG16/18 matrix on this
+new runtime pin before merge. The published prerelease notes disclose the gap.
 
 The new reviewer
 [campaign 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)

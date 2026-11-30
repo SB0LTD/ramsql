@@ -6,6 +6,10 @@ later binary.
 
 ## Unreleased
 
+- Pin pure-Sig ZPM `3907f70d` to discover macOS main/worker stack bounds and
+  keep recursion guards thread-local. Deep queries return SQLSTATE 54001 before
+  native stack exhaustion; the regression covers recovery, worker isolation and
+  tiny caller-provided stacks. Fresh full-matrix qualification is required.
 - Larger statements by default: `-Dsubqueries` 256 (was 32), `-Dctes` 64
   (was 16) and `-Dexpr-nodes` 32,768 (was 16,384). A statement binds to up
   to 256 query blocks and may be written in 512. With ZPM's smaller query

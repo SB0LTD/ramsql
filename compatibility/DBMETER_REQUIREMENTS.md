@@ -1,27 +1,30 @@
 # dbMeter requirement qualification
 
-The 30 November consolidation contains the runtime tested at RAMSQL `35df4dd1`
-and pure-Sig ZPM `aa904f94`. The dependency advances to `e9cd2290` by immutable
-archive and verified SHA256; that follow-up changes only CI and this wave's TDD
-record, with identical engine source. It combines the team's
+The 1 December candidate pins pure-Sig ZPM `3907f70d` by immutable archive and
+verified SHA256. It fixes macOS main/worker stack discovery and thread-local
+recursion guards after complete sharded qualification exposed an RB-01 crash.
+Windows and actual Linux 4 MiB Debug/ReleaseSafe safety executables each pass
+358 assertions and replay 63 records. Mandatory macOS Debug/ReleaseSafe stack
+tests, all 15 platform shards and fresh full product CI must qualify this fix.
+It combines the team's
 planner, narrow analytics, PK/read path, capacity and locking work with bounded
 PostgreSQL result streaming, strict complete-frame WAL recovery and explicit
 PG16/PG18 tooling profiles. Shared implementation stays in ZPM; server policy
 and independent integration qualification stay here.
 
-[Source CI 46465790931](https://github.com/SB0LTD/ramsql/actions/runs/46465790931)
-passes all four PG16/PG18 memory/durable lanes. Downloaded durable reports for
+[Source CI 46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147)
+and [release CI 46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075)
+pass the complete preceding candidate `5d415591`, including all four PG16/PG18
+memory/durable lanes. Downloaded durable reports for
 each major contain **50/50 stock tooling**, **10/10 large-object archives** and
 **13/13 file/permission** checks. They perform plain/custom archives in both
 directions, record a consistent binary hash within each lane, and contain no
-newer-server refusal. The unchanged strict inventory is green in
-[46465790154](https://github.com/SB0LTD/ramsql/actions/runs/46465790154).
-The full native source run hit its 75-minute Windows deadline after passing the
-main contracts and client/durability checks. The candidate retains every check
-with a 105-minute ceiling. All six exact hosted artifacts, COPY, SB0X/SB0K and
-exact Linux PG16/18 lanes passed in release run 46465790981, whose full native
-gates are incomplete (including GitHub macOS runner acquisition failure). Fresh
-complete source/release CI is still required; no failed job counts as a pass.
+newer-server refusal. All six exact hosted artifacts execute 19 integration
+programs; native source, COPY, SB0X/SB0K and exact Linux PG16/18 gates pass.
+The [29-asset prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46498718075.1)
+is published with the subsequently discovered macOS issue in its notes.
+These successes do not qualify the new dependency pin or imply full PostgreSQL
+parity. Earlier timeout/provider/test failures remain recorded as failures.
 
 [dbMeter campaign 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
 uses runtime-identical source `c929d974`: the follow-up only corrects duplicate
