@@ -53,9 +53,8 @@ class NewerServerRefused(Exception):
     pg_dump and pg_dumpall abort against any server whose major version is
     newer than their own, and an archive from a newer major does not restore
     into an older one (pg_restore cannot read its format; the script sets
-    parameters the older server lacks). RAMSQL reports PostgreSQL 18.7, so an
-    older reference's tools must refuse it exactly as they refuse PostgreSQL
-    18; the round trip itself runs against the matching reference.
+    parameters the older server lacks). Qualification selects the matching
+    explicit RAMSQL tooling profile; a refusal therefore fails that round trip.
     """
 
 
@@ -350,9 +349,7 @@ def main():
                 check(native)
             result[name] = {"passed": True}
         except NewerServerRefused as refusal:
-            # Everything before the outbound dump ran and passed; the round
-            # trip out of RAMSQL is qualified by the matching reference.
-            result[name] = {"passed": True, "newer_server_refused": str(refusal)}
+            result[name] = {"passed": False, "error": "Matching tooling profile failed: " + str(refusal)}
         except (AssertionError, RuntimeError, OSError, psycopg.Error, subprocess.SubprocessError) as error:
             result[name] = {"passed": False, "error": str(error)}
     passed = all(item["passed"] for item in result.values())

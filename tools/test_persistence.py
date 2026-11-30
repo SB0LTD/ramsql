@@ -617,10 +617,9 @@ def main():
         corrupt_backup = artifacts / f"corrupt-{offset}-backup.wal"
         offline_backup(binary, candidate, corrupt_backup, ("CorruptLogHeader", "CorruptLogRecord"))
         check(not corrupt_backup.exists(), "corrupt WAL backup was published")
-    # A garbled, zero-filled or bit-flipped FINAL record is a torn tail (RB-17),
-    # as PostgreSQL ends replay at its first invalid record: its flush never
-    # completed intact, so recovery drops it, keeps every earlier record and
-    # reports the repair. Zero bytes after the last record are dropped too.
+    # A complete final record may have been acknowledged before later damage.
+    # Fail closed on every complete-frame corruption; never infer that an
+    # acknowledged commit was an unfinished append merely from its position.
     tail = last_record_start(original)
     damaged_tails = {
         "flip-trailer": lambda data: data.__setitem__(len(data) - 1, data[-1] ^ 1),
@@ -633,15 +632,16 @@ def main():
         corrupt = bytearray(original)
         damage(corrupt)
         candidate.write_bytes(corrupt)
-        with DurableServer(binary, candidate) as server:
-            assert_database(server, expected[:-1])
-        check(candidate.read_bytes() == original[:tail], f"{name}: torn final record repair kept damaged bytes")
+        refuse(binary, candidate, ("CorruptLogHeader", "CorruptLogRecord"))
+        check(candidate.read_bytes() == corrupt, f"{name}: damaged acknowledged commit was rewritten")
+        destination = artifacts / f"corrupt-final-{name}-backup.wal"
+        offline_backup(binary, candidate, destination, ("CorruptLogHeader", "CorruptLogRecord"))
+        check(not destination.exists(), f"{name}: corrupt final record was published as a backup")
         cases += 1
     zero_tail = artifacts / "torn-zero-tail.wal"
     zero_tail.write_bytes(original + bytes(64))
-    with DurableServer(binary, zero_tail) as server:
-        assert_database(server, expected)
-    check(zero_tail.read_bytes() == original, "zero-filled tail was not dropped")
+    refuse(binary, zero_tail, ("CorruptLogHeader", "CorruptLogRecord"))
+    check(zero_tail.read_bytes() == original + bytes(64), "unproven zero-filled tail was rewritten")
     cases += 1
     # The server writes only kind-3 change records.
     check(set(record_kinds(original)) == {3}, "server wrote a non-kind-3 WAL record")

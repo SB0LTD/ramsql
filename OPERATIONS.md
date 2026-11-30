@@ -386,12 +386,13 @@ With the writer stopped:
 Backup acquires the writer lock, validates/replays the source and publishes a
 flushed whole-WAL copy; existing destinations are refused. Keep copies on
 separate storage and test restore. Do not edit/truncate a WAL to bypass errors.
-Recovery itself drops a damaged final record, as PostgreSQL ends replay at its
-first invalid record. That covers a short final record, and a final record
-whose checksum fails or that is zero-filled, provided no valid record follows
-it. The server logs `discarded a damaged final WAL record`. Damage followed by
-a valid record is mid-log corruption: startup and backup still fail with
-`CorruptLogHeader` or `CorruptLogRecord`, and the file is not modified.
+Recovery repairs a physically incomplete final append while preserving all
+complete committed frames. A complete frame with damaged checksums, headers or
+payload fails startup and backup with `CorruptLogHeader` or `CorruptLogRecord`,
+including the final frame; the WAL remains unchanged. A final frame may have
+been acknowledged before later corruption, so its position does not authorize
+discarding it. Unproven zero-filled tails also fail closed. ZPM's separate
+corrupt-tail salvage policy is not selected by the server.
 There is no online backup, pg_dump/pg_basebackup equivalence, replication or
 point-in-time recovery facility.
 

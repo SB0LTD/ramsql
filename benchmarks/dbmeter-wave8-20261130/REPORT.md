@@ -1,0 +1,61 @@
+# Consolidated SQL wave qualification
+
+Candidate source includes the team's planner, analytics and PK/read integration
+through ZPM `1dafda72`, plus pending streaming, typed PG16/18 tooling profiles,
+strict WAL corruption handling, temporary toast namespaces and CLI argument
+ownership. The immutable dependency is ZPM `aa904f943e8a28e33b6f50b441dd389b025d3429`
+(archive SHA256 `9b9b85fd4bab2e98e06463e65b8a4fef40e50ca12387af9f81a857bb95535500`).
+Reusable runtime code stays allocator-free Sig in ZPM; reactor policy, capacity
+selection and independent client qualification stay in RamSQL.
+
+## Verified locally on Sig 0.6.6
+
+- Debug and ReleaseSafe contracts pass: PostgreSQL 17,128 assertions, PK path
+  4,022, narrow scans 521,370, read diagnostics 159, temporary namespaces 721,
+  equivalent forms 551, decorrelation 475, bounded wire streams 7,198, core
+  streams 854 and existing stream integration 924. ReleaseSafe additionally
+  passes store 3,280 and WAL 11,019 assertions.
+- Linux runs PostgreSQL, streaming and temporary-namespace executables on a
+  **4 MiB stack in both Debug and ReleaseSafe**, with all assertions executed.
+- CLI checks pass. Real socket server checks pass 21 cases / 6,184 assertions.
+- Real libpq/raw-wire streaming passes with one and four workers: 10K rows,
+  a three-row result buffer, four-row workspace, text/binary results, stable
+  snapshots during writes, and stalled-peer cancel/timeout/disconnect cleanup.
+- PG16/PG18 profile presentation and prepared text/binary queries pass with
+  one/four workers, including TypeInfo in a read-only transaction.
+- Durability passes **90 cases / 3,150 assertions / five forced-crash cycles**,
+  including out-of-line values and complete final-frame corruption refusal.
+
+The first merged persistence test run failed because a newer fixture expected
+recovery to discard a damaged acknowledged final record. That report remains
+in the workspace. The server retains the required fail-closed policy; the
+expanded test now requires startup/backup refusal without changing source bytes.
+Physically incomplete final appends still repair at the existing cut points.
+
+The reactor's cached wait-set optimization excludes unfinished streaming
+responses. Fully flushed intermediate batches schedule further progress without
+waiting for a new frontend request. Lazy/eager blocks retain the same statement
+snapshot and cleanup rules. PostgreSQL archive harnesses select the requested
+major profile, and a newer-server refusal fails qualification instead of being
+counted as a completed round trip.
+
+## Required fresh CI
+
+Do not merge based on predecessor or diagnostic runs. Require the combined
+source/native OS matrix, real PG16/18 plain/custom archives in both directions,
+large objects, privileges, recovery, COPY, exact release artifacts and native
+SB0X/SB0K. Source 0.6.7 is consolidated in Sig; its release cycle follows the
+remaining merges. Repin the verified released SDK and requalify downstream use.
+
+dbMeter keeps all 119 original reviewer inputs, its legacy checks, six complete
+fetch-all datasets through 1M on all three engines, original size/capacity
+checks and real 1M/5M sales suites. All 16 timed cases retain three original
+duration trials, >=2x the faster reference median, separated trial ranges,
+p99 within 10% of either reference, zero errors and same-run provenance.
+RAMSQL's application read cache stays disabled; IRDB's vendor cache remains
+enabled and disclosed. The latest completed pre-wave campaign was still 7/16;
+selected-query diagnostics do not qualify this candidate or a README claim.
+
+General resumable filtered/sorted/joined/expression results, full PostgreSQL
+conformance and broader production qualification remain open. No unlimited
+resource or universal performance claim follows from this report.

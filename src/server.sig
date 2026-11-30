@@ -1231,6 +1231,7 @@ const Client = struct {
     /// unsent output, no lock wait, not closing, plaintext. Its wait set
     /// entry (read interest only) is what a full pass would build.
     fn settled(self: *const Client) bool {
+        if (self.protocol == .postgres and self.session.postgres.continuingResponse()) return false;
         return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and
             self.output_len == 0 and !self.blocked and !self.closing and self.transport == null;
     }
@@ -1345,9 +1346,9 @@ const Client = struct {
             }
         }
         const continuing_query = self.protocol == .postgres and self.session.postgres.continuingResponse();
-        const more_input = (frames == 32 or continuing_query) and self.input_len != 0;
+        const more_input = frames == 32 and self.input_len != 0;
         self.releaseIdlePages();
-        return !self.blocked and self.output_len == 0 and (more_input or self.queuedSimpleQuery());
+        return !self.blocked and self.output_len == 0 and (more_input or continuing_query or self.queuedSimpleQuery());
     }
 
     fn noteUsage(self: *Client) void {
