@@ -19,16 +19,142 @@ is still open.
   change `LISTEN` state, keep `WITH HOLD` cursors or use `SERIALIZABLE`, and
   `COMMIT` inside procedures, keep the synchronous flush. With one worker,
   every commit flushes synchronously. Linux uses `fdatasync`.
+- **Prepared reads.**
+  - **Retained PK plans.** A connection keeps the bound plans of its last
+    eight prepared primary-key lookups, so a client that cycles through
+    several of them (an ORM's statement set) stays on the fused read path
+    without parsing or binding. A plan is checked on every use and bound
+    again after any commit, a schema change, or a change of role or
+    `search_path`.
+  - **Describe.** Describe of a portal (or of a statement without
+    parameters) on the read lane copies the row description of the plan
+    the reactor bound for it. Its Execute and Sync, sent in the same write
+    (psycopg's shape for a statement's first executions), run on that same
+    plan, so one request parses and binds once.
+  - **Retained plan.** Each reactor's read context keeps the last plan it
+    bound. A request for the same text runs that plan again without parsing
+    or binding, as long as nothing has committed since, the snapshot is the
+    same, and the session values that binding reads are unchanged (role,
+    time zone, public schema visibility, row security, XML options).
+    Binding any other statement drops it. Primary-key plans and statements
+    over views are never retained. A client repeating `SELECT 1`, a small
+    scan or `COUNT(*)` parses once. Clocks are read when the plan runs, so a
+    reused plan still sees the statement's own `now()`.
+  - **Assertion.** `--reactor-stats` reports `prepares` and `plan_hits`.
+    `tools/test_statement_reuse.py` asserts the PK cycle, the Describe case
+    and the cheap statements, including that a commit binds again.
+    ZPM's `contract-sql-pk-path` asserts the same rules in-process.
 - **Readers under write load.** Autocommit reads run on the parallel read
   lane. Writers hold the exclusive lane only while executing, not while
-  flushing, so reads keep their throughput under durable write load. Reads
-  inside a transaction block still use the exclusive lane, because the block's
-  `BEGIN` and `COMMIT` do.
+  flushing, so reads keep their throughput under durable write load.
+- **Read-only transaction blocks.** `BEGIN` / `START TRANSACTION` at READ
+  UNCOMMITTED, READ COMMITTED or REPEATABLE READ (READ ONLY or not) opens a
+  lazy block without a transaction slot. Its reads run on the parallel read
+  lane with PostgreSQL's snapshot rules: READ COMMITTED takes a snapshot per
+  statement, and REPEATABLE READ takes the block's snapshot at its first
+  statement. The `COMMIT` or `ROLLBACK` of a block that has only read never
+  enters the exclusive lane either. psycopg's default mode and ORMs wrap every
+  read this way, and they now scale like autocommit.
+  - **Upgrade.** The block's first statement that needs a transaction gives
+    it a slot without changing what it has seen: ACCESS SHARE on every table
+    it read and the snapshot of its first statement. Such statements are
+    writes, locks, `FOR UPDATE`, sequences, DDL, `SAVEPOINT`, `SET`, `SHOW`,
+    `PREPARE TRANSACTION` and `COPY`.
+  - **Writers.** A writer entering the exclusive lane first gives a slot to
+    every lazy block that has read something. So DDL waits for those blocks'
+    ACCESS SHARE as in PostgreSQL, and a REPEATABLE READ snapshot keeps its
+    row versions. Such a block's later statements and its `COMMIT` then take
+    the exclusive lane, as before this change.
+  - **Stay on the exclusive lane.** A lazy block reads serialized while a
+    writer statement is in progress. The exclusive lane also keeps these
+    blocks: SERIALIZABLE blocks (their reads are tracked for serialization
+    failures), blocks under `transaction_timeout`, `LISTEN` sessions, roles
+    set by `SET ROLE`, `BEGIN` inside a multi-statement query, and blocks
+    begun by JDBC's pipelined `BEGIN`, which take their slot at their first
+    statement.
+  - **PK lookups.** A prepared PK lookup in a lazy block (pgjdbc's unnamed
+    Bind, Execute and Sync) takes the fused read that autocommit takes, at
+    the block's snapshot. The block keeps its unnamed portal, run to
+    completion, until the next Bind or the block's end, as in PostgreSQL.
+    That portal is bound only when a later message could observe it
+    (Execute, Describe, Parse, ...); the next lookup's Bind replaces it
+    unbound. A lazy `BEGIN` or `COMMIT` drops the unnamed statement and
+    portal as every simple Query does.
+  - **Embedders.** ZPM starts lazy blocks only for a store whose embedder
+    gives them their slots before a writer runs (`lazy_blocks_enabled`).
+    RAMSQL sets it for the standalone store; `--database-cluster`
+    databases keep slotted blocks.
+  - **Activity and limits.** pg_stat_activity shows lazy blocks with their
+    state, xact_start and last statement.
+    `idle_in_transaction_session_timeout` applies to them. If the
+    transaction slots are exhausted when a writer must give a lazy block its
+    slot, the block is aborted (25P02 until `ROLLBACK`).
+  - **Assertion.** `--reactor-stats` counts `exclusive` and `lazy` requests,
+    and `tools/test_lazy_blocks.py` asserts that read-only blocks never take
+    the exclusive lane.
 - **Long statements.** A long statement in the exclusive lane (a routine or `DO`
   loop, a large scan or sort) lets queued parallel reads run about once per
   millisecond. Other writers, statements inside written transaction blocks and
   new connections still wait for it: there is one exclusive execution lane.
   `statement_timeout` and cancel requests are enforced inside such loops.
+- **Reactor spin window.** After socket traffic, a parallel reactor keeps
+  probing its sockets with zero-timeout readiness tests for up to
+  `--reactor-spin-us` (default 200 microseconds) before it sleeps in the
+  socket wait. A client that sends its next request within the window finds
+  the reactor awake, so neither side pays a scheduler wakeup, timer re-arm or
+  cross-processor interrupt for it. Between empty probes the reactor yields
+  its time slice, so other runnable threads (for example a co-located client)
+  keep their processor. The window adapts per reactor: it halves whenever
+  traffic returns only after a sleep longer than the bound and doubles back,
+  up to the bound, when a sleep ends within it. Idle servers and sparse
+  traffic therefore sleep almost at once. The cost is processor time while a
+  connection is active: up to one busy processor per reactor whose clients
+  send within the window. `--reactor-spin-us 0` restores always-sleeping
+  reactors. The single-reactor server (`--workers 1`) always sleeps.
+  Why spinning and not another wait strategy: on GitHub's hosted 4-vCPU
+  runners, `tools/transport_floor.sig` (a zero-engine server with the same
+  JDBC client) measured spinning as the fastest strategy for one client on
+  every runner type (2.15x to 2.54x native PostgreSQL), and within 4% of the
+  best one (CPU-affine blocking on Xeon) for eight clients. io_uring with one
+  enter per request, speculative receives and affine pinning did not beat it
+  at one client. `--reactor-stats` prints each reactor's socket and request
+  counters (one JSON line on stderr when it becomes idle);
+  `tools/test_pk_path.py` uses them to keep a prepared primary-key request at
+  exactly one receive and one send.
+- **Response path.** A response is encoded once into the client's response
+  buffer and handed to the kernel in one send, in the same serve turn that
+  read its request. The buffer is sized for a full result, so a reply of
+  any size within `--result-rows` takes one send unless the socket's send
+  buffer is full; a partial send waits for writability.
+  - `--reactor-stats` counts the bytes the kernel accepted, partial sends,
+    responses, serve turns, and two sums: the wall time from a request's
+    arrival to its last byte in the kernel, and the time inside the
+    protocol session (parse, bind, execution, encoding).
+  - A prepared statement with one integer parameter that is not a primary
+    key lookup is remembered as such, so its requests parse and bind once,
+    not three times.
+  - `tools/test_response_path.py` pins a 1,000-row response (23 KB,
+    dbMeter's filter shape) at one send, one serve turn, and one parse and
+    bind per request.
+  - `tools/transport_floor.sig` answers dbMeter's filter and top-N cases with
+    canned rows, which measures the transport floor for multi-row results.
+- **Huge pages (Linux).** The store's backing region (and any other region
+  of 64 MiB or more whose budget charge covers it) starts on a 2 MiB
+  boundary and is advised `MADV_HUGEPAGE`, so under the usual distribution
+  THP mode (`/sys/kernel/mm/transparent_hugepage/enabled` = `madvise`) the
+  kernel backs it with 2 MiB pages without any privilege. Random point reads
+  over a multi-gigabyte store then take far fewer TLB misses: with dbMeter's
+  six size tables loaded (2.4 GiB, all of it backed by huge pages, resident
+  memory +1%), eight-client primary-key lookups on GitHub-hosted Xeon
+  runners used 10-17% less server user time per query. The alignment
+  slack is unmapped at once: the region keeps exactly its reserved length
+  and its resident memory never exceeds its budget charge, but each touched
+  2 MiB extent becomes resident as a whole. With THP `never` the advice does
+  nothing; with `defrag` = `madvise` a first touch may compact memory.
+  Lazily charged regions (client results, worker scratch) keep 4 KiB pages.
+  `--no-huge-pages` keeps the store on 4 KiB pages. Windows and macOS have no
+  unprivileged equivalent and are unchanged. `grep AnonHugePages
+  /proc/<pid>/smaps_rollup` shows how much of the store is backed.
 - **Pre-startup connections.** Connections that have not sent a startup packet
   wait in a bounded queue. A silent connection older than 50 ms is replaced
   when the queue is full. While nothing can be replaced, new connections wait in
@@ -36,10 +162,28 @@ is still open.
 - **Client memory admission.** Each client reserves address space for its worst
   result (`--result-rows`). Admission charges it only a bounded working set
   (64 result rows and 1 MiB of response; `--capabilities` reports
-  `admission_bytes_per_client`). Larger results use resident memory only while
-  they run. The machine sampler sees that memory, and new admission stops while
-  it is in use. The pages are returned once the response is sent and nothing
-  else holds the result storage.
+  `admission_bytes_per_client`).
+  - **While active.** A connection keeps the pages of its larger results
+    resident. Their bytes beyond the working set are charged to the
+    admission ledger as a surplus grant that grows with the connection's
+    largest result, and new admission sees them as used. If the ledger
+    cannot grant the surplus, the pages are returned right after the
+    response instead.
+  - **Once idle for 250 ms.** The pages beyond the working set go back to
+    the OS and the surplus is released. An idle connection then holds its
+    working set: 64 result rows and 1 MiB of response, plus its client
+    metadata.
+  - **Read workers.** A read worker's value scratch follows the same rule
+    when it builds out-of-line values beyond 1 MiB.
+  - **Why.** Returning the pages after every response made each large query
+    fault them back in: about 2 MB and 1.3 ms of kernel time per
+    1,000-row query.
+  - **Assertion.** `--reactor-stats` counts `pages_released` and
+    `surplus_charges`. `tools/test_page_faults.py` runs a PK lookup, a
+    1,000-row filter, a top-N and a join a few thousand times each on one
+    connection and asserts that the server takes no page faults per
+    request in steady state and releases no pages while the connection is
+    active.
 
 ### Monitoring and backend signals
 
@@ -48,8 +192,9 @@ is still open.
   database, role, application_name, client_addr and client_port (the
   loopback peer), backend_start, xact_start, query_start, state_change,
   state, lock waits and the running or last statement (up to 1 KiB, as
-  PostgreSQL's track_activity_query_size). Reads served
-  on the parallel read lane do not update query, query_start or state.
+  PostgreSQL's track_activity_query_size). Autocommit reads
+  served on the parallel read lane do not update query, query_start or state;
+  statements of transaction blocks do on either lane.
   pg_locks names the pid of each lock holder; pg_stat_database counts the
   database's sessions. MySQL and TDS clients are not listed.
 - **pg_cancel_backend(pid)** delivers a cancel like a CancelRequest: a
@@ -71,6 +216,19 @@ is still open.
   cancellation and `statement_timeout` after each step, so both stop it
   within about 10 ms; a sleeping statement holds the lane, as any
   statement does.
+- **Abandoned statements.** A statement whose client closes its connection
+  (no Terminate message) is canceled exactly as a CancelRequest would
+  cancel it, on the parallel read lane and on the exclusive lane alike:
+  an execution checkpoint peeks at the socket without consuming input. The
+  first peek comes after 10 ms of execution and later ones at most every
+  50 ms. The clock is read only every 32 execution polls, so a sleeping
+  statement (one poll per 10 ms step) notices within about a third of a
+  second. The session then
+  ends and rolls back its block. A client that sends Terminate before
+  closing (a fire-and-forget statement) is not abandoning its statement:
+  it runs to completion, as in PostgreSQL. Bytes the client pipelined
+  before closing are read first, so the close is only seen behind them.
+  `tools/test_abandoned.py` covers both lanes and the single reactor.
 - **Random values.** gen_random_uuid, uuidv7, pgcrypto's gen_random_bytes
   and gen_salt, and random()'s first seed read the operating system's
   CSPRNG (getrandom on Linux, BCryptGenRandom on Windows).

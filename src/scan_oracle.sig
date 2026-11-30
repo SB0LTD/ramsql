@@ -717,6 +717,64 @@ fn oracleJoin(comptime shape: JoinShape) void {
     }
 }
 
+const Floor = enum { presence, states, range };
+
+/// Per key (index 0..9, index 10 the absent entry): presence, the
+/// j_filtered predicate's state, the j_left_group group (0 = NULL).
+const floor_present = [11]u8{ 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0 };
+const floor_truth = [11]u8{ 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0 };
+const floor_group = [11]u8{ 1, 2, 3, 1, 2, 3, 1, 0, 3, 1, 0 };
+
+fn oracleJoinFloor(comptime shape: JoinShape, comptime floor: Floor, low: i64, span: u64) void {
+    const t = &db.tables[0];
+    const grp = Typed(u8).of(DB.scanColumn(t, 1));
+    const val = Typed(u32).of(DB.scanColumn(t, 2));
+    @memset(&join_sums, 0);
+    @memset(&join_counts, 0);
+    for (0..fact_rows) |slot| {
+        const g = grp.at(slot);
+        const index: usize = switch (floor) {
+            .range => blk: {
+                const offset: u64 = @bitCast(g -% low);
+                break :blk @intCast(if (offset < span) offset else span);
+            },
+            else => @intCast(g),
+        };
+        const v = val.at(slot);
+        switch (shape) {
+            .filtered => {
+                const hit: i64 = switch (floor) {
+                    .presence => floor_present[index] & @intFromBool(index > 5),
+                    else => floor_truth[index],
+                };
+                join_counts[0] += hit;
+                join_sums[0] += hit * v;
+            },
+            .left_group => {
+                const group: usize = switch (floor) {
+                    .presence => if (floor_present[index] == 0) 0 else @as(usize, @intCast(index % 3)) + 1,
+                    else => floor_group[index],
+                };
+                join_counts[group] += 1;
+                join_sums[group] += v;
+            },
+            .expr_group => unreachable,
+        }
+    }
+}
+
+fn joinFloors(comptime shape: JoinShape, name: []const u8) void {
+    const presence = timeOracle(oracleJoinFloor, .{ shape, Floor.presence, 0, 10 });
+    const states = timeOracle(oracleJoinFloor, .{ shape, Floor.states, 0, 10 });
+    const range = timeOracle(oracleJoinFloor, .{ shape, Floor.range, 0, 10 });
+    const per = struct {
+        fn row(ns: i64) u64 {
+            return @intCast(@divTrunc(@divTrunc(ns, @as(i64, @intCast(repeat))) * 1000, @as(i64, @intCast(fact_rows))));
+        }
+    };
+    print("{{\"floors\":\"{s}\",\"presence_ps_per_row\":{d},\"states_ps_per_row\":{d},\"range_ps_per_row\":{d}}}\n", .{ name, per.row(presence), per.row(states), per.row(range) });
+}
+
 fn joinShapes() !void {
     try exec("CREATE TABLE d_dim (id INT PRIMARY KEY, x INT NOT NULL, w INT NOT NULL)");
     try exec("INSERT INTO d_dim SELECT i, i % 3, i FROM generate_series(0, 9) i WHERE i <> 7");
@@ -744,6 +802,7 @@ fn joinShapes() !void {
                 },
                 .filtered => try same(integerOf(&result.rows[0].cells[0]) == join_counts[0] and integerOf(&result.rows[0].cells[1]) == join_sums[0]),
             }
+            if (case.shape != .expr_group) joinFloors(case.shape, case.name);
             const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
             const oracle_query: u64 = @intCast(@divTrunc(oracle, @as(i64, @intCast(repeat))));
             print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"executor_over_oracle_x100\":{d},\"vector_plans\":{d},\"vector_joins\":{d},\"vector_bytes_per_row_x100\":{d},\"vector_ops_per_block\":{d},\"checked\":true}}\n", .{
@@ -802,6 +861,41 @@ fn oracleSet(comptime shape: SetShape) void {
         },
     }
     set_answer = .{ count, sum };
+}
+
+/// Statements the pipeline declines, timed with it on (`fallback`).
+fn fallbackShapes() !void {
+    if (!want("fallback")) return;
+    const cases = [_]struct { name: []const u8, sql: []const u8 }{
+        .{ .name = "r_group_text", .sql = "SELECT name, COUNT(*) FROM t_1000000 GROUP BY name LIMIT 10" },
+        .{ .name = "r_order_text", .sql = "SELECT id FROM t_1000000 ORDER BY name LIMIT 10" },
+        .{ .name = "r_ilike", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name ILIKE 'ROW-1%'" },
+        .{ .name = "r_like_underscore", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name LIKE 'row-_1%'" },
+        .{ .name = "r_text_function", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE length(name) = 9" },
+        .{ .name = "r_numeric_sum", .sql = "SELECT SUM(val * 1.5) FROM t_1000000" },
+        .{ .name = "r_function_sum", .sql = "SELECT SUM(abs(val - 500000)) FROM t_1000000" },
+        .{ .name = "r_count_distinct_text", .sql = "SELECT COUNT(DISTINCT name) FROM t_1000000 WHERE id <= 50000" },
+        .{ .name = "r_in_set_raising", .sql = "SELECT SUM(val / (id - id + 1)) FROM t_1000000 WHERE val IN (SELECT v FROM i_keys)" },
+        .{ .name = "r_in_correlated", .sql = "SELECT COUNT(*) FROM t_1000000 t WHERE t.val IN (SELECT k.v FROM i_keys k WHERE k.id = t.grp)" },
+        .{ .name = "r_join_not_pk", .sql = "SELECT COUNT(*) FROM t_1000000 t JOIN d_dim d ON d.x = t.grp" },
+        .{ .name = "r_key_join_expr", .sql = "SELECT COUNT(*) FROM i_keys k JOIN t_1000000 t ON t.val = k.v + 1 WHERE k.id = 77" },
+        .{ .name = "r_window", .sql = "SELECT COUNT(*) FROM (SELECT val, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) AS n FROM t_1000000 WHERE id <= 50000) q WHERE n < 10" },
+    };
+    const saved = repeat;
+    repeat = @min(repeat, 3);
+    defer repeat = saved;
+    var bytes: usize = 0;
+    for (cases) |case| {
+        const ns = timeSql(case.sql, &bytes) catch |err| {
+            print("{{\"query\":\"{s}\",\"error\":\"{s}\"}}\n", .{ case.name, @errorName(err) });
+            continue;
+        };
+        const stats = db.workspace.query.stream_stats;
+        const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+        print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"vector_plans\":{d},\"fallback\":true}}\n", .{
+            case.name, fact_rows, per_query, per_query * 1000 / fact_rows, stats.vector_plans,
+        });
+    }
 }
 
 fn setShapes() !void {
@@ -1212,8 +1306,44 @@ fn timeSql(source: []const u8, bytes: *usize) !i64 {
     const began = sig.os.clockMonotonicNs();
     for (0..repeat) |_| db.execute(source, &result) catch |err| return err;
     const elapsed = sig.os.clockMonotonicNs() - began;
+    if (profiling) try profileSql(source);
     try exec(source);
     return @intCast(elapsed);
+}
+
+/// `profile` (fourth argument): the vector pipeline's cycles per row by
+/// operation for the statement just timed (time-stamp counter, x86-64),
+/// and the whole scan's, over `repeat` more runs.
+var profiling = false;
+
+fn profileSql(source: []const u8) !void {
+    // A ZPM without the hook: nothing to profile.
+    if (comptime @hasDecl(sql.vector_pipeline, "profile_cycles")) {
+        const vp = sql.vector_pipeline;
+        vp.profile_cycles = @splat(0);
+        vp.profile_block_cycles = 0;
+        vp.profile_blocks = 0;
+        vp.profile = true;
+        defer vp.profile = false;
+        for (0..repeat) |_| try exec(source);
+        const runs_rows: u64 = @as(u64, repeat) * fact_rows;
+        var out: [2048]u8 = undefined;
+        var at: usize = 0;
+        const head = sig.fmt.bufPrint(out[at..], "{{\"profile\":\"{s}\",\"scan_cycles_per_row_x100\":{d},\"ops\":{{", .{ source[0..@min(source.len, 60)], vp.profile_block_cycles * 100 / @max(runs_rows, 1) }) catch return;
+        at += head.len;
+        var first = true;
+        inline for (@typeInfo(vp.OpCode).@"enum".field_names, 0..) |name, index| {
+            const total = vp.profile_cycles[index];
+            if (total != 0) {
+                const piece = sig.fmt.bufPrint(out[at..], "{s}\"{s}\":{d}", .{ if (first) "" else ",", name, total * 100 / @max(runs_rows, 1) }) catch return;
+                at += piece.len;
+                first = false;
+            }
+        }
+        const tail = sig.fmt.bufPrint(out[at..], "}}}}\n", .{}) catch return;
+        at += tail.len;
+        write(out[0..at]);
+    }
 }
 
 fn timeOracle(comptime f: anytype, args: anytype) i64 {
@@ -1357,6 +1487,7 @@ fn filter() !void {
     try filterShapes();
     try joinShapes();
     try setShapes();
+    try fallbackShapes();
     try textShapes();
     if (want("s1000000_topn")) {
         const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
@@ -1495,6 +1626,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         @memcpy(only_buffer[0..n], text[0..n]);
         only = only_buffer[0..n];
     }
+    if (try args.next()) |text| profiling = std.mem.eql(u8, text, "profile");
     const facts: usize = if (full) 5_000_000 else 1_000_000;
     var budgets: [16]DB.TableBudget = @splat(.{ .rows = 1, .versions = 2 });
     budgets[0] = .{ .rows = facts + 64, .versions = facts + 65536, .integral_row_words = if (filtering) 0 else 6 };

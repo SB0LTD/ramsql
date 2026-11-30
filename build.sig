@@ -43,8 +43,8 @@ fn runBinary(ctx: *sig_build.Step_Context) sig_build.SigError!void {
 /// CAPACITY.md lists every one with its error and how to change it.
 const SqlOption = struct { name: []const u8, field: []const u8, help: []const u8, default: usize, min: usize, max: usize };
 const sql_options = [_]SqlOption{
-    .{ .name = "subqueries", .field = "subqueries", .help = "Query blocks per statement (subqueries, CTE bodies, 2 per UNION branch)", .default = 32, .min = 1, .max = 1024 },
-    .{ .name = "ctes", .field = "ctes", .help = "Common table expressions per statement", .default = 16, .min = 1, .max = 1024 },
+    .{ .name = "subqueries", .field = "subqueries", .help = "Query blocks per statement (the statement, each WITH query, derived table, set-operation branch and subquery; written in at most twice as many)", .default = 256, .min = 1, .max = 1024 },
+    .{ .name = "ctes", .field = "ctes", .help = "Common table expressions per statement", .default = 64, .min = 1, .max = 1024 },
     .{ .name = "expr-depth", .field = "expr_depth", .help = "Parser nesting depth", .default = 64, .min = 8, .max = 1024 },
     .{ .name = "schemas", .field = "schemas", .help = "User schemas (CREATE SCHEMA)", .default = 64, .min = 1, .max = 255 },
     .{ .name = "table-indexes", .field = "table_indexes", .help = "Secondary indexes per table (each binds index storage per table slot)", .default = 8, .min = 1, .max = 64 },
@@ -171,7 +171,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const result_rows = ctx.option(usize, "result-rows", "Maximum rows returned by one statement") orelse 8192;
     const row_locks = ctx.option(usize, "row-locks", "Shared row-lock entries (explicit FOR UPDATE/SHARE and foreign-key checks)") orelse 1024;
     const predicates = ctx.option(usize, "predicates", "Leaf predicates one compact-scan filter holds (WHERE takes any number; longer conditions use general evaluation)") orelse 8;
-    const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement (multi-row VALUES, IN lists)") orelse 16384;
+    const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement (multi-row VALUES, IN lists, the expressions of every query block)") orelse 32768;
     const relations = ctx.option(usize, "relations", "FROM items per query block") orelse 16;
     const text_bytes = ctx.option(usize, "text-bytes", "Bytes per text value") orelse 128;
     const transaction_bytes = ctx.option(usize, "transaction-bytes", "Minimum change-record encode and recovery buffer bytes (runtime --transaction-bytes)") orelse 1048576;
@@ -390,6 +390,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .source_path = "src/scan_oracle.sig", .output_name = "ramsql-scan-oracle",
         .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
         .imports = &.{ importEntry("sql", sql_path), importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("profile", profile_path), importEntry("postgres", pg_path) }, .compiler_path = "",
+    });
+    // The dbMeter cases' statements in process (src/kernel_guard.sig): two
+    // builds compared, counter for counter.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "src/kernel_guard.sig", .output_name = "ramsql-kernel-guard",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
+        .imports = &.{ importEntry("sql", sql_path), importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("profile", profile_path) }, .compiler_path = "",
     });
     _ = try ctx.addCompileStep(.{
         .source_path = "src/scan_bandwidth.sig", .output_name = "ramsql-scan-bandwidth",
