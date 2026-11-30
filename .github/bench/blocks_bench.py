@@ -110,6 +110,7 @@ def worker(port, mode, query, start, duration, seed, out):
     while time.time() < start:
         pass
     lat = []
+    cpu_start = time.process_time()
     pc = time.perf_counter
     end = pc() + duration
     i = 0
@@ -132,7 +133,8 @@ def worker(port, mode, query, start, duration, seed, out):
     if mode == "txn_long":
         c.run(commit)
     lat.sort()
-    out.put({"n": i, "p99_us": lat[min(len(lat) - 1, int(len(lat) * 0.99))] * 1e6 if lat else None})
+    cpu = time.process_time() - cpu_start
+    out.put({"n": i, "cpu_s": cpu, "p99_us": lat[min(len(lat) - 1, int(len(lat) * 0.99))] * 1e6 if lat else None})
 
 
 def cpu_ticks(pid):
@@ -159,6 +161,8 @@ def measure(port, mode, query, clients, duration, pid=None):
         p.join(30)
     n = sum(r["n"] for r in results)
     row = {"qps": round(n / duration), "p99_us": round(max(r["p99_us"] for r in results), 1)}
+    if n:
+        row["client_cpu_us"] = round(sum(r["cpu_s"] for r in results) * 1e6 / n, 2)
     if before and after and n:
         hz = os.sysconf("SC_CLK_TCK")
         row["server_user_us"] = round((after[0] - before[0]) / hz * 1e6 / n, 2)
@@ -257,7 +261,7 @@ def main():
                 lines.append(f"| {label} | {query} | {clients} | {med['auto']:,.0f} | {med['txn']:,.0f} ({med['txn'] / auto:.2f}) | "
                              f"{med['txn_pipe']:,.0f} ({med['txn_pipe'] / auto:.2f}) | {med['txn_long']:,.0f} ({med['txn_long'] / auto:.2f}) | "
                              f"{p99['auto']:.0f} / {p99['txn_pipe']:.0f} |")
-    lines += ["", "Server CPU per iteration, us (user / sys, median):", "",
+    lines += ["", "CPU per iteration, us (server user / server sys / clients, median):", "",
               "| engine | query | clients | auto | txn | txn_pipe | txn_long |", "|---|---|---|---|---|---|---|"]
     for label, _, _ in engines:
         for query in a.queries.split(","):
@@ -265,7 +269,7 @@ def main():
                 cells = []
                 for mode in ("auto", "txn", "txn_pipe", "txn_long"):
                     rs = [r for r in rows if r["engine"] == label and r["query"] == query and r["clients"] == clients and r["mode"] == mode and "server_user_us" in r]
-                    cells.append(f"{statistics.median(r['server_user_us'] for r in rs):.2f} / {statistics.median(r['server_sys_us'] for r in rs):.2f}" if rs else "-")
+                    cells.append(f"{statistics.median(r['server_user_us'] for r in rs):.2f} / {statistics.median(r['server_sys_us'] for r in rs):.2f} / {statistics.median(r.get('client_cpu_us', 0) for r in rs):.2f}" if rs else "-")
                 lines.append(f"| {label} | {query} | {clients} | " + " | ".join(cells) + " |")
     text = "\n".join(lines) + "\n"
     (out / "blocks.md").write_text(text)
