@@ -1,0 +1,95 @@
+name: Integration, reactor spin at PK with 8 clients (diagnostic)
+
+# Diagnostic branch only: never merged. One question: is the reactor spin
+# (--reactor-spin-us, default 200) what puts RAMSQL's p99 above PostgreSQL's
+# in s100000_pk with 8 clients on a 4-vCPU runner? The measured binary of
+# the candidate's table run (46380977177) serves the one case with spin 0, 50 and
+# 200, PostgreSQL 18.3 beside it, 3 trials of 5 s / 15 s / 60 s, engines
+# rotated per trial. Reported per setting: q/s, p99, CPU cores used by the
+# server and by the JDBC client, and context switches per query of both.
+on:
+  push:
+    branches: ['bench/integ-spin*']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DBMETER_REVISION: 630fbb13be21bd4bbdf7afe4b438ce771a8b3fc0
+  PG_IMAGE: postgres:18.3-bookworm@sha256:80630f83606d8db77d30b3851b16a9f78be2d0d4dda6f7b82a1fdca5ebe3acba
+  BINARY_RUN: '46380977177'
+
+jobs:
+  spin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2]
+    env:
+      BENCH_JOB: spin-${{ matrix.rep }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner identity
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Core'; uname -r; free -g | head -2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: The measured binary of run ${{ env.BINARY_RUN }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$BINARY_RUN" -R "$GITHUB_REPOSITORY" -n integ-binary -D "$RUNNER_TEMP/binary"
+          chmod +x "$RUNNER_TEMP/binary/ramsql"; cat "$RUNNER_TEMP/binary/provenance.txt"; sha256sum "$RUNNER_TEMP/binary/ramsql"
+      - name: Build the unchanged reviewer dbMeter
+        run: |
+          git clone -q https://github.com/benor1470/dbMeter "$RUNNER_TEMP/dbMeter"
+          cd "$RUNNER_TEMP/dbMeter" && git checkout -q "$DBMETER_REVISION"
+          mkdir -p drivers && { curl -fsSL --retry 4 --retry-delay 5 --retry-all-errors -o drivers/postgresql-42.7.4.jar https://jdbc.postgresql.org/download/postgresql-42.7.4.jar || curl -fsSL --retry 4 --retry-delay 10 --retry-all-errors -o drivers/postgresql-42.7.4.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar; }
+          echo "188976721ead8e8627eb6d8389d500dccc0c9bebd885268a3047180274a6031e  drivers/postgresql-42.7.4.jar" | sha256sum -c -
+          sh build.sh > /dev/null
+          docker pull -q "$PG_IMAGE"
+      - name: s100000_pk with 8 clients at spin 0, 50 and 200
+        run: |
+          export CANDIDATE_REVISION="$(grep '^ramsql ' "$RUNNER_TEMP/binary/provenance.txt" | cut -d' ' -f2)"
+          b="$RUNNER_TEMP/binary/ramsql"
+          python .github/bench/integ_ab.py --dbmeter "$RUNNER_TEMP/dbMeter" --suite size-scaling --part 100000 --cases s100000_pk/8 \
+            --engine "spin0=$b@--reactor-spin-us,0" --engine "spin50=$b@--reactor-spin-us,50" --engine "spin200=$b@--reactor-spin-us,200" \
+            --trials 3 --ramp 5s --warmup 15s --duration 60s --out "$RUNNER_TEMP/ab"
+      - name: Per setting
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP/ab/results.json" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, statistics, sys
+          d = json.load(open(sys.argv[1]))
+          print(f"### s100000_pk/8 on {d['cpu_model']} ({d['cpus']} CPUs)")
+          print('| engine | q/s per trial | median q/s | p99 us per trial | server cores | client cores | server switches per query (voluntary / involuntary) | client switches per query (voluntary / involuntary) | errors |')
+          print('|---|---|---:|---|---:|---:|---|---|---:|')
+          for label in ('spin0', 'spin50', 'spin200', 'postgres'):
+              rows = sorted((r for r in d['results'] if r['label'] == label), key=lambda r: r['trial'])
+              if not rows:
+                  continue
+              med = lambda key: statistics.median(r.get(key, 0) for r in rows)
+              rates = ' / '.join(format(r['qps'], ',.0f') for r in rows)
+              tails = ' / '.join(format(r['p99'], '.0f') for r in rows)
+              failed = sum(r['errors'] for r in rows)
+              print(f"| {label} | {rates} | {med('qps'):,.0f} | {tails} | "
+                    f"{med('S_cores'):.2f} | {med('C_cores'):.2f} | {med('S_voluntary_per_query'):.3f} / {med('S_involuntary_per_query'):.4f} | "
+                    f"{med('C_voluntary_per_query'):.3f} / {med('C_involuntary_per_query'):.4f} | {failed} |")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integ-spin-${{ matrix.rep }}
+          path: |
+            ${{ runner.temp }}/ab/
+            !${{ runner.temp }}/ab/work/fresh-*
+            !${{ runner.temp }}/ab/runs/**/*.csv
+          retention-days: 14

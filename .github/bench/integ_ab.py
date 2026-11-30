@@ -112,6 +112,26 @@ def pids_named(name):
     return out
 
 
+def switches(pids):
+    """Voluntary and involuntary context switches of every thread of the given processes."""
+    voluntary = involuntary = 0
+    for pid in pids:
+        try:
+            tasks = os.listdir(f'/proc/{pid}/task')
+        except OSError:
+            continue
+        for tid in tasks:
+            try:
+                for line in open(f'/proc/{pid}/task/{tid}/status'):
+                    if line.startswith('voluntary_ctxt_switches:'):
+                        voluntary += int(line.split()[1])
+                    elif line.startswith('nonvoluntary_ctxt_switches:'):
+                        involuntary += int(line.split()[1])
+            except OSError:
+                continue
+    return voluntary, involuntary
+
+
 def cpu_seconds(pids):
     """User and system CPU seconds, and minor plus major page faults, of every thread of the given processes."""
     user = system = faults = 0
@@ -165,6 +185,11 @@ class AB:
             self.cases = [(f's{a.part}_{kind}', clients) for kind in ('pk', 'filter', 'topn') for clients in (1, 8)]
         else:
             self.cases = [('mixed', 1), ('mixed', 8)]
+        if a.cases:
+            wanted = set(a.cases.split(','))
+            self.cases = [(case, clients) for case, clients in self.cases if f'{case}/{clients}' in wanted]
+            if not self.cases:
+                raise SystemExit(f'--cases {a.cases} names no case of this suite')
         self.pg_created = False
         self.data_files = []
         self.model = cpu_model()
@@ -324,10 +349,12 @@ class AB:
             except subprocess.TimeoutExpired:
                 pids = server_pids()
                 s0, c0, w0, e0 = cpu_seconds(pids), cpu_seconds([java.pid]), time.monotonic(), time.time()
+                sw0, cw0 = switches(pids), switches([java.pid])
                 try:
                     java.wait(max(.1, started + lead + span - margin - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     s1, c1, w1, e1 = cpu_seconds(pids), cpu_seconds([java.pid]), time.monotonic(), time.time()
+                    sw1, cw1 = switches(pids), switches([java.pid])
                     window = (s0, c0, w0, e0, s1, c1, w1, e1)
             code = java.wait(7200)
         j = json.loads((target / 'local.json').read_text())
@@ -348,7 +375,9 @@ class AB:
                      C_user=round((c1[0] - c0[0]) * 1e6 / n, 2), C_sys=round((c1[1] - c0[1]) * 1e6 / n, 2),
                      S_cores=round((s1[0] - s0[0] + s1[1] - s0[1]) / (w1 - w0), 2),
                      C_cores=round((c1[0] - c0[0] + c1[1] - c0[1]) / (w1 - w0), 2),
-                     S_faults=s1[2] - s0[2], S_faults_per_query=round((s1[2] - s0[2]) / n, 5))
+                     S_faults=s1[2] - s0[2], S_faults_per_query=round((s1[2] - s0[2]) / n, 5),
+                     S_voluntary_per_query=round((sw1[0] - sw0[0]) / n, 4), S_involuntary_per_query=round((sw1[1] - sw0[1]) / n, 4),
+                     C_voluntary_per_query=round((cw1[0] - cw0[0]) / n, 4), C_involuntary_per_query=round((cw1[1] - cw0[1]) / n, 4))
         if only or self.a.suite in QUERIES:
             r['queries'] = {k: dict(qps=s['count'] / secs, mean_us=s['latencyMicros']['sum'] / max(s['count'], 1),
                                     p99=percentile(s['latencyMicros'], 99)) for k, s in scenarios.items()}
@@ -444,6 +473,7 @@ if __name__ == '__main__':
     p.add_argument('--ramp', default='5s')
     p.add_argument('--warmup', default='15s')
     p.add_argument('--duration', default='60s')
+    p.add_argument('--cases', default='', help='comma-separated case/clients to run, e.g. s100000_pk/8 (default: all of the suite)')
     p.add_argument('--out', required=True)
     a = p.parse_args()
     if (a.suite == 'size-scaling') != (a.part != 0):
