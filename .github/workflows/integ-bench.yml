@@ -53,6 +53,12 @@ jobs:
             echo "sha256 $(sha256sum "$RUNNER_TEMP/binary/ramsql" | cut -d' ' -f1)"
           } | tee "$RUNNER_TEMP/binary/provenance.txt"
           "$RUNNER_TEMP/binary/ramsql" --capabilities | tee "$RUNNER_TEMP/binary/capabilities.json"
+      - name: Page churn of the measured binary (tools/test_page_faults.py)
+        continue-on-error: true
+        run: |
+          python -m pip install -q -r tools/requirements-test.txt
+          python tools/test_page_faults.py "$RUNNER_TEMP/binary/ramsql" | tee "$RUNNER_TEMP/binary/page-faults.json"
+          { echo '### Page faults per request, measured binary'; echo '```'; cat "$RUNNER_TEMP/binary/page-faults.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: integ-binary
@@ -71,8 +77,6 @@ jobs:
         # RAMSQL lane alone, built here with the same flags.
         include:
           - {engine: cand, revision: ''}
-          - {engine: base, revision: eb69062adbb5a3db1c0bb22a1f97ae746d3f5c68}
-          - {engine: pk-lookup, revision: 37c7822f0295653d25bf1e0cff54eb8bf085ea5b}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,7 +107,7 @@ jobs:
           lscpu | grep 'Model name'
           chmod +x "$RUNNER_TEMP/binary/ramsql"; cat "$RUNNER_TEMP/binary/provenance.txt"
           python -m pip install -q -r tools/requirements-test.txt
-          docker run -d --name cross-pg --network host -e POSTGRES_HOST_AUTH_METHOD=trust -e PGPORT=55620 "$PG_IMAGE" postgres -c port=55620 -c listen_addresses=127.0.0.1 > /dev/null
+          docker run -d --name cross-pg --network host -e POSTGRES_HOST_AUTH_METHOD=trust -e PGPORT=55620 "$PG_IMAGE" postgres -c port=55620 -c listen_addresses=127.0.0.1 -c work_mem=64MB > /dev/null
           rows=$(python -c "print(','.join(['210000','5100']+['1']*30))"); versions=$(python -c "print(','.join(['420000','10200']+['2']*30))")
           "$RUNNER_TEMP/binary/ramsql" --serve --memory --insecure-local --port 55630 --workers 4 --max-clients 12 --idle-ms 300000             --table-rows "$rows" --table-versions "$versions" --work-rows 65536 --result-rows 2048 > "$RUNNER_TEMP/cross-server.log" 2>&1 &
           for i in $(seq 1 300); do docker exec cross-pg pg_isready -h 127.0.0.1 -p 55620 -U postgres > /dev/null 2>&1 && break; sleep .2; done
@@ -180,6 +184,12 @@ jobs:
           export CANDIDATE_REVISION="$(grep '^ramsql ' "$RUNNER_TEMP/binary/provenance.txt" | cut -d' ' -f2)"
           python .github/bench/integ_ab.py --dbmeter "$RUNNER_TEMP/dbMeter" $args --engine "cand=$RUNNER_TEMP/binary/ramsql" \
             --trials 3 --ramp 5s --warmup 15s --duration 60s --out "$RUNNER_TEMP/ab"
+      - name: Page churn of the measured binary on this runner (tools/test_page_faults.py)
+        if: always() && steps.runner.outputs.run == 'true'
+        continue-on-error: true
+        run: |
+          python -m pip install -q -r tools/requirements-test.txt
+          python tools/test_page_faults.py "$RUNNER_TEMP/binary/ramsql" | tee "$RUNNER_TEMP/ab/page-faults.json"
       - uses: actions/upload-artifact@v4
         if: always() && steps.runner.outputs.run == 'true'
         with:

@@ -113,8 +113,8 @@ def pids_named(name):
 
 
 def cpu_seconds(pids):
-    """User and system CPU seconds of every thread of the given processes."""
-    user = system = 0
+    """User and system CPU seconds, and minor plus major page faults, of every thread of the given processes."""
+    user = system = faults = 0
     for pid in pids:
         try:
             tasks = os.listdir(f'/proc/{pid}/task')
@@ -127,7 +127,8 @@ def cpu_seconds(pids):
                 continue
             user += int(fields[11])
             system += int(fields[12])
-    return user / TCK, system / TCK
+            faults += int(fields[7]) + int(fields[9])
+    return user / TCK, system / TCK, faults
 
 
 def cpu_model():
@@ -346,7 +347,8 @@ class AB:
                      S_user=round((s1[0] - s0[0]) * 1e6 / n, 2), S_sys=round((s1[1] - s0[1]) * 1e6 / n, 2),
                      C_user=round((c1[0] - c0[0]) * 1e6 / n, 2), C_sys=round((c1[1] - c0[1]) * 1e6 / n, 2),
                      S_cores=round((s1[0] - s0[0] + s1[1] - s0[1]) / (w1 - w0), 2),
-                     C_cores=round((c1[0] - c0[0] + c1[1] - c0[1]) / (w1 - w0), 2))
+                     C_cores=round((c1[0] - c0[0] + c1[1] - c0[1]) / (w1 - w0), 2),
+                     S_faults=s1[2] - s0[2], S_faults_per_query=round((s1[2] - s0[2]) / n, 5))
         if only or self.a.suite in QUERIES:
             r['queries'] = {k: dict(qps=s['count'] / secs, mean_us=s['latencyMicros']['sum'] / max(s['count'], 1),
                                     p99=percentile(s['latencyMicros'], 99)) for k, s in scenarios.items()}
@@ -397,8 +399,8 @@ class AB:
     def report(self, results, labels):
         scope = self.a.suite + (f' {self.a.part}' if self.a.suite == 'size-scaling' else '')
         lines = [f'### {scope} on {self.model} ({self.cpus} CPUs), {self.a.trials} trials {self.a.ramp}/{self.a.warmup}/{self.a.duration}', '',
-                 '| case | engine | median q/s | min | max | p50 us | p99 us | errors | server CPU us/q (user/sys) | client CPU us/q (user/sys) | vs PG | min > PG max | p99 <= 1.1x PG |',
-                 '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+                 '| case | engine | median q/s | min | max | p50 us | p99 us | errors | server CPU us/q (user/sys) | client CPU us/q (user/sys) | server page faults/q | vs PG | min > PG max | p99 <= 1.1x PG |',
+                 '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
         timed = [f'{c}/{n}' for c, n in self.cases]
         for case in timed:
             rows = {label: [r for r in results if r['case'] == case and r['label'] == label] for label in labels}
@@ -415,7 +417,7 @@ class AB:
                     gate = [f'{statistics.median(q) / statistics.median(pq):.2f}x', 'yes' if min(q) > max(pq) else 'NO',
                             'yes' if med('p99') <= 1.1 * statistics.median(r['p99'] for r in pg) else 'NO']
                 lines.append(f"| {case} | {label} | {statistics.median(q):,.1f} | {min(q):,.1f} | {max(q):,.1f} | {med('p50'):,.0f} | {med('p99'):,.0f} | "
-                             f"{sum(r['errors'] for r in rs)} | {med('S_user'):.1f}/{med('S_sys'):.1f} | {med('C_user'):.1f}/{med('C_sys'):.1f} | "
+                             f"{sum(r['errors'] for r in rs)} | {med('S_user'):.1f}/{med('S_sys'):.1f} | {med('C_user'):.1f}/{med('C_sys'):.1f} | {med('S_faults_per_query'):.4f} | "
                              + ' | '.join(gate) + ' |')
         single = [r for r in results if r['case'] not in timed]
         if single:
