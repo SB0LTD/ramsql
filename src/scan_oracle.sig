@@ -1,0 +1,827 @@
+//! Oracle kernels for the analytics cases (docs/ANALYTICS_PROOF.md).
+//!
+//! Loads the reviewer's star schema (sales-agg-subset: 1,000,000 facts, or
+//! sales-agg: 5,000,000) or the size-scaling 1M table with the reviewer's
+//! generator formulas, then for every dbMeter query:
+//! - runs the SQL through the executor on one thread (no lanes) and times it;
+//! - runs a hand-written loop over the same committed narrow columns, with no
+//!   SQL machinery, and times it;
+//! - checks that both produce the same answer;
+//! - reports ns/row and scan bytes/row of each, and the ratio.
+//! Usage: ramsql-scan-oracle subset|full|filter [repeat]. Memory: OS pages.
+const std = @import("std");
+const sql = @import("sql");
+const sig = @import("sig");
+const pages = @import("page_region");
+const pg = @import("postgres");
+const p = @import("profile");
+
+const DB = sql.Database(.{
+    .external_storage = true, .external_workspace = true, .external_results = true,
+    .split_external_versions = true, .integral_external_versions = p.integral_version_banks,
+    .tables = 16, .columns = p.columns, .rows_per_table = 2, .text_bytes = p.text_bytes,
+    .expr_nodes = p.expr_nodes, .result_rows = 4096, .work_rows = 65536, .tx_writes = 16384,
+    .summary_groups = p.summary_groups, .compact_integral_scans = true, .block_presence_filters = true,
+    .factorized_aggregates = true, .typed_grouped_aggregates = true, .dimension_group_ids = true,
+    .dimension_distinct_groups = true, .relations = p.relations, .predicates = p.predicates,
+    .projection_columns = p.projection_columns, .nulls_first_ascending = false, .integer_bits = 32, .name_bytes = 63,
+});
+
+var db: DB = .{};
+var result: DB.Result = .{};
+var line: [1024]u8 = undefined;
+
+fn write(text: []const u8) void {
+    sig.io.File.stdout().writeStreamingAll(.{}, text) catch {};
+}
+fn print(comptime format: []const u8, args: anytype) void {
+    write(sig.fmt.bufPrint(&line, format, args) catch return);
+}
+
+fn exec(source: []const u8) !void {
+    db.workspace.query.read_stats = .{};
+    db.workspace.query.stream_stats = .{};
+    db.execute(source, &result) catch |err| {
+        print("execution {s}: {s}\n", .{ @errorName(err), source });
+        return err;
+    };
+}
+
+fn integerOf(cell: *const DB.Cell) i128 {
+    return switch (cell.*) {
+        .integer => |value| value,
+        .numeric => |value| blk: {
+            const magnitude: i128 = @intCast(value.coef());
+            break :blk if (value.negative) -magnitude else magnitude;
+        },
+        else => -0x7fffffffffffffffffffffffffffffff,
+    };
+}
+/// A NUMERIC with `scale` digits after the point, as an integer of 10^-scale units.
+fn scaledOf(cell: *const DB.Cell, scale: u16) ?i128 {
+    if (cell.* != .numeric or cell.numeric.dscale != scale) return null;
+    return integerOf(cell);
+}
+fn textOf(cell: *const DB.Cell) ?[]const u8 {
+    return switch (cell.*) {
+        .text => |*value| value.slice(),
+        else => null,
+    };
+}
+fn same(ok: bool) !void {
+    if (!ok) return error.OracleMismatch;
+}
+
+// ---- the reviewer's generator -----------------------------------------------
+
+var fact_rows: usize = 0;
+var customer_count: usize = 50000;
+
+fn hash(i: u64, factor: u64) u64 {
+    return i * factor % 2147483647;
+}
+const regions = [_][]const u8{ "North", "South", "East", "West", "Central" };
+const segments = [_][]const u8{ "Consumer", "Corporate", "Home Office", "Small Business" };
+const region_order = [_]usize{ 5, 3, 1, 2, 4 }; // Central, East, North, South, West
+
+fn load(full: bool) !void {
+    fact_rows = if (full) 5_000_000 else 1_000_000;
+    try exec("CREATE TABLE sales(id BIGINT PRIMARY KEY,product_id INT NOT NULL,store_id INT NOT NULL,customer_id INT NOT NULL,sale_date DATE NOT NULL,quantity INT NOT NULL,discount_pct INT NOT NULL,amount_cents BIGINT NOT NULL)");
+    try exec("CREATE TABLE regions(id INT PRIMARY KEY,name TEXT NOT NULL)");
+    try exec("CREATE TABLE stores(id INT PRIMARY KEY,region_id INT NOT NULL,name TEXT NOT NULL)");
+    try exec("CREATE TABLE categories(id INT PRIMARY KEY,name TEXT NOT NULL)");
+    try exec("CREATE TABLE products(id INT PRIMARY KEY,category_id INT NOT NULL,unit_price_cents INT NOT NULL)");
+    try exec("CREATE TABLE customers(id INT PRIMARY KEY,segment TEXT NOT NULL)");
+    try exec("INSERT INTO regions VALUES (1,'North'),(2,'South'),(3,'East'),(4,'West'),(5,'Central')");
+    try exec("INSERT INTO stores SELECT s, s % 5 + 1, 'Store ' || s FROM generate_series(1, 200) s");
+    try exec("INSERT INTO categories SELECT c, 'Category ' || lpad(c::text, 2, '0') FROM generate_series(1, 20) c");
+    try exec("INSERT INTO products SELECT p, p % 20 + 1, 100 + (p * 7919) % 10000 FROM generate_series(1, 1000) p");
+    var text: [1024]u8 = undefined;
+    var low: usize = 1;
+    while (low <= customer_count) : (low += 10000) try exec(try sig.fmt.bufPrint(&text,
+        "INSERT INTO customers SELECT c, CASE c % 4 WHEN 0 THEN 'Consumer' WHEN 1 THEN 'Corporate' WHEN 2 THEN 'Home Office' ELSE 'Small Business' END FROM generate_series({d}, {d}) c", .{ low, low + 9999 }));
+    low = 1;
+    while (low <= fact_rows) : (low += 10000) try exec(try sig.fmt.bufPrint(&text,
+        "INSERT INTO sales SELECT i, (i * 1103515245) % 2147483647 % 1000 + 1, (i * 950706376) % 2147483647 % 200 + 1, " ++
+        "(i * 742938285) % 2147483647 % 50000 + 1, DATE '2025-01-01' + ((i * 1583458089) % 2147483647 % 730)::int, " ++
+        "(i * 1226874159) % 2147483647 % 7 + 1, (i * 630360016) % 2147483647 % 4 * 5, " ++
+        "((i * 1226874159) % 2147483647 % 7 + 1) * (100 + (((i * 1103515245) % 2147483647 % 1000 + 1) * 7919) % 10000) * (100 - (i * 630360016) % 2147483647 % 4 * 5) / 100 " ++
+        "FROM generate_series({d}::bigint, {d}) i", .{ low, @min(low + 9999, fact_rows) }));
+}
+
+fn loadFilter() !void {
+    fact_rows = 1_000_000;
+    try exec("CREATE TABLE t_1000000 (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, name TEXT NOT NULL)");
+    var text: [512]u8 = undefined;
+    var low: usize = 1;
+    while (low <= fact_rows) : (low += 10000) try exec(try sig.fmt.bufPrint(&text,
+        "INSERT INTO t_1000000 SELECT i, i % 10, (i::bigint * 7919) % 1000003, 'row-' || i FROM generate_series({d}, {d}) i", .{ low, @min(low + 9999, fact_rows) }));
+}
+
+// ---- narrow columns ----------------------------------------------------------
+
+const Sales = struct {
+    const product = 1;
+    const store = 2;
+    const customer = 3;
+    const day = 4;
+    const quantity = 5;
+    const discount = 6;
+    const amount = 7;
+};
+fn sales() *const @TypeOf(db.tables[0]) {
+    return &db.tables[0];
+}
+fn column(index: usize) DB.ScanColumn {
+    return DB.scanColumn(sales(), index);
+}
+fn width(index: usize) usize {
+    return sales().scan_codec[index].width;
+}
+
+/// Width-typed view of a narrow column: the oracle reads the stored bytes
+/// directly (offset + base), never through a decode buffer.
+fn Typed(comptime T: type) type {
+    return struct {
+        items: [*]const T,
+        base: i64,
+        fn of(view: DB.ScanColumn) @This() {
+            std.debug.assert(view.width == @sizeOf(T));
+            return .{ .items = @ptrCast(@alignCast(view.bytes)), .base = view.base };
+        }
+        inline fn at(self: @This(), slot: usize) i64 {
+            return self.base +% @as(i64, if (T == i64) self.items[slot] else @intCast(self.items[slot]));
+        }
+    };
+}
+fn TypeOf(comptime bytes: usize) type {
+    return switch (bytes) {
+        1 => u8,
+        2 => u16,
+        4 => u32,
+        else => i64,
+    };
+}
+
+/// Every fact slot is live in these freshly loaded tables.
+fn dense() bool {
+    return sales().summary.rows == @as(i64, @intCast(sales().scan_high));
+}
+
+// ---- dimension lookups from the dimensions' projections ----------------------
+
+var region_of: [201]u8 = undefined;
+var category_of: [1001]u8 = undefined;
+var segment_of: [50001]u8 = undefined;
+
+fn dimensions() void {
+    for (0..db.tables[2].scan_high) |slot| region_of[@intCast(DB.scanValue(&db.tables[2], 0, slot))] = @intCast(DB.scanValue(&db.tables[2], 1, slot));
+    for (0..db.tables[4].scan_high) |slot| category_of[@intCast(DB.scanValue(&db.tables[4], 0, slot))] = @intCast(DB.scanValue(&db.tables[4], 1, slot));
+    const codes = DB.textCodes(&db.tables[5], 1).?;
+    for (0..db.tables[5].scan_high) |slot| {
+        const name = codes.text(codes.codes[slot]);
+        const index: u8 = for (segments, 0..) |segment, i| {
+            if (std.mem.eql(u8, segment, name)) break @intCast(i);
+        } else unreachable;
+        segment_of[@intCast(DB.scanValue(&db.tables[5], 0, slot))] = index;
+    }
+}
+
+/// Calendar month (0 = 2025-01) of day offset `day` from 2025-01-01.
+fn monthOf(day: usize) usize {
+    const lengths = [_]u16{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    var left = day;
+    var month: usize = 0;
+    while (left >= lengths[month % 12]) : (month += 1) left -= lengths[month % 12];
+    return month;
+}
+var month_of_day: [730]u8 = undefined;
+
+// ---- oracles -----------------------------------------------------------------
+
+const Totals = struct {
+    rows: [64]i64 = @splat(0),
+    a: [64]i128 = @splat(0),
+    b: [64]i128 = @splat(0),
+};
+var totals: Totals = .{};
+var big_rows: [50001]i64 = undefined;
+var big_totals: [50001]i128 = undefined;
+var seen: [21][50001 / 64 + 1]u64 = undefined;
+
+fn oracleRegion(comptime S: usize, comptime Q: usize, comptime A: usize) void {
+    totals = .{};
+    const store = Typed(TypeOf(S)).of(column(Sales.store));
+    const quantity = Typed(TypeOf(Q)).of(column(Sales.quantity));
+    const amount = Typed(TypeOf(A)).of(column(Sales.amount));
+    for (0..fact_rows) |slot| {
+        const region = region_of[@intCast(store.at(slot))];
+        totals.rows[region] += 1;
+        totals.a[region] += quantity.at(slot);
+        totals.b[region] += amount.at(slot);
+    }
+}
+
+fn oracleRegionMonth(comptime S: usize, comptime D: usize, comptime Q: usize, comptime A: usize, day_base: i64) void {
+    totals = .{};
+    const store = Typed(TypeOf(S)).of(column(Sales.store));
+    const day = Typed(TypeOf(D)).of(column(Sales.day));
+    const quantity = Typed(TypeOf(Q)).of(column(Sales.quantity));
+    const amount = Typed(TypeOf(A)).of(column(Sales.amount));
+    for (0..fact_rows) |slot| {
+        const group = @as(usize, region_of[@intCast(store.at(slot))]) * 24 + month_of_day[@intCast(day.at(slot) - day_base)];
+        grid_rows[group] += 1;
+        grid_a[group] += quantity.at(slot);
+        grid_b[group] += amount.at(slot);
+    }
+}
+var grid_rows: [6 * 24]i64 = undefined;
+var grid_a: [6 * 24]i128 = undefined;
+var grid_b: [6 * 24]i128 = undefined;
+
+fn oracleCategory(comptime P: usize, comptime C: usize, comptime A: usize) void {
+    totals = .{};
+    for (&seen) |*bits| @memset(bits, 0);
+    const product = Typed(TypeOf(P)).of(column(Sales.product));
+    const customer = Typed(TypeOf(C)).of(column(Sales.customer));
+    const amount = Typed(TypeOf(A)).of(column(Sales.amount));
+    for (0..fact_rows) |slot| {
+        const category = category_of[@intCast(product.at(slot))];
+        const who: usize = @intCast(customer.at(slot));
+        totals.rows[category] += 1;
+        totals.b[category] += amount.at(slot);
+        seen[category][who / 64] |= @as(u64, 1) << @intCast(who % 64);
+    }
+}
+
+fn oracleProducts(comptime P: usize, comptime Q: usize, comptime A: usize) void {
+    @memset(big_rows[0..1001], 0);
+    @memset(big_totals[0..1001], 0);
+    @memset(product_units[0..1001], 0);
+    const product = Typed(TypeOf(P)).of(column(Sales.product));
+    const quantity = Typed(TypeOf(Q)).of(column(Sales.quantity));
+    const amount = Typed(TypeOf(A)).of(column(Sales.amount));
+    for (0..fact_rows) |slot| {
+        const key: usize = @intCast(product.at(slot));
+        product_units[key] += quantity.at(slot);
+        big_totals[key] += amount.at(slot);
+    }
+}
+var product_units: [1001]i128 = undefined;
+
+fn oracleSegment(comptime C: usize, comptime D: usize, comptime A: usize) void {
+    totals = .{};
+    const customer = Typed(TypeOf(C)).of(column(Sales.customer));
+    const discount = Typed(TypeOf(D)).of(column(Sales.discount));
+    const amount = Typed(TypeOf(A)).of(column(Sales.amount));
+    for (0..fact_rows) |slot| {
+        const group = @as(usize, segment_of[@intCast(customer.at(slot))]) * 4 + @as(usize, @intCast(@divTrunc(discount.at(slot), 5)));
+        totals.rows[group] += 1;
+        totals.b[group] += amount.at(slot);
+    }
+}
+
+fn oracleCustomers(comptime C: usize, comptime A: usize) void {
+    @memset(&big_rows, 0);
+    @memset(&big_totals, 0);
+    const customer = Typed(TypeOf(C)).of(column(Sales.customer));
+    const amount = Typed(TypeOf(A)).of(column(Sales.amount));
+    for (0..fact_rows) |slot| {
+        const key: usize = @intCast(customer.at(slot));
+        big_rows[key] += 1;
+        big_totals[key] += amount.at(slot);
+    }
+}
+
+fn oracleStore(comptime S: usize, comptime D: usize, comptime P: usize, comptime Q: usize, comptime A: usize, store_id: i64, first: i64, last: i64) void {
+    totals = .{};
+    const store = Typed(TypeOf(S)).of(column(Sales.store));
+    const day = Typed(TypeOf(D)).of(column(Sales.day));
+    const product = Typed(TypeOf(P)).of(column(Sales.product));
+    const quantity = Typed(TypeOf(Q)).of(column(Sales.quantity));
+    const amount = Typed(TypeOf(A)).of(column(Sales.amount));
+    for (0..fact_rows) |slot| {
+        if (store.at(slot) != store_id) continue;
+        const d = day.at(slot);
+        if (d < first or d > last) continue;
+        const category = category_of[@intCast(product.at(slot))];
+        totals.rows[category] += 1;
+        totals.a[category] += quantity.at(slot);
+        totals.b[category] += amount.at(slot);
+    }
+}
+
+var filter_hits: [4096]u32 = undefined;
+var filter_count: usize = 0;
+fn oracleFilter(comptime G: usize, comptime V: usize, group: i64, floor: i64) void {
+    const t = &db.tables[0];
+    const grp = Typed(TypeOf(G)).of(DB.scanColumn(t, 1));
+    const val = Typed(TypeOf(V)).of(DB.scanColumn(t, 2));
+    filter_count = 0;
+    for (0..fact_rows) |slot| {
+        if (val.at(slot) <= floor or grp.at(slot) != group) continue;
+        filter_hits[filter_count] = @intCast(slot);
+        filter_count += 1;
+    }
+}
+
+/// ORDER BY val DESC LIMIT 10, ties by slot: a sorted array of the best ten
+/// (value, slot), entered only by a value strictly above the tenth.
+var top_values: [10]i64 = undefined;
+var top_slots: [10]u32 = undefined;
+var top_count: usize = 0;
+fn oracleTopN(comptime V: usize) void {
+    const t = &db.tables[0];
+    const val = Typed(TypeOf(V)).of(DB.scanColumn(t, 2));
+    top_count = 0;
+    for (0..fact_rows) |slot| {
+        const value = val.at(slot);
+        if (top_count == 10 and value <= top_values[9]) continue;
+        var at: usize = if (top_count < 10) top_count else 9;
+        while (at > 0 and top_values[at - 1] < value) : (at -= 1) {
+            top_values[at] = top_values[at - 1];
+            top_slots[at] = top_slots[at - 1];
+        }
+        top_values[at] = value;
+        top_slots[at] = @intCast(slot);
+        if (top_count < 10) top_count += 1;
+    }
+}
+
+// ---- checks of the SQL answers -------------------------------------------------
+
+fn checkRegion() !void {
+    try same(result.row_count == 5);
+    for (region_order, 0..) |region, row| {
+        const cells = result.rows[row].cells;
+        try same(std.mem.eql(u8, textOf(&cells[0]).?, regions[region - 1]));
+        try same(integerOf(&cells[1]) == totals.rows[region] and integerOf(&cells[2]) == totals.a[region] and integerOf(&cells[3]) == totals.b[region]);
+    }
+}
+
+fn checkRegionMonth() !void {
+    var row: usize = 0;
+    for (region_order) |region| for (0..24) |month| {
+        const group = region * 24 + month;
+        if (grid_rows[group] == 0) continue;
+        const cells = result.rows[row].cells;
+        var name: [7]u8 = "2025-01".*;
+        name[3] = @intCast('5' + month / 12);
+        name[5] = @intCast('0' + (month % 12 + 1) / 10);
+        name[6] = @intCast('0' + (month % 12 + 1) % 10);
+        const expected: []const u8 = &name;
+        try same(std.mem.eql(u8, textOf(&cells[0]).?, regions[region - 1]) and std.mem.eql(u8, textOf(&cells[1]).?, expected));
+        try same(integerOf(&cells[2]) == grid_rows[group] and integerOf(&cells[3]) == grid_a[group] and integerOf(&cells[4]) == grid_b[group]);
+        row += 1;
+    };
+    try same(result.row_count == row);
+}
+
+fn checkCategory(rank: bool) !void {
+    try same(result.row_count == 20);
+    for (0..20) |row| {
+        const category = row + 1;
+        var distinct: i64 = 0;
+        for (seen[category]) |word| distinct += @popCount(word);
+        const cells = result.rows[row].cells;
+        try same(integerOf(&cells[1]) == totals.rows[category] and integerOf(&cells[2]) == distinct and integerOf(&cells[3]) == totals.b[category]);
+        if (rank) {
+            var position: i64 = 1;
+            for (1..21) |other| position += @intFromBool(totals.b[other] > totals.b[category]);
+            try same(integerOf(&cells[4]) == position);
+        }
+    }
+}
+
+fn checkProducts(share: bool) !void {
+    try same(result.row_count == 10);
+    var grand: i128 = 0;
+    for (big_totals[1..1001]) |value| grand += value;
+    var previous: i128 = std.math.maxInt(i128);
+    var previous_key: usize = 0;
+    for (result.rows[0..10]) |row| {
+        const key: usize = @intCast(integerOf(&row.cells[0]));
+        try same(integerOf(&row.cells[1]) == product_units[key] and integerOf(&row.cells[2]) == big_totals[key]);
+        try same(big_totals[key] < previous or (big_totals[key] == previous and key > previous_key));
+        if (share) {
+            // ROUND(100.0 * revenue / total, 4), half away from zero.
+            const expected = @divFloor(big_totals[key] * 2_000_000 + grand, 2 * grand);
+            try same(scaledOf(&row.cells[3], 4) == expected);
+        }
+        previous = big_totals[key];
+        previous_key = key;
+    }
+    var better: usize = 0;
+    for (1..1001) |key| better += @intFromBool(big_totals[key] > previous or (big_totals[key] == previous and key <= previous_key));
+    try same(better == 10);
+}
+
+fn checkSegment(rollup: bool) !void {
+    var row: usize = 0;
+    var grand_rows: i64 = 0;
+    var grand_total: i128 = 0;
+    for (0..4) |segment| {
+        var segment_rows: i64 = 0;
+        var segment_total: i128 = 0;
+        for (0..4) |band| {
+            const group = segment * 4 + band;
+            const cells = result.rows[row].cells;
+            try same(std.mem.eql(u8, textOf(&cells[0]).?, segments[segment]) and integerOf(&cells[1]) == @as(i128, @intCast(band * 5)));
+            try same(integerOf(&cells[2]) == totals.rows[group] and integerOf(&cells[3]) == totals.b[group]);
+            if (rollup) try same(scaledOf(&cells[4], 2) == @divFloor(totals.b[group] * 200 + totals.rows[group], 2 * totals.rows[group]));
+            segment_rows += totals.rows[group];
+            segment_total += totals.b[group];
+            row += 1;
+        }
+        if (rollup) {
+            const cells = result.rows[row].cells;
+            try same(cells[1] == .null_value and integerOf(&cells[2]) == segment_rows and integerOf(&cells[3]) == segment_total);
+            row += 1;
+        }
+        grand_rows += segment_rows;
+        grand_total += segment_total;
+    }
+    if (rollup) {
+        const cells = result.rows[row].cells;
+        try same(cells[0] == .null_value and cells[1] == .null_value and integerOf(&cells[2]) == grand_rows and integerOf(&cells[3]) == grand_total);
+        row += 1;
+    }
+    try same(result.row_count == row);
+}
+
+fn checkHighValue(threshold: i128, average: bool) !void {
+    var customers: [4]i64 = @splat(0);
+    var sales_count: [4]i64 = @splat(0);
+    var best: [4]i128 = @splat(0);
+    var sum: [4]i128 = @splat(0);
+    for (1..customer_count + 1) |key| {
+        if (big_rows[key] == 0 or big_totals[key] <= threshold) continue;
+        const segment = segment_of[key];
+        customers[segment] += 1;
+        sales_count[segment] += big_rows[key];
+        best[segment] = @max(best[segment], big_totals[key]);
+        sum[segment] += big_totals[key];
+    }
+    var row: usize = 0;
+    for (0..4) |segment| {
+        if (customers[segment] == 0) continue;
+        const cells = result.rows[row].cells;
+        try same(std.mem.eql(u8, textOf(&cells[0]).?, segments[segment]));
+        try same(integerOf(&cells[1]) == customers[segment] and integerOf(&cells[2]) == sales_count[segment] and integerOf(&cells[3]) == best[segment]);
+        if (average) try same(scaledOf(&cells[4], 2) == @divFloor(sum[segment] * 200 + customers[segment], 2 * customers[segment]));
+        row += 1;
+    }
+    try same(result.row_count == row);
+}
+
+fn checkStore() !void {
+    var row: usize = 0;
+    for (1..21) |category| {
+        if (totals.rows[category] == 0) continue;
+        const cells = result.rows[row].cells;
+        try same(integerOf(&cells[1]) == totals.rows[category] and integerOf(&cells[2]) == totals.a[category] and integerOf(&cells[3]) == totals.b[category]);
+        row += 1;
+    }
+    try same(result.row_count == row);
+}
+
+fn checkTopN() !void {
+    const t = &db.tables[0];
+    try same(result.row_count == top_count);
+    for (result.rows[0..result.row_count], 0..) |row, rank| {
+        try same(integerOf(&row.cells[0]) == DB.scanValue(t, 0, top_slots[rank]) and integerOf(&row.cells[1]) == top_values[rank]);
+    }
+}
+
+fn checkFilter() !void {
+    const t = &db.tables[0];
+    try same(result.row_count == filter_count);
+    // The SQL result keeps physical order; compare as sets of (id, val).
+    for (result.rows[0..result.row_count]) |row| {
+        const id = integerOf(&row.cells[0]);
+        const found = for (filter_hits[0..filter_count]) |slot| {
+            if (DB.scanValue(t, 0, slot) == id) break DB.scanValue(t, 2, slot) == integerOf(&row.cells[1]);
+        } else false;
+        try same(found);
+    }
+}
+
+// ---- timing --------------------------------------------------------------------
+
+var repeat: usize = 5;
+/// Optional third argument: run only the query of this name (profiles).
+var only_buffer: [64]u8 = undefined;
+var only: []const u8 = "";
+fn want(name: []const u8) bool {
+    return only.len == 0 or std.mem.eql(u8, only, name);
+}
+
+/// Integers only (the runtime's formatter prints no floats): per-query
+/// nanoseconds, picoseconds per row, scan bytes per row in hundredths and the
+/// executor/oracle ratio in hundredths.
+fn report(name: []const u8, rows: usize, executor_ns: i64, executor_bytes: usize, oracle_ns: i64, oracle_bytes: usize) void {
+    const per_query: u64 = @intCast(@divTrunc(executor_ns, @as(i64, @intCast(repeat))));
+    const oracle_query: u64 = @intCast(@divTrunc(oracle_ns, @as(i64, @intCast(repeat))));
+    print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"executor_scan_bytes_per_row_x100\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"oracle_bytes_per_row_x100\":{d},\"executor_over_oracle_x100\":{d},\"projected_maps\":{d},\"narrow_folds\":{d},\"top_rows\":{d},\"compact_folds\":{d},\"checked\":true}}\n", .{
+        name, rows, per_query, per_query * 1000 / rows, executor_bytes * 100 / rows, oracle_query, oracle_query * 1000 / rows,
+        oracle_bytes * 100, per_query * 100 / @max(oracle_query, 1),
+        db.workspace.query.stream_stats.projected_maps, db.workspace.query.stream_stats.narrow_folds, db.workspace.query.stream_stats.top_rows, db.workspace.query.stream_stats.compact_folds,
+    });
+}
+
+/// Times `repeat` executions of `source` after one warm run; returns the
+/// warm run's scan bytes through `bytes`.
+fn timeSql(source: []const u8, bytes: *usize) !i64 {
+    try exec(source);
+    bytes.* = db.workspace.query.stream_stats.scan_bytes + db.workspace.query.read_stats.scan_bytes;
+    const began = sig.os.clockMonotonicNs();
+    for (0..repeat) |_| db.execute(source, &result) catch |err| return err;
+    const elapsed = sig.os.clockMonotonicNs() - began;
+    try exec(source);
+    return @intCast(elapsed);
+}
+
+fn timeOracle(comptime f: anytype, args: anytype) i64 {
+    @call(.auto, f, args);
+    const began = sig.os.clockMonotonicNs();
+    for (0..repeat) |_| @call(.auto, f, args);
+    return @intCast(sig.os.clockMonotonicNs() - began);
+}
+
+fn star(full: bool) !void {
+    try load(full);
+    if (!dense()) return error.OracleNeedsDenseFacts;
+    dimensions();
+    for (&month_of_day, 0..) |*month, day| month.* = @intCast(monthOf(day));
+    var day_base: i64 = 0;
+    {
+        // Day offset 0 is the smallest published DATE.
+        day_base = sales().scan_codec[Sales.day].low;
+    }
+    print("{{\"suite\":\"{s}\",\"rows\":{d},\"widths\":[{d},{d},{d},{d},{d},{d},{d}]}}\n", .{ if (full) "sales-full" else "sales-subset", fact_rows,
+        width(Sales.product), width(Sales.store), width(Sales.customer), width(Sales.day), width(Sales.quantity), width(Sales.discount), width(Sales.amount) });
+    const S = 1;
+    const P = 2;
+    const C = 2;
+    const D = 2;
+    const Q = 1;
+    const X = 1;
+    const A = 4;
+    if (width(Sales.store) != S or width(Sales.product) != P or width(Sales.customer) != C or width(Sales.day) != D or
+        width(Sales.quantity) != Q or width(Sales.discount) != X or width(Sales.amount) != A) return error.UnexpectedWidths;
+    var bytes: usize = 0;
+    var ns: i64 = 0;
+    var oracle: i64 = 0;
+
+    if (want("s1_region")) {
+        ns = try timeSql("SELECT r.name AS region, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id GROUP BY r.name ORDER BY region", &bytes);
+        oracle = timeOracle(oracleRegion, .{ S, Q, A });
+        try checkRegion();
+        report("s1_region", fact_rows, ns, bytes, oracle, S + Q + A);
+    }
+
+    if (want("s2_category")) {
+        ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, COUNT(DISTINCT s.customer_id) AS customers, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id GROUP BY c.name ORDER BY c.name", &bytes);
+        oracle = timeOracle(oracleCategory, .{ P, C, A });
+        try checkCategory(false);
+        report("s2_category", fact_rows, ns, bytes, oracle, P + C + A);
+    }
+
+    if (want("s3_top_products")) {
+        ns = try timeSql("WITH product_revenue AS (SELECT product_id, SUM(quantity) AS units, SUM(amount_cents) AS revenue_cents FROM sales GROUP BY product_id) SELECT product_id, units, revenue_cents FROM product_revenue ORDER BY revenue_cents DESC, product_id LIMIT 10", &bytes);
+        oracle = timeOracle(oracleProducts, .{ P, Q, A });
+        try checkProducts(false);
+        report("s3_top_products", fact_rows, ns, bytes, oracle, P + Q + A);
+    }
+
+    if (want("s4_segment_discount")) {
+        ns = try timeSql("SELECT cu.segment, s.discount_pct, COUNT(*) AS sales, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN customers cu ON cu.id = s.customer_id GROUP BY cu.segment, s.discount_pct ORDER BY cu.segment, s.discount_pct", &bytes);
+        oracle = timeOracle(oracleSegment, .{ C, X, A });
+        try checkSegment(false);
+        report("s4_segment_discount", fact_rows, ns, bytes, oracle, C + X + A);
+    }
+
+    const threshold: i128 = if (full) 1900000 else 380000;
+    var text: [1024]u8 = undefined;
+    if (want("s5_high_value_customers")) {
+        ns = try timeSql(try sig.fmt.bufPrint(&text, "WITH customer_totals AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total_cents FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*) AS customers, SUM(ct.sales) AS sales, MAX(ct.total_cents) AS max_total_cents FROM customer_totals ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.total_cents > {d} GROUP BY cu.segment ORDER BY cu.segment", .{threshold}), &bytes);
+        oracle = timeOracle(oracleCustomers, .{ C, A });
+        try checkHighValue(threshold, false);
+        report("s5_high_value_customers", fact_rows, ns, bytes, oracle, C + A);
+    }
+
+    if (want("s6_store_category_mix")) {
+        ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id WHERE s.store_id = 17 AND s.sale_date BETWEEN DATE '2025-03-01' AND DATE '2025-08-31' GROUP BY c.name ORDER BY c.name", &bytes);
+        oracle = timeOracle(oracleStore, .{ S, D, P, Q, A, 17, day_base + 59, day_base + 242 });
+        try checkStore();
+        report("s6_store_category_mix", fact_rows, ns, bytes, oracle, S + D + P + Q + A);
+    }
+
+    // The full suite's six queries over the same facts.
+    if (want("q1_region_month")) {
+        ns = try timeSql("SELECT r.name AS region, to_char(s.sale_date, 'YYYY-MM') AS sale_month, COUNT(*) AS sales, SUM(s.quantity) AS units, SUM(s.amount_cents) AS revenue_cents FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id GROUP BY r.name, to_char(s.sale_date, 'YYYY-MM') ORDER BY region, sale_month", &bytes);
+        oracle = timeOracle(oracleRegionMonthOnce, .{ S, D, Q, A, day_base });
+        try checkRegionMonth();
+        report("q1_region_month", fact_rows, ns, bytes, oracle, S + D + Q + A);
+    }
+
+    if (want("q2_category_rank")) {
+        ns = try timeSql("SELECT c.name AS category, COUNT(*) AS sales, COUNT(DISTINCT s.customer_id) AS customers, SUM(s.amount_cents) AS revenue_cents, RANK() OVER (ORDER BY SUM(s.amount_cents) DESC) AS revenue_rank FROM sales s JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id GROUP BY c.name ORDER BY c.name", &bytes);
+        oracle = timeOracle(oracleCategory, .{ P, C, A });
+        try checkCategory(true);
+        report("q2_category_rank", fact_rows, ns, bytes, oracle, P + C + A);
+    }
+
+    if (want("q3_top_products")) {
+        ns = try timeSql("WITH product_revenue AS (SELECT product_id, SUM(quantity) AS units, SUM(amount_cents) AS revenue_cents FROM sales GROUP BY product_id) SELECT product_id, units, revenue_cents, ROUND(100.0 * revenue_cents / SUM(revenue_cents) OVER (), 4) AS pct_of_total FROM product_revenue ORDER BY revenue_cents DESC, product_id LIMIT 10", &bytes);
+        oracle = timeOracle(oracleProducts, .{ P, Q, A });
+        try checkProducts(true);
+        report("q3_top_products", fact_rows, ns, bytes, oracle, P + Q + A);
+    }
+
+    if (want("q4_segment_discount_rollup")) {
+        ns = try timeSql("SELECT cu.segment, s.discount_pct, COUNT(*) AS sales, SUM(s.amount_cents) AS revenue_cents, ROUND(AVG(s.amount_cents), 2) AS avg_sale_cents FROM sales s JOIN customers cu ON cu.id = s.customer_id GROUP BY ROLLUP (cu.segment, s.discount_pct) ORDER BY cu.segment NULLS LAST, s.discount_pct NULLS LAST", &bytes);
+        oracle = timeOracle(oracleSegment, .{ C, X, A });
+        try checkSegment(true);
+        report("q4_segment_discount_rollup", fact_rows, ns, bytes, oracle, C + X + A);
+    }
+
+    if (want("q5_high_value_customers")) {
+        ns = try timeSql(try sig.fmt.bufPrint(&text, "WITH customer_totals AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total_cents FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*) AS customers, SUM(ct.sales) AS sales, MAX(ct.total_cents) AS max_total_cents, ROUND(AVG(ct.total_cents), 2) AS avg_total_cents FROM customer_totals ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.total_cents > {d} GROUP BY cu.segment ORDER BY cu.segment", .{threshold}), &bytes);
+        oracle = timeOracle(oracleCustomers, .{ C, A });
+        try checkHighValue(threshold, true);
+        report("q5_high_value_customers", fact_rows, ns, bytes, oracle, C + A);
+    }
+}
+
+fn oracleRegionMonthOnce(comptime S: usize, comptime D: usize, comptime Q: usize, comptime A: usize, day_base: i64) void {
+    @memset(&grid_rows, 0);
+    @memset(&grid_a, 0);
+    @memset(&grid_b, 0);
+    oracleRegionMonth(S, D, Q, A, day_base);
+}
+
+fn filter() !void {
+    try loadFilter();
+    const t = &db.tables[0];
+    const G = 1;
+    const V = 4;
+    print("{{\"suite\":\"size-scaling\",\"rows\":{d},\"widths\":[{d},{d},{d}]}}\n", .{ fact_rows, t.scan_codec[0].width, t.scan_codec[1].width, t.scan_codec[2].width });
+    if (t.scan_codec[1].width != G or t.scan_codec[2].width != V) return error.UnexpectedWidths;
+    var bytes: usize = 0;
+    if (want("s1000000_filter")) {
+        const ns = try timeSql("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", &bytes);
+        const oracle = timeOracle(oracleFilter, .{ G, V, 3, 990000 });
+        try checkFilter();
+        // Information floor: val (4 bytes) everywhere, grp only where val passed.
+        report("s1000000_filter", fact_rows, ns, bytes, oracle, V + G);
+    }
+    if (want("s1000000_topn")) {
+        const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
+        const topn_oracle = timeOracle(oracleTopN, .{V});
+        try checkTopN();
+        report("s1000000_topn", fact_rows, topn_ns, bytes, topn_oracle, V);
+    }
+    try resultPath();
+}
+
+/// The PostgreSQL wire session over this database, without sockets: the
+/// server-side cost of a query and of its returned rows (executor result
+/// rows plus DataRow encoding into the send buffer).
+const WireDb = struct {
+    pub const Result = DB.Result;
+    status: u8 = 'I',
+    pub fn execute(self: *WireDb, source: []const u8, out: *Result) !void {
+        _ = self;
+        try db.execute(source, out);
+    }
+    pub fn beginTransaction(self: *WireDb) !void {
+        self.status = 'T';
+    }
+    pub fn commitTransaction(self: *WireDb) !void {
+        self.status = 'I';
+    }
+    pub fn rollbackTransaction(self: *WireDb) !void {
+        self.status = 'I';
+    }
+    pub fn failTransaction(self: *WireDb) void {
+        if (self.status == 'T') self.status = 'E';
+    }
+    pub fn transactionStatus(self: *WireDb) u8 {
+        return self.status;
+    }
+};
+const Wire = pg.Session(WireDb);
+var wire_db: WireDb = .{};
+var wire: Wire = .{};
+
+fn packet(out: []u8, tag: u8, body: []const u8) []const u8 {
+    out[0] = tag;
+    std.mem.writeInt(u32, out[1..5], @intCast(body.len + 4), .big);
+    @memcpy(out[5..][0..body.len], body);
+    return out[0 .. 5 + body.len];
+}
+
+/// Server time of one simple Query, best of `repeat` (after one warm run).
+fn wireQuery(source: []const u8, output: []u8, rows: *usize, bytes: *usize) !u64 {
+    var message: [512]u8 = undefined;
+    var body: [480]u8 = undefined;
+    @memcpy(body[0..source.len], source);
+    body[source.len] = 0;
+    const frame = packet(&message, 'Q', body[0 .. source.len + 1]);
+    var best: u64 = ~@as(u64, 0);
+    for (0..repeat + 1) |round| {
+        const began = sig.os.clockMonotonicNs();
+        const reply = try wire.handle(&wire_db, frame, output);
+        const elapsed: u64 = @intCast(sig.os.clockMonotonicNs() - began);
+        if (reply.consumed != frame.len or reply.close) return error.WireFailed;
+        var count: usize = 0;
+        var at: usize = 0;
+        while (at + 5 <= reply.written) {
+            if (output[at] == 'D') count += 1;
+            if (output[at] == 'E') return error.WireFailed;
+            at += 1 + std.mem.readInt(u32, output[at + 1 ..][0..4], .big);
+        }
+        rows.* = count;
+        bytes.* = reply.written;
+        if (round != 0) best = @min(best, elapsed);
+    }
+    return best;
+}
+
+fn resultPath() !void {
+    var output_region = try pages.reserve(try Wire.responseCapacityFor(4096));
+    defer output_region.close();
+    var result_region = try pages.reserve(try DB.Result.rowBytes(4096));
+    defer result_region.close();
+    try wire.result.bindMemory(result_region.bytes, 4096);
+    var startup: [64]u8 = undefined;
+    const fields = "user\x00bench\x00\x00";
+    std.mem.writeInt(u32, startup[0..4], @intCast(8 + fields.len), .big);
+    std.mem.writeInt(u32, startup[4..8], 196608, .big);
+    @memcpy(startup[8..][0..fields.len], fields);
+    const ready = try wire.handle(&wire_db, startup[0 .. 8 + fields.len], output_region.bytes);
+    if (ready.close) return error.WireFailed;
+    var rows: usize = 0;
+    var bytes: usize = 0;
+    // The same scan returning ~1,000 rows, one row, and 2,000 rows.
+    const listed = try wireQuery("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", output_region.bytes, &rows, &bytes);
+    const listed_rows = rows;
+    const listed_bytes = bytes;
+    const counted = try wireQuery("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000", output_region.bytes, &rows, &bytes);
+    const executor_listed = try timeSqlBest("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000");
+    const executor_counted = try timeSqlBest("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000");
+    const per_row = (listed -| counted) / @max(listed_rows - 1, 1);
+    const encode_per_row = ((listed -| executor_listed) -| (counted -| executor_counted)) / @max(listed_rows - 1, 1);
+    print("{{\"result_path\":\"s1000000_filter\",\"rows\":{d},\"wire_bytes\":{d},\"server_ns\":{d},\"count_server_ns\":{d},\"executor_ns\":{d},\"count_executor_ns\":{d},\"server_ns_per_returned_row\":{d},\"encode_ns_per_returned_row\":{d}}}\n", .{
+        listed_rows, listed_bytes, listed, counted, executor_listed, executor_counted, per_row, encode_per_row });
+}
+
+/// Best single execution of `repeat` (after one warm run).
+fn timeSqlBest(source: []const u8) !u64 {
+    try exec(source);
+    var best: u64 = ~@as(u64, 0);
+    for (0..repeat) |_| {
+        const began = sig.os.clockMonotonicNs();
+        try db.execute(source, &result);
+        best = @min(best, @as(u64, @intCast(sig.os.clockMonotonicNs() - began)));
+    }
+    return best;
+}
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    var args_buffer: [4096]u8 = undefined;
+    var args = sig.process.Argv_Iterator.init(init.args.vector, &args_buffer);
+    _ = try args.next();
+    // The iterator reuses its buffer: decide the mode before the next argument.
+    const mode = (try args.next()) orelse "subset";
+    const full = std.mem.eql(u8, mode, "full");
+    const filtering = std.mem.eql(u8, mode, "filter");
+    if (try args.next()) |text| repeat = try sig.fmt.parseInt(usize, text, 10);
+    if (try args.next()) |text| {
+        const n = @min(text.len, only_buffer.len);
+        @memcpy(only_buffer[0..n], text[0..n]);
+        only = only_buffer[0..n];
+    }
+    const facts: usize = if (full) 5_000_000 else 1_000_000;
+    var budgets: [16]DB.TableBudget = @splat(.{ .rows = 1, .versions = 2 });
+    budgets[0] = .{ .rows = facts + 64, .versions = facts + 65536, .integral_row_words = if (filtering) 0 else 6 };
+    if (!filtering) {
+        budgets[1] = .{ .rows = 64, .versions = 128 };
+        budgets[2] = .{ .rows = 256, .versions = 512 };
+        budgets[3] = .{ .rows = 64, .versions = 128 };
+        budgets[4] = .{ .rows = 1024, .versions = 2048 };
+        budgets[5] = .{ .rows = 50000, .versions = 100000 };
+    }
+    const refs = try DB.queryReferenceCount(65536);
+    var storage = try pages.reserve(try DB.backingBytesFor(budgets, refs));
+    defer storage.close();
+    try db.bindMemoryFor(storage.bytes, budgets, refs);
+    var workspace = try pages.reserve(try DB.queryWorkspaceBytes(65536));
+    defer workspace.close();
+    try db.bindWorkspaceMemory(workspace.bytes, 65536);
+    var output = try pages.reserve(try DB.Result.rowBytes(4096));
+    defer output.close();
+    try result.bindMemory(output.bytes, 4096);
+    if (filtering) try filter() else try star(full);
+}

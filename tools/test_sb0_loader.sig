@@ -2,6 +2,7 @@
 //! This is a single-process test kernel, not an SB0S operating-system image.
 //! It loads the real SB0X bytes, maps RX/RW/BSS, prepares the 256-byte BHB and
 //! delegated handle, enters EL0, and implements only the stream test's traps.
+const native = @import("sb0_stream");
 const source_base: usize = 0x48000000;
 /// Largest SB0X file and segment this fixture accepts. The real SB0X loader
 /// (sb0s src/kernel/sb0x_loader.sig) caps only segment count and metadata;
@@ -202,6 +203,8 @@ extern fn loaderEnter(u64, u64, u64, u64) callconv(.c) noreturn;
 export fn loaderMain() callconv(.c) noreturn {
     saw_svc = 0;
     initializeVectors();
+    var uart_io: native.Uart = .{};
+    uart_io.init();
     print("SB0-ABI-LOADER-START public single-process conformance fixture\n");
     const length: usize = table(0x47e00000)[0];
     if (length < 64 or length > max_image_file or read32(0) != 0x58304253 or pointer(source_base)[4] != 1 or pointer(source_base)[5] != 0 or read16(6) != 1) reject();

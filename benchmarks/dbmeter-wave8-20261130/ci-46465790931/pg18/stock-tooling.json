@@ -1,0 +1,158 @@
+{
+  "reference": "18",
+  "postgres_compat_major": 18,
+  "binary_sha256": "08bc623d4e4b3eaa65c54b14fa2e5772fbf66b27ec40e52894d8a456463f798e",
+  "passed": true,
+  "checks": {
+    "version_profile": {
+      "passed": true
+    },
+    "namespace_acl": {
+      "passed": true
+    },
+    "global_role_archives": {
+      "passed": true
+    },
+    "global_archives": {
+      "passed": true
+    },
+    "archive_database_ddl": {
+      "passed": true
+    },
+    "named_database_template": {
+      "passed": true
+    },
+    "native_cluster_archive_to_ramsql": {
+      "passed": true
+    },
+    "ramsql_cluster_archive_to_native": {
+      "passed": true
+    },
+    "quote_all_identifier_archives": {
+      "passed": true
+    },
+    "relation_discovery": {
+      "passed": true
+    },
+    "function_discovery": {
+      "passed": true
+    },
+    "type_discovery": {
+      "passed": true
+    },
+    "operator_discovery": {
+      "passed": true
+    },
+    "access_method_discovery": {
+      "passed": true
+    },
+    "operator_class_discovery": {
+      "passed": true
+    },
+    "text_search_parser_discovery": {
+      "passed": true
+    },
+    "text_search_template_discovery": {
+      "passed": true
+    },
+    "text_search_dictionary_discovery": {
+      "passed": true
+    },
+    "text_search_configuration_discovery": {
+      "passed": true
+    },
+    "foreign_data_wrapper_discovery": {
+      "passed": true
+    },
+    "default_acl_discovery": {
+      "passed": true
+    },
+    "conversion_discovery": {
+      "passed": true
+    },
+    "range_discovery": {
+      "passed": true
+    },
+    "event_trigger_discovery": {
+      "passed": true
+    },
+    "column_metadata_discovery": {
+      "passed": true
+    },
+    "legacy_attribute_archives": {
+      "passed": true
+    },
+    "column_default_discovery": {
+      "passed": true
+    },
+    "constraint_and_index_discovery": {
+      "passed": true
+    },
+    "partition_discovery": {
+      "passed": true
+    },
+    "subscription_discovery": {
+      "passed": true
+    },
+    "archive_metadata": {
+      "passed": true
+    },
+    "scoped_identity_sequences": {
+      "passed": true
+    },
+    "ramsql_identity_archive_to_native": {
+      "passed": true
+    },
+    "native_identity_archive_to_ramsql": {
+      "passed": true
+    },
+    "multiple_identity_archives": {
+      "passed": true
+    },
+    "serial_archives": {
+      "passed": true
+    },
+    "public_serial_archives": {
+      "passed": true
+    },
+    "scoped_sequence_archives": {
+      "passed": true
+    },
+    "stored_generated_archives": {
+      "passed": true
+    },
+    "view_archives": {
+      "passed": true
+    },
+    "view_replacement_schema_privileges": {
+      "passed": true
+    },
+    "view_column_name_archives": {
+      "passed": true
+    },
+    "materialized_view_archives": {
+      "passed": true
+    },
+    "composite_primary_key_archives": {
+      "passed": true
+    },
+    "late_composite_primary_key": {
+      "passed": true
+    },
+    "native_dump_to_ramsql": {
+      "passed": true
+    },
+    "ramsql_dump_to_native": {
+      "passed": true
+    },
+    "ramsql_database_dump_to_native": {
+      "passed": true
+    },
+    "native_database_with_acl_to_ramsql": {
+      "passed": true
+    },
+    "ramsql_database_with_acl_to_native": {
+      "passed": true
+    }
+  }
+}

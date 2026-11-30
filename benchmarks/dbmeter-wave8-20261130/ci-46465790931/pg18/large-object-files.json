@@ -1,0 +1,20 @@
+{
+  "passed": true,
+  "reference": "18",
+  "binary_sha256": "08bc623d4e4b3eaa65c54b14fa2e5772fbf66b27ec40e52894d8a456463f798e",
+  "checks": {
+    "routine_schema_default_acl_and_wal_recovery": true,
+    "routine_default_execute_acl_and_wal_recovery": true,
+    "user_routine_execute_acl_and_wal_recovery": true,
+    "public_qualified_routines_and_wal_recovery": true,
+    "execute_lists_granted_by_and_atomic_wal_recovery": true,
+    "delegated_execute_and_revocation_wal_recovery": true,
+    "permissions_and_wal_recovery": true,
+    "capacity_failure_and_uncommitted_import": true,
+    "native_file_semantics": true,
+    "native_to_ramsql_plain": true,
+    "ramsql_to_native_plain": true,
+    "native_to_ramsql_custom": true,
+    "ramsql_to_native_custom": true
+  }
+}

@@ -1,0 +1,117 @@
+{
+  "scope": "local original JDBC correctness; no throughput claim",
+  "passed": true,
+  "runtime": "211aeee70e74aef8bb25c93352f93eb2fa71e93d",
+  "binary_sha256": "8478128b6f317e5c6809b9fd48c319f682da1ae6d90a6bdd68531075a24cd564",
+  "original_inputs": 119,
+  "cases": {
+    "worker-1": {
+      "fetch_all": [
+        {
+          "name": "fetch_all_s100",
+          "sql": "SELECT id, grp, val, name FROM t_100",
+          "expected_rows": 100,
+          "observed_rows": 100,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s512",
+          "sql": "SELECT id, grp, val, name FROM t_512",
+          "expected_rows": 512,
+          "observed_rows": 512,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s1000",
+          "sql": "SELECT id, grp, val, name FROM t_1000",
+          "expected_rows": 1000,
+          "observed_rows": 1000,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s10000",
+          "sql": "SELECT id, grp, val, name FROM t_10000",
+          "expected_rows": 10000,
+          "observed_rows": 10000,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s100000",
+          "sql": "SELECT id, grp, val, name FROM t_100000",
+          "expected_rows": 100000,
+          "observed_rows": 100000,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s1000000",
+          "sql": "SELECT id, grp, val, name FROM t_1000000",
+          "expected_rows": 1000000,
+          "observed_rows": 1000000,
+          "all_values_verified": true,
+          "passed": true
+        }
+      ],
+      "original_24": true
+    },
+    "worker-4": {
+      "fetch_all": [
+        {
+          "name": "fetch_all_s100",
+          "sql": "SELECT id, grp, val, name FROM t_100",
+          "expected_rows": 100,
+          "observed_rows": 100,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s512",
+          "sql": "SELECT id, grp, val, name FROM t_512",
+          "expected_rows": 512,
+          "observed_rows": 512,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s1000",
+          "sql": "SELECT id, grp, val, name FROM t_1000",
+          "expected_rows": 1000,
+          "observed_rows": 1000,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s10000",
+          "sql": "SELECT id, grp, val, name FROM t_10000",
+          "expected_rows": 10000,
+          "observed_rows": 10000,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s100000",
+          "sql": "SELECT id, grp, val, name FROM t_100000",
+          "expected_rows": 100000,
+          "observed_rows": 100000,
+          "all_values_verified": true,
+          "passed": true
+        },
+        {
+          "name": "fetch_all_s1000000",
+          "sql": "SELECT id, grp, val, name FROM t_1000000",
+          "expected_rows": 1000000,
+          "observed_rows": 1000000,
+          "all_values_verified": true,
+          "passed": true
+        }
+      ],
+      "original_24": true
+    }
+  },
+  "work_rows": 4096,
+  "result_rows": 2048
+}

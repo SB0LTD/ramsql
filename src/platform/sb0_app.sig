@@ -28,6 +28,7 @@ export fn nativeMain() callconv(.c) noreturn {
         for (0..length) |i| start[i] = 0;
         // These initialized pointers live in .data, outside the cleared BSS.
         var io: native.Uart = .{};
+        io.init();
         io.writeAll("RAMSQL-SB0K-READY memory-only postgres UART\r\n") catch {};
         buffers.run(&io, &connection, &session) catch {
             connection.disconnect();

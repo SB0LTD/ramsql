@@ -11,6 +11,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from test_persistence import DurableServer
+from postgres_profile import options as postgres_profile_options
 
 
 PHASES = ("staged", "before_selection", "after_selection", "after_handoff")
@@ -21,7 +22,7 @@ class CheckpointServer(DurableServer):
     def command(self):
         return [str(self.binary), "--serve", "--insecure-local", "--port", "0",
                 "--checkpoint-stem", str(self.wal), "--checkpoint-id", IDENTITY,
-                *self.storage_options]
+                *postgres_profile_options(), *self.storage_options]
 
 
 def execute(server, sql, rows=None):
