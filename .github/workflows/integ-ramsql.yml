@@ -53,6 +53,31 @@ jobs:
       - name: test_workers
         if: ${{ !cancelled() }}
         run: python tools/test_workers.py
+      - name: Server and worker suites with a control statement the planner lane cannot memoize (runner-only patch)
+        if: ${{ !cancelled() }}
+        run: |
+          # tools/test_server.py's SLOW_CONTROL_QUERY is its "active CPU work".
+          # With perf/planner in the engine it takes a few ms instead of ~0.5 s
+          # (each correlated block runs once per distinct outer value), so
+          # test_running_query_controls fails before the later cases run. A
+          # block keyed on two enclosing rows is still slow; patch this
+          # checkout only, to see the rest of both suites.
+          python - <<'PY'
+          from pathlib import Path
+          import re
+          path = Path('tools/test_server.py')
+          slow = ('SLOW_CONTROL_QUERY = ("SELECT a.id FROM running_work a WHERE (SELECT COUNT(*) FROM running_work b WHERE '
+                  '(SELECT COUNT(*) FROM running_work c WHERE c.id < a.id + b.id) < 0) > 0")')
+          text, count = re.subn(r'SLOW_CONTROL_QUERY = \(.*?< 0"\)', lambda match: slow, path.read_text(encoding='utf-8'), count=1, flags=re.S)
+          assert count == 1
+          path.write_text(text, encoding='utf-8')
+          PY
+          rc=0
+          python tools/test_server.py || rc=1
+          python tools/test_server.py --workers 4 || rc=1
+          python tools/test_workers.py || rc=1
+          git checkout tools/test_server.py
+          exit $rc
       - name: test_clients (1 and 4 workers)
         if: ${{ !cancelled() }}
         run: python tools/test_clients.py && python tools/test_clients.py --workers 4
