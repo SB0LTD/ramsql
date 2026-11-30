@@ -301,9 +301,11 @@ def main():
         # interrupt contract. In the two-worker case the only free slot maps
         # to the executing worker, so a handshake handed to that worker
         # would be unable to cancel its running query.
-        slow = ("SELECT a.id FROM running_work a WHERE "
-                "(SELECT COUNT(*) FROM running_work b WHERE b.id < "
-                "(SELECT COUNT(*) FROM running_work c WHERE c.id < a.id)) < 0")
+        # (tools/test_server.py SLOW_CONTROL_QUERY: a nested-loop join whose
+        # predicate reads every joined row and never holds; correlated
+        # subqueries are no longer slow.)
+        slow = ("SELECT a.id FROM running_work a, running_work b, running_work c "
+                "WHERE a.value + b.value + c.value < 0")
         with ExitStack() as stack:
             sessions = [stack.enter_context(connect_after_retirement(server, autocommit=True)) for _ in range(3)]
             idle_pid, = set(range(1, 5)) - {client.info.backend_pid for client in sessions}

@@ -6,6 +6,121 @@ later binary.
 
 ## Unreleased
 
+- Larger statements by default: `-Dsubqueries` 256 (was 32), `-Dctes` 64
+  (was 16) and `-Dexpr-nodes` 32,768 (was 16,384). A statement binds to up
+  to 256 query blocks and may be written in 512. With ZPM's smaller query
+  blocks this adds 10,490,816 bytes to each read worker's context
+  (`read_context_payload_bytes_per_worker` 50,691,568 for the hosted
+  profile) and about as much static memory for the database's own
+  workspace; CAPACITY.md has the cost per unit and the options that restore
+  the former sizes.
+- macOS builds run parallel workers. ZPM's worker threads now have a
+  libc-linked backend, and macOS always links libc:
+  - pthreads on a stack the worker maps itself, with a guard page;
+  - wait/wake through pthread mutex and condition-variable buckets.
+  `--workers N` works there instead of failing with
+  `WorkersUnsupportedOnPlatform`. `tools/test_workers.py` and the macOS CI
+  job now run the multi-worker tests.
+- An active connection keeps its result and output pages between requests.
+  - Each 1,000-row response used to give its pages back to the OS and fault
+    them in again on the next request: about 2 MB of page faults and
+    0.9-1.9 ms of kernel time per query.
+  - Pages are now returned only after the connection has been idle for
+    250 ms. Resident pages beyond the admission charge are held as a surplus
+    grant on the admission ledger. If the ledger refuses the grant, the pages
+    go back at once.
+  - dbMeter's 1M-row filter on hosted runners, 3 trials of 5/15/60 s:
+    - EPYC 9V74: 334 -> 896 q/s at 1 client, 877 -> 2,063 at 8.
+    - Xeon 6975P-C: 414 -> 733 and 1,160 -> 2,098.
+  - `--reactor-stats` adds `pages_released` and `surplus_charges`.
+    `tools/test_page_faults.py` asserts that PK, filter, top-N and join
+    requests take no minor faults in steady state (OPERATIONS.md, CAPACITY.md).
+- Prepared reads skip repeated parsing.
+  - A connection retains the bound plans of eight prepared PK lookups, so
+    clients cycling through several statements stay on the fused path.
+  - A detached Describe copies the row description of the request's bound
+    plan, which its Execute then runs: psycopg's Parse/Bind/Describe/Execute
+    is parsed and bound once instead of three times.
+  - Each read context keeps its last bound plan, so a repeated `SELECT 1`,
+    small scan or `COUNT(*)` skips parsing and binding until the next
+    commit or session change.
+  - A statement with one integer parameter that is not a PK lookup is
+    remembered as such: dbMeter's filter case parses and binds once per
+    request instead of three times.
+  - ReadyForQuery after a detached read skips the reported-parameter scan.
+  - `--reactor-stats` adds `prepares` and `plan_hits`, which
+    `tools/test_statement_reuse.py` asserts.
+- The response path is pinned and measured:
+  - `--reactor-stats` adds send bytes, partial sends, responses, serve
+    turns, request-to-last-byte wall time and session time.
+    `tools/test_response_path.py` pins a 1,000-row response at one send and
+    one serve turn.
+  - `tools/transport_floor.sig` answers dbMeter's filter and top-N cases
+    with canned rows.
+- Read-only transaction blocks run on the parallel read lane, so psycopg's
+  default mode and ORMs scale like autocommit (ZPM lazy transaction blocks,
+  OPERATIONS.md).
+  - `BEGIN` / `START TRANSACTION` at READ COMMITTED or REPEATABLE READ takes
+    no transaction slot. Neither it nor the `COMMIT` or `ROLLBACK` of a block
+    that has only read enters the exclusive lane.
+  - The block's reads follow PostgreSQL's snapshot rules: a snapshot per
+    statement, or the snapshot of the block's first statement.
+  - The first write, lock, `FOR UPDATE`, `SAVEPOINT`, `SET` or DDL gives the
+    block its slot, with ACCESS SHARE on the tables it read and its first
+    snapshot. A writer entering the exclusive lane does the same for every
+    lazy block that has read something.
+  - A prepared PK lookup in a lazy block takes the fused read that
+    autocommit takes, and the block keeps its unnamed portal after Sync as
+    in PostgreSQL. That portal is bound only when a later message could
+    observe it, so a stream of lookups never renders it.
+  - ZPM starts lazy blocks only for stores whose embedder flushes them
+    before writers (`lazy_blocks_enabled`): RAMSQL's standalone store, not
+    `--database-cluster` databases.
+  - SERIALIZABLE blocks keep the exclusive lane.
+  - `--reactor-stats` counts `exclusive` and `lazy` requests.
+    `tools/test_lazy_blocks.py` checks visibility under concurrent writers,
+    the upgrade path, ACCESS SHARE against DDL, pg_stat_activity and the
+    idle timeout. It also asserts that a read-only block never takes the
+    exclusive lane.
+- A statement whose client disconnected without Terminate is canceled at
+  its next execution checkpoint, as a CancelRequest cancels it (parallel
+  read lane, exclusive lane and single reactor); a fire-and-forget
+  statement still completes (ZPM tcp_server.peerClosed,
+  `tools/test_abandoned.py`). The checkpoint reads the clock once every 32
+  execution polls.
+- PK request path, round 2:
+  - A reactor reads the clock once per pass.
+  - While every connection is settled, the reactor reuses its last wait set
+    for up to 1 ms.
+  - ZPM #393 overlaps the lookup's cache misses (prefetch). It also stops
+    each request from walking 65 portal slots and every reported
+    parameter.
+  - Server user time per prepared PK lookup on hosted runners:
+    - Xeon 6975P-C: 2.57 -> 2.06 µs (1 client), 2.41 -> 1.86 µs (8 clients).
+    - EPYC 9V45: 2.58 -> 2.06 µs and 2.12 -> 1.70 µs.
+  - Throughput on the same runner is +2-6% against round 1. The single-client
+    cases pass dbMeter's 2x gate on Xeon 6975P-C: 2.47x at 100K rows and
+    2.36x at 1M.
+- `--reactor-stats` prints each reactor's receive, send, wait, fused-read
+  and exclusive-lane counters when it goes idle. `tools/test_pk_path.py`
+  uses them to keep a prepared PK request at exactly one receive and one
+  send.
+- `tools/transport_floor.sig` is a zero-engine server that measures the
+  transport floor of the PK cases. The 8-client cases cannot reach 2x
+  PostgreSQL by server work on hosted 4-vCPU runners (OPERATIONS.md).
+- On Linux the store uses transparent huge pages (`MADV_HUGEPAGE`, aligned
+  to 2 MiB; `--no-huge-pages` turns it off). Eight-client PK lookups use
+  10-17% less server user time, at +1% resident memory.
+- Parallel reactors spin briefly before sleeping in the socket wait
+  (`--reactor-spin-us`, default 200, adaptive; 0 restores always-sleeping
+  reactors; OPERATIONS.md). A synchronous client's next request no longer
+  pays a scheduler wakeup on the server, and a lone socket is probed by its
+  receive. dbMeter's prepared PK lookups at one client on GitHub-hosted
+  4-vCPU runners, same-runner A/B against native PostgreSQL 18.3: AMD EPYC
+  7763 19.9k -> 26.9k q/s (1.5x -> 2.0x), Xeon 6975P-C 45k -> 74-77k
+  (1.3x -> 2.2x, profiled), EPYC 9V45 33.5k -> 42.8k (1.15x -> 1.5x,
+  profiled). Eight clients on four vCPUs gain 1-10% (1.2-1.8x): the
+  co-located JDBC client and loopback TCP dominate there.
 - Scan-dominated reads move a fraction of the bytes (ZPM narrow committed
   projection): every integral column of the committed scan projection is kept
   at its narrowest width (1, 2, 4 or 8 bytes, offsets from the column minimum)

@@ -28,9 +28,10 @@ def cancel_during_work(binary):
                 pg.ok('INSERT INTO work VALUES '+','.join(f'({i},{i})' for i in range(start,start+64)))
             keys=[struct.unpack('!II',body) for tag,body in startup if tag==b'K']
             assert len(keys)==1
-            slow=('SELECT a.id FROM work a WHERE '
-                  '(SELECT COUNT(*) FROM work b WHERE b.id < '
-                  '(SELECT COUNT(*) FROM work c WHERE c.id < a.id)) < 0')
+            # CPU work that is slow by construction (tools/test_server.py
+            # SLOW_CONTROL_QUERY): a nested-loop join, predicate over every row.
+            slow=('SELECT a.id FROM work a, work b, work c '
+                  'WHERE a.value + b.value + c.value < 0')
             pg.sock.sendall(query_packet(slow))
             time.sleep(0.02)
             with server.raw() as cancel:
@@ -63,9 +64,9 @@ def parallel_read_and_writer_gate(binary,extended=False):
             slow.ok('CREATE TABLE overlap(id INT PRIMARY KEY,value INT)')
             for start in range(0,256,64):
                 slow.ok('INSERT INTO overlap VALUES '+','.join(f'({i},{i})' for i in range(start,start+64)))
-            query=('/* reviewer /* nested */ comment */\n-- JDBC source header\nSELECT a.id FROM overlap a WHERE '
-                   '(SELECT COUNT(*) FROM overlap b WHERE b.id < '
-                   '(SELECT COUNT(*) FROM overlap c WHERE c.id < a.id)) < 0')
+            # The long read has SLOW_CONTROL_QUERY's shape (a nested-loop join).
+            query=('/* reviewer /* nested */ comment */\n-- JDBC source header\nSELECT a.id FROM overlap a, overlap b, overlap c '
+                   'WHERE a.value + b.value + c.value < 0')
             def send_read(pg,source,prepare_first=False):
                 encoded=extended_packets(source) if extended else query_packet(source)
                 if extended and prepare_first:
@@ -204,13 +205,8 @@ def main():
     import psycopg
     capabilities=json.loads(subprocess.check_output([str(binary),'--capabilities']))
     if sys.platform!='darwin':assert capabilities['libc_linked'] is False,'Windows/Linux runtime must not link allocator-backed CRT/pthreads'
-    if not capabilities['native_workers_available']:
-        assert sys.platform=='darwin','Windows/Linux release binaries must provide native no-heap workers'
-        rejected=subprocess.run([str(binary),'--capabilities','--workers','2'],capture_output=True)
-        assert rejected.returncode!=0 and b'WorkersUnsupportedOnPlatform' in rejected.stderr,rejected
-        print(json.dumps(dict(suite='workers',passed=True,workers=1,worker_execution=False,
-            unsupported_rejected=True,note='No native no-heap thread primitive for this binary; no multicore test/claim')))
-        return
+    # macOS links libc and starts its workers with pthreads (ZPM worker_thread).
+    assert capabilities['native_workers_available'],'every release binary must provide native workers'
     parallel_caps=json.loads(subprocess.check_output([str(binary),'--capabilities','--workers','4']))
     assert parallel_caps['parallel_simple_reads'] and parallel_caps['sql_execution_workers']==4
     assert parallel_caps['parallel_extended_reads']

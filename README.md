@@ -240,7 +240,8 @@ transactions, COPY, suspended portals and dynamic time-zone resolution retain ex
 A reader/writer gate prevents publication or reclamation while readers execute.
 Worker read storage is reused between clients and released when its reactor
 becomes idle or stops. It is charged to the machine budget; insufficient headroom
-falls back to exclusive execution. macOS/native SB0 still use one worker.
+falls back to exclusive execution. macOS workers run on pthreads (it links libc);
+native SB0 still uses one worker.
 Check `parallel_simple_reads`, `parallel_extended_reads`, `sql_execution_workers` and
 `native_workers_available` in `--capabilities`.
 
