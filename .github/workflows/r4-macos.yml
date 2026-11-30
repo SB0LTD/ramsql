@@ -67,7 +67,7 @@ jobs:
           python .github/bench/blocks_bench.py --engine "base-w1=$env:RUNNER_TEMP/base/bin/ramsql:--workers 1" `
             --engine "cand-w1=$env:RUNNER_TEMP/candidate/bin/ramsql:--workers 1" `
             --engine "cand-w4=$env:RUNNER_TEMP/candidate/bin/ramsql:--workers 4" `
-            --trials 3 --duration 5 --modes auto,txn_long --clients 1,8 --out "$env:RUNNER_TEMP/reads"
+            --trials 5 --duration 5 --modes auto --clients 1,8 --out "$env:RUNNER_TEMP/reads"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build the candidate (ReleaseSafe, libc) for the worker tests
         run: |
