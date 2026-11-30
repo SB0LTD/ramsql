@@ -315,9 +315,10 @@ per table and 200 bytes per text value. Use `--work-rows`, `--result-rows`
 and `--max-clients` (up to 60) without rebuilding. `--table-rows n,n,...` and
 `--table-versions n,n,...` assign independent budgets to table slots in creation
 order; supply one value for each compiled table slot. `--rows` is the uniform
-fallback. Text/schema/parser limits still require a build profile. There is no automatic
-disk spill. Eligible development PostgreSQL projections reuse their result
-buffer for successive batches; other queries still materialize bounded results.
+fallback. `--work-rows` follows the largest table and `--tx-writes` its versions
+(up to 1,048,576 rows), so one statement can sort, group or rewrite a whole table. Text/schema/parser
+limits are build options (every one is listed in [CAPACITY.md](CAPACITY.md)).
+Eligible PostgreSQL direct projections reuse bounded result batches. There is no automatic disk spill or arbitrarily large materialized result stream.
 
 ```sh
 ./ramsql --capabilities --work-rows 8192 --result-rows 4096 --max-clients 32

@@ -15,7 +15,7 @@ from test_checkpoint_runtime import CheckpointServer, IDENTITY, selector
 from test_postgres_compat import docker, native_postgres
 from test_persistence import DurableServer
 from test_server import packet
-from test_stock_postgres_tools import Tools, ramsql_settings
+from test_stock_postgres_tools import NewerServerRefused, Tools, ramsql_settings
 
 
 OID = 55000
@@ -513,7 +513,7 @@ def main():
             docker("image", "inspect", image)
         except subprocess.CalledProcessError:
             docker("pull", image)
-    tools = Tools(root, args.postgres_bin, image)
+    tools = Tools(root, args.postgres_bin, image, int(args.reference))
     binary = args.binary.resolve(strict=True) if args.binary else None
     archive_defaults = args.reference == "18"
     results = {}
@@ -521,6 +521,11 @@ def main():
     def record(name, check):
         try:
             check()
+        except NewerServerRefused as refusal:
+            # The older reference's pg_dump refused RAMSQL as it refuses a
+            # PostgreSQL server of the same major; the matching reference
+            # qualifies the round trip.
+            results[name] = {"passed": True, "newer_server_refused": str(refusal)}
         except (AssertionError, OSError, RuntimeError, psycopg.Error, subprocess.SubprocessError) as error:
             results[name] = {"passed": False, "error": str(error)}
         else:

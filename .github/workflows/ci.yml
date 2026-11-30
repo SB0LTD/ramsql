@@ -32,19 +32,24 @@ jobs:
     name: Native Sig (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # Cold native builds on Windows, macOS and Linux reached 30 minutes.
+    # ZPM waves 5-7 made each SQL engine compile about 1.6x longer; with the
+    # contracts stripped, Linux jobs take 46-49 minutes and macOS and Windows
+    # jobs reach their last step at the 60-minute mark (CI run 46286678720).
+    # Linux x86 varies with the runner's CPU model: 46 minutes in that run and
+    # 59 min 53 s in run 46292408271, so every native job gets 75 minutes.
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            timeout_minutes: 60
+            timeout_minutes: 75
           - os: ubuntu-24.04-arm
-            timeout_minutes: 60
+            timeout_minutes: 75
           - os: macos-latest
-            timeout_minutes: 60
+            timeout_minutes: 75
           - os: windows-latest
-            timeout_minutes: 60
+            timeout_minutes: 75
     defaults:
       run:
         shell: pwsh
@@ -113,9 +118,14 @@ jobs:
 
       - name: Test allocator-free database and library
         run: |
-          # Each cold SQL contract compiler consumes several GiB. Bound peak
-          # compiler memory on hosted ARM runners; keep the complete test graph.
-          $arguments = @('build', 'test', '-Doptimize=ReleaseSafe', '-j2')
+          # The contracts build without debug information. Each one is a
+          # separate ReleaseSafe compile of whole SQL engine instances (one
+          # per configuration it declares), and LLVM's debug information is
+          # over half of a compile's resident memory: four concurrent compiles
+          # oversubscribed the 16 GiB runners (swap; the arm64 runner was shut
+          # down). Panics still print their message; reproduce locally for a
+          # symbolized trace. The RAMSQL binary keeps its debug information.
+          $arguments = @('build', 'test', '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

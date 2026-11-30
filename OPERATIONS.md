@@ -6,6 +6,75 @@ read sessions. Writes share one exclusive SQL lane. The default is one
 database with READ COMMITTED transaction isolation. Production qualification
 is still open.
 
+### Concurrency and durability with several workers
+
+- **Group commit.** A durable commit appends its WAL record inside the
+  exclusive lane, then leaves the lane. One waiting connection flushes the WAL
+  for every record appended so far (one flush for many commits); the others
+  wait for that flush. The transaction stays invisible, with its locks held,
+  until its record is durable. Only then is it published and its reply sent.
+  A failed flush fails every waiting commit: none of them is acknowledged,
+  their connections close, and writes stay disabled (`58030`) until restart.
+  Commits that send their own session a notification (`NOTIFY` with `LISTEN`),
+  change `LISTEN` state, keep `WITH HOLD` cursors or use `SERIALIZABLE`, and
+  `COMMIT` inside procedures, keep the synchronous flush. With one worker,
+  every commit flushes synchronously. Linux uses `fdatasync`.
+- **Readers under write load.** Autocommit reads run on the parallel read
+  lane. Writers hold the exclusive lane only while executing, not while
+  flushing, so reads keep their throughput under durable write load. Reads
+  inside a transaction block still use the exclusive lane, because the block's
+  `BEGIN` and `COMMIT` do.
+- **Long statements.** A long statement in the exclusive lane (a routine or `DO`
+  loop, a large scan or sort) lets queued parallel reads run about once per
+  millisecond. Other writers, statements inside written transaction blocks and
+  new connections still wait for it: there is one exclusive execution lane.
+  `statement_timeout` and cancel requests are enforced inside such loops.
+- **Pre-startup connections.** Connections that have not sent a startup packet
+  wait in a bounded queue. A silent connection older than 50 ms is replaced
+  when the queue is full. While nothing can be replaced, new connections wait in
+  the kernel listen backlog. SSL negotiation replies are sent immediately.
+- **Client memory admission.** Each client reserves address space for its worst
+  result (`--result-rows`). Admission charges it only a bounded working set
+  (64 result rows and 1 MiB of response; `--capabilities` reports
+  `admission_bytes_per_client`). Larger results use resident memory only while
+  they run. The machine sampler sees that memory, and new admission stops while
+  it is in use. The pages are returned once the response is sent and nothing
+  else holds the result storage.
+
+### Monitoring and backend signals
+
+- **pg_stat_activity** lists every established PostgreSQL client of the
+  server, across databases in cluster mode: pid (the BackendKeyData pid),
+  database, role, application_name, client_addr and client_port (the
+  loopback peer), backend_start, xact_start, query_start, state_change,
+  state, lock waits and the running or last statement (up to 1 KiB, as
+  PostgreSQL's track_activity_query_size). Reads served
+  on the parallel read lane do not update query, query_start or state.
+  pg_locks names the pid of each lock holder; pg_stat_database counts the
+  database's sessions. MySQL and TDS clients are not listed.
+- **pg_cancel_backend(pid)** delivers a cancel like a CancelRequest: a
+  statement parked on a lock, a parallel read or the caller's own statement
+  ends with 57014. **pg_terminate_backend(pid)** rolls back the session's
+  transaction, releases its locks and closes it with FATAL 57P01
+  ("terminating connection due to administrator command"); a reply the
+  interrupted request had not sent is dropped. An unknown pid returns false
+  with a WARNING. Superuser, role membership and pg_signal_backend rules are
+  PostgreSQL's.
+- **One exclusive SQL lane.** Both functions run as statements on the
+  exclusive lane, so they wait for a statement that holds it: they cannot
+  interrupt another session's running `pg_sleep`, long scan or routine
+  loop in the exclusive lane, nor a long read on the parallel lane, which
+  holds the data gate the lane needs. Use the protocol CancelRequest
+  (libpq `PQcancel`, psycopg `cancel()`), `statement_timeout` or
+  `--max-query-work` for those; they are delivered while the statement
+  runs. `pg_sleep` sleeps in steps of at most 10 ms and checks for
+  cancellation and `statement_timeout` after each step, so both stop it
+  within about 10 ms; a sleeping statement holds the lane, as any
+  statement does.
+- **Random values.** gen_random_uuid, uuidv7, pgcrypto's gen_random_bytes
+  and gen_salt, and random()'s first seed read the operating system's
+  CSPRNG (getrandom on Linux, BCryptGenRandom on Windows).
+
 PostgreSQL simple Query messages can carry multiple supported SQL commands.
 The server checks the entire frame before running its first command and
 streams one command's response at a time. Implicit segments commit at the end
@@ -84,6 +153,22 @@ across Parse, Bind, Execute and Sync requires separate compatibility work.
 PG cancellation is tested. TDS ATTENTION acknowledges an idle protocol request;
 it is not a general asynchronous running-query cancellation implementation.
 
+## Safety-checked build (opt-in, off by default)
+
+Release binaries are built ReleaseFast. A ReleaseSafe build keeps the runtime
+safety checks (bounds, integer overflow, `unreachable`), so a defect stops the
+process with a panic instead of running into undefined behaviour. It is opt-in
+and off by default because it costs about 20-34% on hot engine paths and 6-21%
+end-to-end (pgbench, 16 clients; measured for the wave-7 capacity work).
+
+- From source: `sig build -Doptimize=ReleaseSafe` (plus the usual profile options).
+- From the release workflow: run it manually with `optimize: ReleaseSafe`.
+  Tag pushes and default runs stay ReleaseFast.
+
+Input the engine can reach from clients (SQL, wire bytes, COPY data, WAL) is
+validated with returned errors in both builds; the safe build is a second line
+of defence for engine defects, not a substitute for that validation.
+
 ## Optional PostgreSQL read cache
 
 `--read-cache-bytes BYTES` reserves a shared cache for eligible PostgreSQL
@@ -117,6 +202,14 @@ flag saves 16 bytes per provisioned version slot. The WAL format is
 shared between builds. Both `--capabilities` and `--machine-capacity`
 report the selected layout and the size of each provisioned version.
 
+In a `-Dintegral-version-banks=true` build, a server started with any
+nonzero `--table-integral-words` entry refuses every `ALTER TABLE`, for every
+table, with `0A000`. A live `ALTER TABLE` copies the table into another
+slot, but replay applies the change in place. With banked slots, the two
+would leave different slots free, and later `CREATE TABLE` placements would
+diverge. Run migrations on a server started without integral words, then
+restart it with them.
+
 ## Stop, backup, restore and upgrade
 
 There is no service-manager installer, graceful drain command or checkpoint
@@ -135,6 +228,12 @@ With the writer stopped:
 Backup acquires the writer lock, validates/replays the source and publishes a
 flushed whole-WAL copy; existing destinations are refused. Keep copies on
 separate storage and test restore. Do not edit/truncate a WAL to bypass errors.
+Recovery itself drops a damaged final record, as PostgreSQL ends replay at its
+first invalid record. That covers a short final record, and a final record
+whose checksum fails or that is zero-filled, provided no valid record follows
+it. The server logs `discarded a damaged final WAL record`. Damage followed by
+a valid record is mid-log corruption: startup and backup still fail with
+`CorruptLogHeader` or `CorruptLogRecord`, and the file is not modified.
 There is no online backup, pg_dump/pg_basebackup equivalence, replication or
 point-in-time recovery facility.
 
@@ -162,7 +261,9 @@ restarts through the checkpoint stem. Each later commit belongs to the selected
 generation, so restarting from the original WAL would serve stale data.
 Omit `--checkpoint-every` to resume the selected WAL with automatic rotation
 disabled. Rotation counts newly appended WAL records from startup or the last
-rotation attempt, including batches recorded as one WAL entry.
+rotation attempt, including batches recorded as one WAL entry. A due rotation
+is not deferred by group commit: it first flushes and publishes the commits
+still waiting for their flush.
 
 The server holds its database write gate while sealing the image and handing
 off to the new WAL. This can stall queries in proportion to database size.
@@ -203,6 +304,9 @@ cross-version migration/downgrade matrix is still absent. Preserve the old
 binary/WAL and test an unchanged copied WAL with this version before upgrading.
 Never downgrade the only copy of data or assume a successful open proves every
 future workload fits. Reopen/restore must cover historical capacity peaks.
+Restart with a `--transaction-bytes` (default: derived from `--tx-writes`) at
+least as large as the one that wrote the WAL: recovery reads its largest
+change record into that buffer and refuses to start otherwise.
 
 ## Failure diagnosis
 

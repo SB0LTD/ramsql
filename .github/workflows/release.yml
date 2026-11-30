@@ -21,6 +21,14 @@ on:
         required: true
         default: false
         type: boolean
+      optimize:
+        description: 'Hosted binary build mode. ReleaseFast (default) is the production build; ReleaseSafe is an opt-in build that keeps runtime safety checks (bounds, overflow, unreachable) at about 20-34% engine and 6-21% end-to-end throughput cost'
+        required: false
+        default: ReleaseFast
+        type: choice
+        options:
+          - ReleaseFast
+          - ReleaseSafe
 
 permissions:
   contents: read
@@ -126,6 +134,8 @@ jobs:
       TARGET_TRIPLE: ${{ matrix.triple }}
       TARGET_FORMAT: ${{ matrix.format }}
       TARGET_BINARY: ${{ matrix.binary }}
+      # Opt-in safety-checked build; tag pushes and default dispatches stay ReleaseFast.
+      RAMSQL_OPTIMIZE: ${{ inputs.optimize || 'ReleaseFast' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -172,7 +182,8 @@ jobs:
           # Keep ELF debug sections out of the hosted distribution binary.
           if [[ "$TARGET_SLUG" == *-linux ]]; then args+=(-Dstrip=true); fi
           if [[ "$TARGET_SLUG" == *-macos ]]; then args+=(-Dlink-libc=true); fi
-          "$SIG" build -Doptimize=ReleaseFast \
+          case "$RAMSQL_OPTIMIZE" in ReleaseFast|ReleaseSafe) ;; *) echo "unsupported optimize mode: $RAMSQL_OPTIMIZE" >&2; exit 1 ;; esac
+          "$SIG" build -Doptimize="$RAMSQL_OPTIMIZE" \
             --prefix ".sig-cache/release/$TARGET_SLUG" "${args[@]}"
       - name: Package deterministic archive with source, license and capability manifest
         shell: bash
@@ -181,7 +192,7 @@ jobs:
           python tools/package_release.py package --target "$TARGET_SLUG" \
             --binary ".sig-cache/release/$TARGET_SLUG/bin/$TARGET_BINARY" \
             --output dist --revision "$SOURCE_REVISION" --source-date-epoch "$SOURCE_DATE_EPOCH" \
-            --optimize ReleaseFast
+            --optimize "$RAMSQL_OPTIMIZE"
       - name: Upload verified platform artifacts
         uses: actions/upload-artifact@v4
         with:

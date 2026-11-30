@@ -101,9 +101,9 @@ class ReleaseContracts(unittest.TestCase):
         revision = "385e9158e5de12e36b57dfaa83285be4a8839aa5"
         self.assertEqual(metadata["native_sig_revision"], revision)
         bootstrap = metadata["native_sig_bootstrap"]
-        self.assertEqual(bootstrap["tag"], "sig-0.6.4-zig0.17.0.90a898d")
+        self.assertEqual(bootstrap["tag"], "sig-0.6.6-zig0.17.0.a31d24c")
         self.assertEqual(bootstrap["asset"], bootstrap["tag"] + "-x86_64-linux.tar.xz")
-        self.assertEqual(bootstrap["sha256"], "8dd32622531b5f81dbb12502c78e187141dd42ea3553f4d9e2c09c3e82d64a89")
+        self.assertEqual(bootstrap["sha256"], "f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc")
         self.assertEqual(package.native_bootstrap_toolchain()["sha256"], bootstrap["sha256"])
 
     def test_public_sig_runtime_is_an_independent_immutable_source_pin(self):

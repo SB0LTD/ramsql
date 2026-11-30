@@ -25,9 +25,9 @@ COMPILER_HOSTS = {
 # probes must pass before it can produce a release bundle; never use a branch.
 NATIVE_SIG_REVISION = "385e9158e5de12e36b57dfaa83285be4a8839aa5"
 NATIVE_SIG_BOOTSTRAP = {
-    "tag": "sig-0.6.4-zig0.17.0.90a898d",
-    "asset": "sig-0.6.4-zig0.17.0.90a898d-x86_64-linux.tar.xz",
-    "sha256": "8dd32622531b5f81dbb12502c78e187141dd42ea3553f4d9e2c09c3e82d64a89",
+    "tag": "sig-0.6.6-zig0.17.0.a31d24c",
+    "asset": "sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz",
+    "sha256": "f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc",
 }
 
 # SLS .github/workflows/release.yaml publishes these six hosted architectures
