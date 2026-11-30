@@ -1,0 +1,96 @@
+name: Round 4 macOS workers (diagnostic)
+
+# Diagnostic branch only: never merged. On a hosted macOS runner: builds the
+# head before the libc worker backend (5d653d6) and this head, runs the
+# multi-worker tests on this head, and measures reads per second at 1 and
+# 4 workers.
+on:
+  push:
+    branches: ['bench/r4-macos*']
+
+permissions:
+  contents: read
+
+env:
+  BASE_REVISION: 5d653d6
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install checksum-verified Sig release
+        run: |
+          $identity = python tools/release_matrix.py --compiler-host "$env:RUNNER_OS/$env:RUNNER_ARCH" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Join-Path $env:RUNNER_TEMP $identity.asset
+          $destination = Join-Path $env:RUNNER_TEMP "sig-toolchain"
+          $url = "https://github.com/SB0LTD/sig/releases/download/$($identity.tag)/$($identity.asset)"
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $identity.sha256) { throw "Sig release checksum mismatch: $actual" }
+          New-Item -ItemType Directory -Path $destination | Out-Null
+          tar -xf $archive -C $destination
+          if ($LASTEXITCODE -ne 0) { throw "Sig release extraction failed" }
+          $compiler = Get-ChildItem -LiteralPath $destination -File -Recurse | Where-Object Name -eq "sig" | Select-Object -First 1
+          $library = Get-ChildItem -LiteralPath $destination -Directory -Recurse |
+            Where-Object { $_.Name -eq "lib" -and (Test-Path (Join-Path $_.FullName "std/std.sig")) } | Select-Object -First 1
+          "SIG=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SIG_LIB_DIR=$($library.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Prepare pinned runtime and build support
+        run: python tools/prepare_sig_runtime.py --installed-lib "$env:SIG_LIB_DIR" --output "$env:RUNNER_TEMP/sig-runtime" --github-env "$env:GITHUB_ENV"
+      - name: Build base and candidate (ReleaseFast, libc, dbMeter capacity)
+        run: |
+          git worktree add ../base "$env:BASE_REVISION"
+          $flags = @('-Doptimize=ReleaseFast', '-Dlink-libc=true', '-Dcolumns=9', '-Dintegral-version-banks=true', '-Dtables=32', '-Dtext-bytes=200')
+          Push-Location ../base
+          & $env:SIG build @flags --prefix "$env:RUNNER_TEMP/base"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          & $env:SIG build @flags --prefix "$env:RUNNER_TEMP/candidate"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/base/bin/ramsql" --capabilities --workers 4
+          "base --workers 4 exit: $LASTEXITCODE"
+          & "$env:RUNNER_TEMP/candidate/bin/ramsql" --capabilities --workers 4 | python -c "import json,sys; c=json.load(sys.stdin); print({k: c[k] for k in ('native_workers_available','libc_linked','sql_execution_workers','parallel_simple_reads','parallel_extended_reads')})"
+      - name: Reads per second at 1 and 4 workers
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu
+          python .github/bench/blocks_bench.py --engine "base-w1=$env:RUNNER_TEMP/base/bin/ramsql:--workers 1" `
+            --engine "cand-w1=$env:RUNNER_TEMP/candidate/bin/ramsql:--workers 1" `
+            --engine "cand-w4=$env:RUNNER_TEMP/candidate/bin/ramsql:--workers 4" `
+            --trials 3 --duration 5 --modes auto,txn_long --clients 1,8 --out "$env:RUNNER_TEMP/reads"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the candidate (ReleaseSafe, libc) for the worker tests
+        run: |
+          & $env:SIG build -Doptimize=ReleaseSafe -Dlink-libc=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install independent database clients for tests
+        run: python -m pip install -r tools/requirements-test.txt
+      - name: Multi-worker tests (test_workers, idle transactions, lazy blocks, response path)
+        run: |
+          python tools/test_workers.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_pg_idle_transaction.py --binary sig-out/bin/ramsql --report "$env:RUNNER_TEMP/idle.json" --workers 1 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_pg_transaction_timeout.py --binary sig-out/bin/ramsql --report "$env:RUNNER_TEMP/timeout.json" --workers 1 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_lazy_blocks.py sig-out/bin/ramsql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_statement_reuse.py sig-out/bin/ramsql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_abandoned.py sig-out/bin/ramsql
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-reads
+          path: ${{ runner.temp }}/reads
