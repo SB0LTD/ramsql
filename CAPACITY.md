@@ -383,7 +383,13 @@ recovery. In asymmetric mode `rows_per_table` / `versions_per_table` report
 maxima; inspect `table_rows` / `table_versions` for the actual layout.
 
 Fixed process storage, stack, code, OS socket buffers and page alignment come
-**in addition** to the reported bytes. The four-column compact integer
+**in addition** to the reported bytes. The fixed storage is the executable's
+zero-initialized data, which the process holds before any admission and
+`--machine-capacity` does not count: 49,984,661 bytes for the hosted profile
+(x86_64 Linux). It includes the database's own statement workspace (the
+256 / 64 / 32,768 defaults of `-Dsubqueries`, `-Dctes` and `-Dexpr-nodes`
+are 10,566,416 bytes more than 32 / 16 / 16,384; Build options) and becomes
+resident only as it is touched. The four-column compact integer
 projection adds about 41 backing bytes per row. Integral columns are stored there at their narrowest
 width (1, 2, 4 or 8 bytes, as offsets from the column minimum) and larger TEXT
 columns as dictionary codes, all inside the same 8 bytes per row and column, so
