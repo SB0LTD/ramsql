@@ -135,6 +135,13 @@ authentication. Bind addresses are loopback only; TLS is not available.
 Use client connect/query timeouts. `--idle-ms` expires idle sessions, with special
 treatment for parked lock waits. `--max-query-work` limits execution checkpoints;
 it is distinct from SQL `statement_timeout`, `lock_timeout` and deadlock checks.
+Work units count executor steps, and the count depends on the execution path the
+engine picks for a statement. The row path charges one unit per scanned row slot
+plus one per evaluated expression node. The vector path charges one unit per
+scanned slot, and only up to where the row path would have stopped. A statement
+therefore never charges more work when it is vectorized, so a statement that ran
+under a given limit keeps running under it. Cancellation and timeouts are checked
+at least once per 256-slot block.
 PostgreSQL `idle_in_transaction_session_timeout` is a session setting in
 milliseconds. It defaults to zero and supports `SET LOCAL`, `SHOW` and `RESET`.
 A nonzero value starts after `ReadyForQuery` in an open or failed transaction
