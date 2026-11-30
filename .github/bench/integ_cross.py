@@ -30,6 +30,10 @@ position must be the same on both. A refusal for --work-rows or
 --result-rows must name its option on both. PostgreSQL's SQLSTATE is
 printed beside each for information.
 
+A statement ended by statement_timeout or by a cancel request is compared
+with PostgreSQL as well: SQLSTATE and message, on a read worker, on the
+exclusive lane and inside a lazy block, simple and extended.
+
 usage: python3 integ_cross.py --ramsql 127.0.0.1:55630/ramsql --postgres 127.0.0.1:55620/postgres [--rows 200000] [--only errors]
 """
 import argparse
@@ -393,21 +397,53 @@ def lane_errors(ramsql, postgres, check):
                            all(value is not None and option in (value[1] or '') for value in seen.values()), listing)
             there = simple_failure(reference, sql)
             print(f'ERROR {sql[:110]}\n  ramsql   {first}\n  postgres {there[:2] if there else "runs"}', flush=True)
-        # A statement the timer stops: the read worker and the exclusive
-        # lane both say why.
-        slow = 'SELECT count(*) FROM f a, f b WHERE a.val + b.val < 0'
-        seen = {}
-        for name, connection, run in (('worker', worker, lambda failure: failure(worker, slow)),
-                                      ('exclusive', exclusive, lambda failure: in_written_block(exclusive, failure, slow))):
-            simple_failure(connection, 'SET statement_timeout = 200')
-            seen[f'{name} simple'] = run(simple_failure)
-            seen[f'{name} extended'] = run(extended_failure)
-            simple_failure(connection, 'RESET statement_timeout')
-        first = seen['worker simple']
-        listing = '\n  '.join(f'{path}: {value}' for path, value in seen.items())
-        check.true('lanes fail: statement_timeout', all(value is not None and value[0] == '57014' for value in seen.values()), listing)
-        check.true('lanes agree: statement_timeout', all(value == first for value in seen.values()), listing)
-        print(f'ERROR statement_timeout\n  ramsql   {first}', flush=True)
+
+
+SLOW = 'SELECT count(*) FROM f a, f b WHERE a.val + b.val < 0'
+ENDING_LANES = {
+    'autocommit': (),
+    'block that has written': ('BEGIN', 'UPDATE d SET x = x WHERE id = 1'),
+    'block that has only read': ('BEGIN', 'SELECT count(*) FROM d'),
+}
+
+
+def ending(target, lane, cause, failure):
+    """(SQLSTATE, message) a statement that never finishes ends with, on one lane of one engine."""
+    with connect(target) as c:
+        # The timer under test, or a far one so that a lost cancel request fails the check instead of hanging it.
+        simple_failure(c, 'SET statement_timeout = 200' if cause == 'timeout' else 'SET statement_timeout = 30000')
+        for step in ENDING_LANES[lane]:
+            refused = simple_failure(c, step)
+            if refused is not None:
+                raise RuntimeError(f'{step} failed: {refused}')
+        timer = threading.Timer(0.4, c.cancel) if cause == 'cancel' else None
+        if timer:
+            timer.start()
+        try:
+            found = failure(c, SLOW)
+        finally:
+            if timer:
+                timer.join()
+            c.pgconn.exec_(b'ROLLBACK')
+        return None if found is None else tuple(found[:2])
+
+
+def endings(ramsql, postgres, check):
+    """A statement ended by its timer or by a cancel request: the same on every RAMSQL lane, and what PostgreSQL says.
+
+    In autocommit the statement runs on a read worker, inside a block that
+    has written on the exclusive lane, inside a block that has only read on
+    a read worker at the block's snapshot (a lazy block).
+    """
+    for cause in ('timeout', 'cancel'):
+        for name, failure in (('simple', simple_failure), ('extended', extended_failure)):
+            seen = {lane: ending(ramsql, lane, cause, failure) for lane in ENDING_LANES}
+            there = {lane: ending(postgres, lane, cause, failure) for lane in ENDING_LANES}
+            listing = '\n  '.join(f'{lane}: ramsql {seen[lane]} postgres {there[lane]}' for lane in ENDING_LANES)
+            check.true(f'ending by {cause}, {name}: every lane as PostgreSQL',
+                       all(seen[lane] is not None and seen[lane] == there[lane] for lane in ENDING_LANES), listing)
+            check.true(f'ending by {cause}, {name}: lanes agree', len(set(seen.values())) == 1, listing)
+            print(f'ENDING {cause} {name}\n  {listing}', flush=True)
 
 
 def main():
@@ -422,6 +458,7 @@ def main():
     check = Check()
     if a.only == 'errors':
         lane_errors(a.ramsql, a.postgres, check)
+        endings(a.ramsql, a.postgres, check)
         print(f'{check.count} comparisons, {len(check.failures)} failures')
         return 1 if check.failures else 0
     if a.only == 'chains':
@@ -454,6 +491,7 @@ def main():
     expected = answers(a.postgres)
     answers(a.ramsql, check, expected, 'after writes ')
     lane_errors(a.ramsql, a.postgres, check)
+    endings(a.ramsql, a.postgres, check)
     print(f'{check.count} comparisons, {len(check.failures)} failures')
     return 1 if check.failures else 0
 
