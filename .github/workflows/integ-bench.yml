@@ -150,7 +150,7 @@ jobs:
       fail-fast: false
       matrix:
         scope: [size-scaling-100000, size-scaling-1000000, sales-subset, sales-full]
-        rep: [1, 2, 3, 4]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       BENCH_JOB: ${{ matrix.scope }}-${{ matrix.rep }}
     steps:
