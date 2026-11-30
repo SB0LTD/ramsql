@@ -3295,6 +3295,10 @@ fn configureStore(target: *Store, options: Options) void {
     if (wall_clock.available) target.wall_clock = &wallClock;
     target.monotonic_clock = &monotonicClock;
     target.max_query_work = options.max_query_work;
+    // Lazy transaction blocks: lockStore gives every lazy block with a
+    // pending read its slot before a writer runs (flushLazyBlocks), which
+    // covers the standalone store, not a cluster's databases.
+    if (comptime @hasField(Store, "lazy_blocks_enabled")) target.lazy_blocks_enabled = !options.database_cluster;
     target.prepared_limit = options.max_prepared_transactions;
     target.interrupt_poll = if (parallel) &pollWorkerExecution else &pollInterrupts;
     target.zone_provider = .{ .context = @ptrCast(&zones), .lookup = &Zones.lookup };

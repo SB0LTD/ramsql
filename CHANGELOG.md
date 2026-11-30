@@ -6,6 +6,13 @@ later binary.
 
 ## Unreleased
 
+- macOS builds run parallel workers. ZPM's worker threads now have a
+  libc-linked backend, and macOS always links libc:
+  - pthreads on a stack the worker maps itself, with a guard page;
+  - wait/wake through pthread mutex and condition-variable buckets.
+  `--workers N` works there instead of failing with
+  `WorkersUnsupportedOnPlatform`. `tools/test_workers.py` and the macOS CI
+  job now run the multi-worker tests.
 - An active connection keeps its result and output pages between requests.
   - Each 1,000-row response used to give its pages back to the OS and fault
     them in again on the next request: about 2 MB of page faults and
@@ -56,7 +63,11 @@ later binary.
     lazy block that has read something.
   - A prepared PK lookup in a lazy block takes the fused read that
     autocommit takes, and the block keeps its unnamed portal after Sync as
-    in PostgreSQL.
+    in PostgreSQL. That portal is bound only when a later message could
+    observe it, so a stream of lookups never renders it.
+  - ZPM starts lazy blocks only for stores whose embedder flushes them
+    before writers (`lazy_blocks_enabled`): RAMSQL's standalone store, not
+    `--database-cluster` databases.
   - SERIALIZABLE blocks keep the exclusive lane.
   - `--reactor-stats` counts `exclusive` and `lazy` requests.
     `tools/test_lazy_blocks.py` checks visibility under concurrent writers,

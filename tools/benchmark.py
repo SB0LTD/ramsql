@@ -117,6 +117,15 @@ def process_memory(process):
                 kernel.CloseHandle(handle)
         except (OSError, AttributeError):
             return None
+    if sys.platform == "darwin":
+        # No /proc: ps reports resident and virtual size in KiB.
+        try:
+            fields = subprocess.run(["ps", "-o", "rss=,vsz=", "-p", str(process.pid)], capture_output=True,
+                                    text=True, timeout=10).stdout.split()
+            return {"rss_bytes": int(fields[0]) * 1024, "peak_rss_bytes": None,
+                    "virtual_bytes": int(fields[1]) * 1024, "source": "ps"}
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return None
     try:
         values = {}
         for line in Path(f"/proc/{process.pid}/status").read_text().splitlines():
