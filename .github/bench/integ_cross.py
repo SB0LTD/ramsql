@@ -102,6 +102,25 @@ STATEMENTS = [
     'SELECT count(*) FROM f WHERE val NOT IN (SELECT val FROM f WHERE grp < 5)',
     'SELECT count(*), sum(val) FROM f WHERE k IN (SELECT id FROM d WHERE x < 50)',
     'SELECT count(*) FROM d WHERE id IN (SELECT k FROM f WHERE val > 500000)',
+    # Correlated blocks whose keyed rows exceed the workspace (val has about
+    # 180,000 distinct values against 65,536 workspace rows): class mode.
+    'SELECT count(*) FROM f a WHERE a.id <= 3000 AND EXISTS (SELECT 1 FROM f b WHERE b.val = a.val AND b.id <> a.id)',
+    'SELECT a.id, (SELECT count(*) FROM f b WHERE b.val = a.val) FROM f a WHERE a.id <= 60 ORDER BY a.id',
+    'SELECT count(*) FROM f a WHERE a.grp = 3 AND a.id <= 40000 AND NOT EXISTS (SELECT 1 FROM f b WHERE b.val = a.val AND b.grp <> 3)',
+    'SELECT count(*) FROM f a WHERE a.id <= 60 AND a.val > (SELECT avg(b.val) FROM f b WHERE b.k = a.k)',
+    'SELECT count(*) FROM f a WHERE a.id > 199950 AND a.val IN (SELECT b.val FROM f b WHERE b.grp = a.grp AND b.id <= 150000)',
+    # Range correlations: answered from the inner rows sorted once.
+    'SELECT a.id, (SELECT count(*) FROM d WHERE d.id < a.k) FROM f a WHERE a.id <= 200 ORDER BY a.id',
+    'SELECT count(*) FROM d a WHERE a.id <= 1000 AND (SELECT count(*) FROM d b WHERE b.x <= a.x) > 2500',
+    'SELECT d.id, (SELECT max(f.val) FROM f WHERE f.k <= d.id AND f.grp = 2) FROM d WHERE d.id <= 12 ORDER BY d.id',
+    'SELECT count(*) FROM d a WHERE a.id <= 1500 AND EXISTS (SELECT 1 FROM d b WHERE b.x > a.x AND b.id < a.id)',
+    'SELECT a.id, (SELECT sum(b.x) FROM d b WHERE b.id BETWEEN a.id - 3 AND a.id + 3) FROM d a WHERE a.id <= 40 ORDER BY a.id',
+    # Aggregates over many-to-many joins whose rows exceed the workspace.
+    'SELECT count(*), sum(a.val), min(b.val) FROM f a JOIN f b ON b.k = a.k WHERE a.id <= 20000',
+    'SELECT a.grp, count(*), sum(b.val) FROM f a JOIN f b ON b.grp = a.grp AND b.id <= 300 WHERE a.id <= 3000 GROUP BY a.grp ORDER BY a.grp',
+    'SELECT d.x, count(*), sum(f.val + g.val) FROM d JOIN f ON f.k = d.id JOIN f g ON g.k = d.id WHERE d.id <= 50 GROUP BY d.x ORDER BY d.x',
+    'SELECT count(DISTINCT b.id) FROM f a JOIN f b ON b.k = a.k WHERE a.id <= 2000',
+    'SELECT a.grp, b.grp, count(*) FROM f a JOIN f b ON b.k = a.k WHERE a.id <= 10000 GROUP BY a.grp, b.grp ORDER BY a.grp, b.grp',
 ]
 
 PARAMETERIZED = [
