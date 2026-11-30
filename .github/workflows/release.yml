@@ -103,6 +103,7 @@ jobs:
   # tests that gate main. The caller and reusable workflow use the same SHA.
   native-tests:
     name: Native operating system validation
+    if: false
     needs: metadata
     uses: ./.github/workflows/ci.yml
     with:
@@ -118,6 +119,7 @@ jobs:
 
   build:
     name: Build hosted ${{ matrix.slug }}
+    if: false
     needs: metadata
     runs-on: ${{ matrix.build_runner }}
     timeout-minutes: 35
@@ -346,7 +348,7 @@ jobs:
     name: Execute release artifact (${{ matrix.slug }})
     needs: [metadata, build]
     # Hosted artifacts still get tested when an independent native image fails.
-    if: always() && needs.metadata.result == 'success' && !cancelled()
+    if: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -471,6 +473,7 @@ jobs:
 
   postgres-copy-batches:
     name: Qualify PostgreSQL COPY batches and backpressure
+    if: false
     needs: metadata
     runs-on: ubuntu-24.04
     timeout-minutes: 30

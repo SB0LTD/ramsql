@@ -23,7 +23,7 @@ COMPILER_HOSTS = {
 }
 # Full source pin for the native compiler candidate. Database and loader QEMU
 # probes must pass before it can produce a release bundle; never use a branch.
-NATIVE_SIG_REVISION = "385e9158e5de12e36b57dfaa83285be4a8839aa5"
+NATIVE_SIG_REVISION = "79133b7a0f3c355a5f5683aaa40625f1605a0ebc"
 NATIVE_SIG_BOOTSTRAP = {
     "tag": "sig-0.6.6-zig0.17.0.a31d24c",
     "asset": "sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz",
