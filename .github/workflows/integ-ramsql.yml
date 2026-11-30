@@ -94,6 +94,11 @@ jobs:
             python tools/test_postgres_tls.py --binary sig-out/bin/ramsql --workers "$workers" \
               --scratch "$RUNNER_TEMP/ramsql-tls-$workers" --report "$RUNNER_TEMP/ramsql-tls-$workers.json"
           done
+      - name: Statements at the block, WITH and expression-node defaults on worker stacks (1 and 4 workers)
+        if: ${{ !cancelled() }}
+        run: |
+          python .github/bench/integ_limits.py sig-out/bin/ramsql 4
+          python .github/bench/integ_limits.py sig-out/bin/ramsql 1
       - name: Cross-lane results against PostgreSQL 18.3 (this ReleaseSafe build)
         if: ${{ !cancelled() }}
         run: |
