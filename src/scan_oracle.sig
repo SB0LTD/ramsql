@@ -1278,19 +1278,28 @@ fn resultPath() !void {
     @memcpy(startup[8..][0..fields.len], fields);
     const ready = try wire.handle(&wire_db, startup[0 .. 8 + fields.len], output_region.bytes);
     if (ready.close) return error.WireFailed;
+    // The per-cell DataRow encoder, then batches (ZPM pg.batch_rows).
+    for ([_]bool{ false, true }) |batch| {
+        pg.batch_rows = batch;
+        try resultPathOnce(output_region.bytes, batch);
+    }
+    pg.batch_rows = true;
+}
+
+fn resultPathOnce(output: []u8, batch: bool) !void {
     var rows: usize = 0;
     var bytes: usize = 0;
     // The same scan returning ~1,000 rows, one row, and 2,000 rows.
-    const listed = try wireQuery("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", output_region.bytes, &rows, &bytes);
+    const listed = try wireQuery("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000", output, &rows, &bytes);
     const listed_rows = rows;
     const listed_bytes = bytes;
-    const counted = try wireQuery("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000", output_region.bytes, &rows, &bytes);
+    const counted = try wireQuery("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000", output, &rows, &bytes);
     const executor_listed = try timeSqlBest("SELECT id, val FROM t_1000000 WHERE grp = 3 AND val > 990000");
     const executor_counted = try timeSqlBest("SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 AND val > 990000");
     const per_row = (listed -| counted) / @max(listed_rows - 1, 1);
     const encode_per_row = ((listed -| executor_listed) -| (counted -| executor_counted)) / @max(listed_rows - 1, 1);
-    print("{{\"result_path\":\"s1000000_filter\",\"rows\":{d},\"wire_bytes\":{d},\"server_ns\":{d},\"count_server_ns\":{d},\"executor_ns\":{d},\"count_executor_ns\":{d},\"server_ns_per_returned_row\":{d},\"encode_ns_per_returned_row\":{d}}}\n", .{
-        listed_rows, listed_bytes, listed, counted, executor_listed, executor_counted, per_row, encode_per_row });
+    print("{{\"result_path\":\"s1000000_filter\",\"batch_rows\":{},\"rows\":{d},\"wire_bytes\":{d},\"server_ns\":{d},\"count_server_ns\":{d},\"executor_ns\":{d},\"count_executor_ns\":{d},\"server_ns_per_returned_row\":{d},\"encode_ns_per_returned_row\":{d}}}\n", .{
+        batch, listed_rows, listed_bytes, listed, counted, executor_listed, executor_counted, per_row, encode_per_row });
 }
 
 /// Best single execution of `repeat` (after one warm run).
