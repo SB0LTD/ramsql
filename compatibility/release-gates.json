@@ -23,7 +23,10 @@
       "routine_schema_defaults_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46005923853",
       "routine_images_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46014842554",
       "view_return_rules_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46033230142",
-      "view_return_rules_contract_evidence": "https://github.com/SB0LTD/zpm/actions/runs/46036894578"
+      "view_return_rules_contract_evidence": "https://github.com/SB0LTD/zpm/actions/runs/46036894578",
+      "consolidated_wave_source_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46465790931",
+      "consolidated_wave_inventory_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46465790154",
+      "consolidated_wave_scope": "Source 35df4dd1 / ZPM aa904f94 on verified Sig 0.6.6 passes all four PG16/18 memory/durable lanes. Each durable lane completes 50 stock, 10 large-object archive and 13 file/permission checks, including actual plain/custom round trips both directions; newer-server refusal is a failure. Full native/exact-artifact and Sig 0.6.7 qualification remain pending. Finite inventory/probes do not establish full PostgreSQL parity."
     },
     {
       "id": "implemented_subset_durability",
@@ -71,7 +74,9 @@
       "paired_wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45457930323",
       "wide_sales_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45449777771",
       "requirement": "Qualify published artifacts across the original full suite and production-like workloads, including multi-table reads and durable concurrency.",
-      "qualified": "The wider published image passed the three capacity probes and both mixed sales workloads. Its eight-client million-row lookup measured 2.04x PostgreSQL in the paired hosted run and 1.84x on the earlier runner, both with opt-in Linux loopback reply caching. The full gate and production workload comparison remain open."
+      "qualified": "The wider published image passed the three capacity probes and both mixed sales workloads. Its eight-client million-row lookup measured 2.04x PostgreSQL in the paired hosted run and 1.84x on the earlier runner, both with opt-in Linux loopback reply caching. The full gate and production workload comparison remain open.",
+      "consolidated_wave_correctness_evidence": "https://github.com/benor1470/dbMeter/actions/runs/46464531096",
+      "consolidated_wave_scope": "Runtime-identical c929d974 passes original JDBC checks and all six complete fetch-all datasets through 1M on all three engines at unchanged workspace/result budgets. Timed decision pending; previous full decision 7/16. Keep all 119 original inputs and unchanged all-16 >=2x/p99/trial-separation gate; application read cache disabled."
     },
     {
       "id": "operations",

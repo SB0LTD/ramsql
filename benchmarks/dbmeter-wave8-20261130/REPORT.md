@@ -39,7 +39,31 @@ snapshot and cleanup rules. PostgreSQL archive harnesses select the requested
 major profile, and a newer-server refusal fails qualification instead of being
 counted as a completed round trip.
 
-## Required fresh CI
+## Completed CI reports on Sig 0.6.6
+
+[Source CI 46465790931](https://github.com/SB0LTD/ramsql/actions/runs/46465790931)
+passes all four PG16/PG18 memory/durable lanes. Each durable lane completes
+50 stock tooling, 10 large-object archive and 13 file/permission checks, with
+actual plain/custom archive round trips both directions. No newer-server
+refusal is counted as a success. Binary hashes agree within each lane.
+The [strict inventory](https://github.com/SB0LTD/ramsql/actions/runs/46465790154)
+is also green. The native OS suites and full release matrix are still pending.
+
+[dbMeter 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
+passes the original JDBC checks and all six complete fetch-all datasets through
+1M on RAMSQL, PostgreSQL and IRDB. Every value, unique ID and exact row count
+is checked at unchanged workspace/result budgets. The timed decision is still
+pending. This campaign uses runtime-identical `c929d974`; `35df4dd1` changes only
+the stock-tool fixture's duplicate native-table creation.
+The [report index](qualified-report-index.json) records source and report hashes;
+the retained JSON files come from those completed CI artifacts.
+
+Additional local checks on the same ReleaseSafe binary pass lazy transaction
+blocks (7,927 assertions), statement reuse (11,537), PK requests (4,224), response
+framing (805,324) and abandoned-peer cleanup. These verify implementation paths
+and returned values; they do not qualify comparative performance.
+
+## Remaining qualification
 
 Do not merge based on predecessor or diagnostic runs. Require the combined
 source/native OS matrix, real PG16/18 plain/custom archives in both directions,

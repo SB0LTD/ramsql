@@ -1,27 +1,37 @@
 # dbMeter requirement qualification
 
-The current candidate adopts ZPM `64e996b6`, based on main `f062c770`, including the merged wave-5/6
-SQL, planner, domains/routines, temporary-table, privilege and catalog work.
-Reusable implementation remains pure Sig in ZPM. RAMSQL uses an immutable
-commit archive and verified SHA256; no sibling dependency or runtime shim.
+The 30 November consolidation candidate is RAMSQL `35df4dd1`, pinned to pure-Sig
+ZPM `aa904f94` by immutable archive and verified SHA256. It combines the team's
+planner, narrow analytics, PK/read path, capacity and locking work with bounded
+PostgreSQL result streaming, strict complete-frame WAL recovery and explicit
+PG16/PG18 tooling profiles. Shared implementation stays in ZPM; server policy
+and independent integration qualification stay here.
 
-The preceding RAMSQL main `17f3301e` still used ZPM `61f24e5e`. Its completed
-[reviewer CI run](https://github.com/benor1470/dbMeter/actions/runs/46082654438)
-passed all original correctness and capacity checks, plus all six legacy JDBC
-checks on both RAMSQL and native PostgreSQL. All 16 timed cases were scored;
-**7/16 met the complete significant-advantage gate**. Prepared lookups, the
-single-client million-row filter and both sales mixes still missed criteria.
-This run disabled RAMSQL's application read cache and enabled the indexed IRDB
-reference's vendor cache. Earlier cached or selected-query wins remain scoped
-to their own pins and settings. The 2x target has not changed.
+[Source CI 46465790931](https://github.com/SB0LTD/ramsql/actions/runs/46465790931)
+passes all four PG16/PG18 memory/durable lanes. Downloaded durable reports for
+each major contain **50/50 stock tooling**, **10/10 large-object archives** and
+**13/13 file/permission** checks. They perform plain/custom archives in both
+directions, record a consistent binary hash within each lane, and contain no
+newer-server refusal. The unchanged strict inventory is green in
+[46465790154](https://github.com/SB0LTD/ramsql/actions/runs/46465790154).
+Native OS and the complete exact-artifact release matrix remain pending; these
+source results do not qualify a later binary or SDK.
 
-The new pin requires a fresh campaign. The first `4a78bff9` qualification exposed
-a temporary-namespace rollback regression (strict inventory 105/106) and a public
-SERIAL default that stock PG16/18 could not restore under an empty search path.
-Merged ZPM #369 addresses the first; [ZPM #370](https://github.com/SB0LTD/zpm/pull/370)
-adds parse-only/failed-publication lifecycle coverage and fixes sequence-default
-deparsing. Fresh unchanged CI must qualify the consolidated fixes. An older run
-or a passing SQL feature probe cannot qualify a later source or performance claim.
+[dbMeter campaign 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
+uses runtime-identical source `c929d974`: the follow-up only corrects duplicate
+native-table creation in the stock-tool test fixture. It passes all six full
+fetch-all results on RAMSQL, PostgreSQL and IRDB at unchanged workspace/result
+budgets, checking every value, unique ID and exact count through 1M. The original
+500-row JDBC checks also pass with all 119 frozen inputs intact. Timed size and
+1M/5M sales campaigns are still running. Hosted SDK is checksum-verified Sig
+0.6.6; release and requalification on Sig 0.6.7 remain required.
+
+The latest completed predecessor campaign
+[46292319728](https://github.com/benor1470/dbMeter/actions/runs/46292319728)
+passed correctness but only **7/16 complete performance gates**. RAMSQL's
+application read cache remains disabled; the indexed IRDB reference retains its
+disclosed vendor cache. Neither older nor selected-query results qualify the
+current source or an overall advantage claim. The 2x target has not changed.
 
 | Required boundary | Qualification |
 | --- | --- |
@@ -43,11 +53,13 @@ The [reviewer workflow PR](https://github.com/benor1470/dbMeter/pull/2) remains
 unmerged until its complete advantage decision is green. Its
 `ci/REQUIREMENTS.md` maps the individual requirements and exclusions. Fetch-all
 and the legacy update mix are outside the established 16-case speed matrix.
-Fetch-all has a separate mandatory correctness gate. The new runtime fails the
-original 10K-row fetch-all query with 54000 WorkspaceCapacity at the normal
-4096 workspace/2048 result-row benchmark budgets. Bounded resumable execution
-and wire output remain open; increasing buffers to fit one dataset or rewriting
-the SQL with LIMIT/pagination is not a fix. The gate retains this failure.
+Fetch-all has a separate mandatory correctness gate. The former
+10K/100K/1M `54000 WorkspaceCapacity` failures are fixed for eligible direct
+column projections by one pinned MVCC snapshot and bounded owned result/wire
+batches. No original SQL is paginated and the normal 4096 workspace/2048 result
+budgets are retained. General resumable filtered, sorted, joined and expression
+results remain open, along with SQL cursor streaming and multiple simultaneous
+streaming scans per connection. Existing finite limits remain documented.
 Correctness coverage of updates/rollback does not establish their speed.
 Broader PostgreSQL parity and 100M production qualification remain separate
 open gates. No production or universal-performance claim follows from this file.

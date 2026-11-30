@@ -1,5 +1,40 @@
 # RAMSQL gap-closing plan
 
+## Consolidated wave — qualification checkpoint, 30 November 2026
+
+RAMSQL `35df4dd1` pins ZPM `aa904f94`, combining planner/analytics/PK work with
+bounded direct-projection result streaming, matching-major tooling profiles and
+strict WAL corruption refusal. Source CI
+[46465790931](https://github.com/SB0LTD/ramsql/actions/runs/46465790931) passes
+PG16/PG18 memory and durable lanes. Each major completes 50 stock, 10 large-object
+archive and 13 file/permission checks, with real plain/custom archive round trips
+both directions and no version-refusal substitute. Strict inventory
+[46465790154](https://github.com/SB0LTD/ramsql/actions/runs/46465790154) is green.
+Native OS and full exact-artifact/SB0 release qualification are still pending.
+
+The new reviewer
+[campaign 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
+passes every full fetch-all value/count through 1M on all three engines using
+runtime-identical `c929d974` and unchanged workspace/result budgets. Thus the
+older direct fetch-all capacity failure below is historical. Original JDBC
+checks pass; the full timed and actual 1M/5M sales decision is pending. Keep
+benchmark PR2 unmerged unless all 16 unchanged significant-advantage gates pass.
+The latest completed predecessor remains 7/16, with no application read cache.
+
+Debug/ReleaseSafe ZPM contracts and actual Linux 4 MiB-stack PostgreSQL/stream/temp
+execution pass locally. The integrated server also passes lazy-block visibility,
+retained plans, PK protocol, response framing, abandoned-peer cleanup, bounded
+streaming and strict persistence checks. These are correctness checks, not CI
+performance qualification. See [the requirement map](DBMETER_REQUIREMENTS.md) and
+[combined evidence](../benchmarks/dbmeter-wave8-20261130/REPORT.md).
+
+After consolidated merges, publish the requested Sig 0.6.7 SDK, verify its manifest
+and immutable source/asset hashes, and rerun downstream qualification on those
+exact pins. Do not transfer Sig 0.6.6 measurements to the new SDK. General
+resumable filtered/sorted/joined/expression results, broader PostgreSQL/tooling
+coverage, other dialects and production qualification remain separate open work.
+The dated sections below retain their original observations.
+
 ## Wave-5/6 dbMeter requalification — pending, 28 November 2026
 
 The candidate adopts ZPM `64e996b6` (main `f062c770` plus ZPM #370) after the latest merged SQL/planner,
