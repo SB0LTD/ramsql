@@ -204,13 +204,8 @@ def main():
     import psycopg
     capabilities=json.loads(subprocess.check_output([str(binary),'--capabilities']))
     if sys.platform!='darwin':assert capabilities['libc_linked'] is False,'Windows/Linux runtime must not link allocator-backed CRT/pthreads'
-    if not capabilities['native_workers_available']:
-        assert sys.platform=='darwin','Windows/Linux release binaries must provide native no-heap workers'
-        rejected=subprocess.run([str(binary),'--capabilities','--workers','2'],capture_output=True)
-        assert rejected.returncode!=0 and b'WorkersUnsupportedOnPlatform' in rejected.stderr,rejected
-        print(json.dumps(dict(suite='workers',passed=True,workers=1,worker_execution=False,
-            unsupported_rejected=True,note='No native no-heap thread primitive for this binary; no multicore test/claim')))
-        return
+    # macOS links libc and starts its workers with pthreads (ZPM worker_thread).
+    assert capabilities['native_workers_available'],'every release binary must provide native workers'
     parallel_caps=json.loads(subprocess.check_output([str(binary),'--capabilities','--workers','4']))
     assert parallel_caps['parallel_simple_reads'] and parallel_caps['sql_execution_workers']==4
     assert parallel_caps['parallel_extended_reads']

@@ -6,6 +6,13 @@ later binary.
 
 ## Unreleased
 
+- macOS builds run parallel workers. ZPM's worker threads now have a
+  libc-linked backend, and macOS always links libc:
+  - pthreads on a stack the worker maps itself, with a guard page;
+  - wait/wake through pthread mutex and condition-variable buckets.
+  `--workers N` works there instead of failing with
+  `WorkersUnsupportedOnPlatform`. `tools/test_workers.py` and the macOS CI
+  job now run the multi-worker tests.
 - An active connection keeps its result and output pages between requests.
   - Each 1,000-row response used to give its pages back to the OS and fault
     them in again on the next request: about 2 MB of page faults and

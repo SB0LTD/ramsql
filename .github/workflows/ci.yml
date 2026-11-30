@@ -135,7 +135,7 @@ jobs:
       - name: Test PostgreSQL idle transaction expiry and lock release
         run: |
           $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
-          [int[]]$workers = if ($env:RUNNER_OS -eq 'macOS') { @(1) } else { @(1, 4) }
+          [int[]]$workers = @(1, 4)
           python tools/test_pg_idle_transaction.py --binary $binary --report sig-out/idle-transaction.json --workers @workers
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/test_pg_transaction_timeout.py --binary $binary --report sig-out/transaction-timeout.json --workers @workers
@@ -182,9 +182,10 @@ jobs:
       # Debug frames are several times larger than optimized ones; a Debug
       # reactor once overflowed its 4 MiB stack on the first query.
       - name: Require native workers to serve queries in a Debug build
-        if: runner.os != 'macOS'
         run: |
-          & $env:SIG build --prefix .sig-cache/debug-workers
+          $arguments = @('build', '--prefix', '.sig-cache/debug-workers')
+          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
+          & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $binary = if ($env:RUNNER_OS -eq "Windows") { ".sig-cache/debug-workers/bin/ramsql.exe" } else { ".sig-cache/debug-workers/bin/ramsql" }
           python tools/test_workers.py --smoke --binary $binary
@@ -199,8 +200,7 @@ jobs:
       - name: Kill RAMSQL at checkpoint publication and WAL handoff boundaries
         run: |
           $suffix = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
-          $arguments = @('--fixture', "sig-out/bin/contract-checkpoint-startup$suffix")
-          if ($env:RUNNER_OS -ne 'macOS') { $arguments += '--concurrent' }
+          $arguments = @('--fixture', "sig-out/bin/contract-checkpoint-startup$suffix", '--concurrent')
           python tools/test_checkpoint_runtime.py @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
