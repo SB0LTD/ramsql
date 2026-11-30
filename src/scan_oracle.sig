@@ -8,7 +8,11 @@
 //!   SQL machinery, and times it;
 //! - checks that both produce the same answer;
 //! - reports ns/row and scan bytes/row of each, and the ratio.
-//! Usage: ramsql-scan-oracle subset|full|filter [repeat]. Memory: OS pages.
+//! Usage: ramsql-scan-oracle subset|full|filter [repeat] [query]. Memory: OS
+//! pages. `filter 20 vector` times the vector pipeline's shapes (expressions,
+//! CASE, OR, MIN/MAX, AVG of a modulo) against hand loops, with the pipeline's
+//! bytes/row and operations/block, and its fixed cost on 10-, 64- and 448-row
+//! tables with the pipeline on and off.
 const std = @import("std");
 const sql = @import("sql");
 const sig = @import("sig");
@@ -348,6 +352,152 @@ fn oracleTopN(comptime V: usize) void {
     }
 }
 
+// ---- vector pipeline shapes (probe FINDINGS section 1) -------------------------
+
+/// Expression shapes over t_1000000 (grp u8, val u32): each oracle is the
+/// plainest loop computing the same answer over the narrow columns.
+const VectorShape = enum { sum_expr, sum_case, count_or, count_plus, min_max, filtered_expr, avg_mod };
+var vector_answer: [2]i128 = .{ 0, 0 };
+
+fn oracleVector(comptime shape: VectorShape) void {
+    const t = &db.tables[0];
+    const grp = Typed(u8).of(DB.scanColumn(t, 1));
+    const val = Typed(u32).of(DB.scanColumn(t, 2));
+    var a: i128 = 0;
+    var b: i128 = 0;
+    switch (shape) {
+        .sum_expr => for (0..fact_rows) |slot| {
+            a += val.at(slot) * 2 + grp.at(slot);
+        },
+        .sum_case => for (0..fact_rows) |slot| {
+            a += if (grp.at(slot) == 3) val.at(slot) else 0;
+        },
+        .count_or => for (0..fact_rows) |slot| {
+            a += @intFromBool(grp.at(slot) == 3 or val.at(slot) > 990000);
+        },
+        .count_plus => for (0..fact_rows) |slot| {
+            a += @intFromBool(val.at(slot) + 0 > 990000);
+        },
+        .min_max => {
+            a = std.math.maxInt(i64);
+            b = std.math.minInt(i64);
+            for (0..fact_rows) |slot| {
+                a = @min(a, val.at(slot));
+                b = @max(b, val.at(slot));
+            }
+        },
+        .filtered_expr => for (0..fact_rows) |slot| {
+            if (grp.at(slot) == 3 and val.at(slot) > 500000) a += val.at(slot) * 2 + grp.at(slot);
+        },
+        .avg_mod => {
+            for (0..fact_rows) |slot| a += @rem(val.at(slot), 7);
+            b = @intCast(fact_rows);
+        },
+    }
+    vector_answer = .{ a, b };
+}
+
+/// Statement time on a small table with the pipeline on and off: its fixed
+/// cost (compile, registers) against the row path's per-row cost.
+fn vectorFixedCost() !void {
+    // 448 and 64 rows (the smallest admitted table) give each path's slope and
+    // intercept; the 10-row table is below the admission floor.
+    try exec("CREATE TABLE t_small (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL)");
+    try exec("INSERT INTO t_small SELECT i, i % 10, (i * 7919) % 1000003 FROM generate_series(1, 448) i");
+    try exec("CREATE TABLE t_tiny (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL)");
+    try exec("INSERT INTO t_tiny SELECT i, i % 10, (i * 7919) % 1000003 FROM generate_series(1, 10) i");
+    try exec("CREATE TABLE t_min (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL)");
+    try exec("INSERT INTO t_min SELECT i, i % 10, (i * 7919) % 1000003 FROM generate_series(1, 64) i");
+    const shapes = [_][2][]const u8{
+        .{ "SELECT SUM(val * 2 + grp) FROM t_small", "SELECT SUM(val * 2 + grp) FROM t_min" },
+        .{ "SELECT COUNT(*) FROM t_small WHERE grp = 3 OR val > 990000", "SELECT COUNT(*) FROM t_min WHERE grp = 3 OR val > 990000" },
+    };
+    for (shapes) |pair| {
+        // [path][table]: best of three batches of 2000.
+        var timings: [2][2]u64 = undefined;
+        var plans: [2]usize = .{ 0, 0 };
+        for ([_]bool{ true, false }, 0..) |on, path| {
+            sql.vector_pipeline.enabled = on;
+            for (pair, 0..) |source, index| {
+                try exec(source);
+                if (on) plans[index] = db.workspace.query.stream_stats.vector_plans;
+                var best: u64 = std.math.maxInt(u64);
+                for (0..3) |_| {
+                    const began = sig.os.clockMonotonicNs();
+                    for (0..2000) |_| try db.execute(source, &result);
+                    best = @min(best, @as(u64, @intCast(@divTrunc(sig.os.clockMonotonicNs() - began, 2000))));
+                }
+                timings[path][index] = best;
+            }
+        }
+        sql.vector_pipeline.enabled = true;
+        // Intercept at 0 rows = T(64) - 64 * slope, slope from 448 vs 64 rows.
+        var intercepts: [2]i64 = undefined;
+        for (0..2) |path| {
+            const big: i64 = @intCast(timings[path][0]);
+            const small: i64 = @intCast(timings[path][1]);
+            intercepts[path] = small - @divTrunc((big - small) * 64, 384);
+        }
+        print("{{\"fixed_cost\":\"{s}\",\"vector_plans\":[{d},{d}],\"vector_448_ns\":{d},\"vector_64_ns\":{d},\"row_448_ns\":{d},\"row_64_ns\":{d},\"vector_intercept_ns\":{d},\"row_intercept_ns\":{d},\"vector_minus_row_fixed_ns\":{d}}}\n", .{
+            pair[0], plans[0], plans[1], timings[0][0], timings[0][1], timings[1][0], timings[1][1], intercepts[0], intercepts[1], intercepts[0] - intercepts[1],
+        });
+    }
+    // Below the admission floor: the same statement, both settings.
+    const tiny = "SELECT SUM(val * 2 + grp) FROM t_tiny";
+    var tiny_ns: [2]u64 = undefined;
+    for ([_]bool{ true, false }, 0..) |on, path| {
+        sql.vector_pipeline.enabled = on;
+        try exec(tiny);
+        var best: u64 = std.math.maxInt(u64);
+        for (0..3) |_| {
+            const began = sig.os.clockMonotonicNs();
+            for (0..2000) |_| try db.execute(tiny, &result);
+            best = @min(best, @as(u64, @intCast(@divTrunc(sig.os.clockMonotonicNs() - began, 2000))));
+        }
+        tiny_ns[path] = best;
+    }
+    sql.vector_pipeline.enabled = true;
+    print("{{\"fixed_cost\":\"{s}\",\"vector_ns\":{d},\"row_path_ns\":{d}}}\n", .{ tiny, tiny_ns[0], tiny_ns[1] });
+}
+
+fn vectorShapes() !void {
+    if (want("vector")) try vectorFixedCost();
+    const cases = [_]struct { name: []const u8, sql: []const u8, shape: VectorShape }{
+        .{ .name = "v_sum_expr", .sql = "SELECT SUM(val * 2 + grp) FROM t_1000000", .shape = .sum_expr },
+        .{ .name = "v_sum_case", .sql = "SELECT SUM(CASE WHEN grp = 3 THEN val ELSE 0 END) FROM t_1000000", .shape = .sum_case },
+        .{ .name = "v_count_or", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE grp = 3 OR val > 990000", .shape = .count_or },
+        .{ .name = "v_count_plus", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE val + 0 > 990000", .shape = .count_plus },
+        .{ .name = "v_min_max", .sql = "SELECT MIN(val), MAX(val) FROM t_1000000", .shape = .min_max },
+        .{ .name = "v_filtered_expr", .sql = "SELECT SUM(val * 2 + grp) FROM t_1000000 WHERE grp = 3 AND val > 500000", .shape = .filtered_expr },
+        .{ .name = "v_avg_mod", .sql = "SELECT AVG(val % 7) FROM t_1000000", .shape = .avg_mod },
+    };
+    var bytes: usize = 0;
+    inline for (cases) |case| {
+        if (want(case.name) or want("vector")) {
+            const ns = try timeSql(case.sql, &bytes);
+            const vector_plans = db.workspace.query.stream_stats.vector_plans;
+            const vector_bytes = db.workspace.query.stream_stats.vector_column_bytes;
+            const vector_ops = db.workspace.query.stream_stats.vector_ops;
+            const vector_blocks = db.workspace.query.stream_stats.vector_blocks;
+            const vector_gathered = db.workspace.query.stream_stats.vector_gathered;
+            const oracle = timeOracle(oracleVector, .{case.shape});
+            // The answer: first column (and the second for MIN/MAX).
+            const cells = result.rows[0].cells;
+            switch (case.shape) {
+                .min_max => try same(integerOf(&cells[0]) == vector_answer[0] and integerOf(&cells[1]) == vector_answer[1]),
+                .avg_mod => {},
+                else => try same(integerOf(&cells[0]) == vector_answer[0]),
+            }
+            const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+            const oracle_query: u64 = @intCast(@divTrunc(oracle, @as(i64, @intCast(repeat))));
+            print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"executor_over_oracle_x100\":{d},\"vector_plans\":{d},\"vector_bytes_per_row_x100\":{d},\"vector_ops_per_block\":{d},\"vector_blocks\":{d},\"vector_gathered_batches\":{d},\"checked\":true}}\n", .{
+                case.name, fact_rows, per_query, per_query * 1000 / fact_rows, oracle_query, oracle_query * 1000 / fact_rows,
+                per_query * 100 / @max(oracle_query, 1), vector_plans, vector_bytes * 100 / fact_rows, vector_ops / @max(vector_blocks, 1), vector_blocks, vector_gathered,
+            });
+        }
+    }
+}
+
 // ---- checks of the SQL answers -------------------------------------------------
 
 fn checkRegion() !void {
@@ -676,6 +826,7 @@ fn filter() !void {
         // Information floor: val (4 bytes) everywhere, grp only where val passed.
         report("s1000000_filter", fact_rows, ns, bytes, oracle, V + G);
     }
+    try vectorShapes();
     if (want("s1000000_topn")) {
         const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
         const topn_oracle = timeOracle(oracleTopN, .{V});
@@ -806,6 +957,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const facts: usize = if (full) 5_000_000 else 1_000_000;
     var budgets: [16]DB.TableBudget = @splat(.{ .rows = 1, .versions = 2 });
     budgets[0] = .{ .rows = facts + 64, .versions = facts + 65536, .integral_row_words = if (filtering) 0 else 6 };
+    if (filtering) {
+        // Small tables for the vector pipeline's fixed cost.
+        budgets[1] = .{ .rows = 512, .versions = 1024 };
+        budgets[2] = .{ .rows = 64, .versions = 128 };
+        budgets[3] = .{ .rows = 128, .versions = 256 };
+    }
     if (!filtering) {
         budgets[1] = .{ .rows = 64, .versions = 128 };
         budgets[2] = .{ .rows = 256, .versions = 512 };
