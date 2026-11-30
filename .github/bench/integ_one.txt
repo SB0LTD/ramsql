@@ -1,4 +1,4 @@
-c31e84113c2c8c8402a27ccefdcb889e2f73296b
-sql-integration-order sql-equivalent-forms sql-decorrelate
+da92750a7e92e4eca0f296ff34d0ec289f23ee63
+sql-integration-order sql-read-messages sql-chains sql-limits sql-pk-path sql-equivalent-forms parallel-read sql-compact-scan sql-decorrelate
 ReleaseSafe
 -Dlink-libc=false
