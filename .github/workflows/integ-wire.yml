@@ -1,0 +1,80 @@
+name: Integration, one wire test on two ZPM pins (diagnostic)
+
+# Diagnostic branch only: never merged. Builds RAMSQL at the candidate's ZPM
+# pin and at the pin before the read-context report audit, and runs
+# tools/test_server.py's test_read_error_reports on each: it must pass on
+# the candidate and fail on the earlier pin with the stale text, which shows
+# that the wire case catches what the ZPM change fixes.
+on:
+  push:
+    branches: ['bench/integ-wire*']
+
+permissions:
+  contents: read
+
+jobs:
+  wire:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pin: candidate, expect: pass}
+          - {pin: da92750a7e92e4eca0f296ff34d0ec289f23ee63, hash: 7291ea0d10d892bb6bbdf7a9328a10c7fa31220231868f4c5e646eb858555e8c, expect: stale}
+    env:
+      SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+      SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig and the no-libc runtime
+        run: |
+          lscpu | grep -E 'Model name'; cat .github/bench/candidate.txt
+          curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "$SIG_URL"
+          echo "$SIG_SHA256  $RUNNER_TEMP/sig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk" && tar -xJf "$RUNNER_TEMP/sig.tar.xz" -C "$RUNNER_TEMP/sdk"
+          SIG=$(find "$RUNNER_TEMP/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$RUNNER_TEMP/sig-runtime" --github-env "$GITHUB_ENV"
+      - name: Pin ZPM ${{ matrix.pin }}
+        if: ${{ matrix.pin != 'candidate' }}
+        run: |
+          sed -i "s#zpm/archive/[0-9a-f]\{40\}\.tar\.gz#zpm/archive/${{ matrix.pin }}.tar.gz#; s#\.hash = \"[0-9a-f]\{64\}\"#.hash = \"${{ matrix.hash }}\"#" build.sig.zon
+      - name: Build RAMSQL (ReleaseSafe)
+        run: |
+          grep -o 'zpm/archive/[0-9a-f]*' build.sig.zon
+          "$SIG" build -Doptimize=ReleaseSafe
+      - name: test_read_error_reports with 4 workers and with 1 (expect ${{ matrix.expect }})
+        run: |
+          cat > "$RUNNER_TEMP/one.py" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, 'tools')
+          import test_server
+          test_server.Server.test_workers = int(sys.argv[1])
+          with test_server.Server(Path('sig-out/bin/ramsql').resolve()) as server:
+              test_server.test_read_error_reports(server)
+          print(f'test_read_error_reports with {sys.argv[1]} worker(s): pass, {test_server.assertions} assertions')
+          PY
+          python -m pip install -q -r tools/requirements-test.txt
+          rc4=0; python "$RUNNER_TEMP/one.py" 4 > "$RUNNER_TEMP/w4.log" 2>&1 || rc4=$?
+          rc1=0; python "$RUNNER_TEMP/one.py" 1 > "$RUNNER_TEMP/w1.log" 2>&1 || rc1=$?
+          echo "4 workers rc=$rc4"; tail -4 "$RUNNER_TEMP/w4.log"; echo "1 worker rc=$rc1"; tail -4 "$RUNNER_TEMP/w1.log"
+          { echo "### test_read_error_reports, ZPM ${{ matrix.pin }}"; echo '```'; echo "4 workers rc=$rc4"; tail -2 "$RUNNER_TEMP/w4.log" | cut -c1-600; echo "1 worker rc=$rc1"; tail -2 "$RUNNER_TEMP/w1.log" | cut -c1-600; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ matrix.expect }}" = pass ]; then
+            [ $rc4 -eq 0 ] && [ $rc1 -eq 0 ]
+          else
+            # Before the audit: read workers repeat the refused statement's text; one worker has no read context.
+            [ $rc4 -ne 0 ] && grep -q "Bind with 257 result formats was told" "$RUNNER_TEMP/w4.log" && [ $rc1 -eq 0 ]
+          fi
+      - name: Sizes and capacities of the hosted profile (the figures CAPACITY.md quotes)
+        if: ${{ matrix.pin == 'candidate' }}
+        run: |
+          SIG_LIB_DIR="$RUNNER_TEMP/sig-runtime/lib" "$SIG" build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dtables=32 -Dcolumns=9 -Dtext-bytes=200 -Dintegral-version-banks=true --prefix "$RUNNER_TEMP/hosted"
+          sha256sum "$RUNNER_TEMP/hosted/bin/ramsql"
+          "$RUNNER_TEMP/hosted/bin/ramsql" --capabilities
+          "$RUNNER_TEMP/hosted/bin/ramsql" --machine-capacity --workers 4 --max-clients 12
+          size "$RUNNER_TEMP/hosted/bin/ramsql"

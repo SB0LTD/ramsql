@@ -18,7 +18,19 @@ and on native PostgreSQL over the same data and must return the same rows:
 - from four connections at once (scans stay on their reactors) and from
   one connection alone (scans may take lane helpers).
 
-usage: python3 integ_cross.py --ramsql 127.0.0.1:55630/ramsql --postgres 127.0.0.1:55620/postgres [--rows 200000]
+Long chains (the planner lane's chain flattening) are statements of the
+list: a 1,000-predicate AND, a 500-term OR that becomes an IN list, a
+200-term sum.
+
+Failures are compared between RAMSQL's two lanes, not with PostgreSQL's
+wording: every statement of ERRORS fails once on a read worker (autocommit)
+and once on the exclusive lane (inside a block that has written), in the
+simple and the extended protocol, and SQLSTATE, message, DETAIL, HINT and
+position must be the same on both. A refusal for --work-rows or
+--result-rows must name its option on both. PostgreSQL's SQLSTATE is
+printed beside each for information.
+
+usage: python3 integ_cross.py --ramsql 127.0.0.1:55630/ramsql --postgres 127.0.0.1:55620/postgres [--rows 200000] [--only errors]
 """
 import argparse
 import sys
@@ -123,6 +135,56 @@ STATEMENTS = [
     'SELECT a.grp, b.grp, count(*) FROM f a JOIN f b ON b.k = a.k WHERE a.id <= 10000 GROUP BY a.grp, b.grp ORDER BY a.grp, b.grp',
 ]
 
+
+def chains():
+    """Chains far longer than the expression depth (64): bounded by expr_nodes only."""
+    conjunction = ' AND '.join(f'val <> {7 * n}' for n in range(1, 1001))
+    disjunction = ' OR '.join(f'id = {397 * n}' for n in range(1, 501))
+    pairs = ' OR '.join(f'(grp = {n % 10} AND val = {n * 1999})' for n in range(1, 301))
+    total = ' + '.join(['val'] + [str(n) for n in range(1, 200)])
+    labels = ' OR '.join(f'd.x = {n}' for n in range(0, 100, 2))
+    return [
+        f'SELECT count(*), sum(val) FROM f WHERE id <= 20000 AND {conjunction}',
+        f'SELECT count(*), sum(val) FROM f WHERE {disjunction}',
+        f'SELECT id, val FROM f WHERE {disjunction} ORDER BY id LIMIT 25',
+        f'SELECT count(*) FROM f WHERE id <= 20000 AND ({pairs})',
+        f'SELECT id, {total} AS s FROM f WHERE id <= 5 ORDER BY id',
+        f'SELECT sum({total}) FROM f WHERE grp = 3',
+        f'SELECT count(*) FROM f a JOIN d ON d.id = a.k AND ({labels}) WHERE a.id <= 5000',
+    ]
+
+
+STATEMENTS += chains()
+
+# Statements that fail, with the server option a refusal must name. Data
+# errors and refusals are raised while the statement runs, so the read
+# worker words them itself; the others fail while binding.
+ERRORS = [
+    ('SELECT (val + 40000)::int2 FROM f WHERE id <= 10', None),
+    ('SELECT sqrt(val - 2000000) FROM f WHERE id <= 10', None),
+    ('SELECT ln(val - 2000000) FROM f WHERE id <= 10', None),
+    ('SELECT power(val - val, -1) FROM f WHERE id <= 10', None),
+    ('SELECT 1 / (grp - grp) FROM f WHERE id <= 10', None),
+    ('SELECT name::int FROM f WHERE id <= 10', None),
+    ('SELECT name::date FROM f WHERE id <= 10', None),
+    ('SELECT (SELECT id FROM d) FROM f WHERE id <= 3', None),
+    ('SELECT val * 2147483647 * 2147483647 * 2147483647 FROM f WHERE id <= 3', None),
+    ('SELECT nope FROM f', None),
+    ('SELECT * FROM nowhere', None),
+    ('SELECT nofunc(val) FROM f', None),
+    ('SELECT val + name FROM f', None),
+    ("SELECT id FROM f WHERE val = 'x'", None),
+    ("SELECT '2024-13-45'::date FROM f", None),
+    ('SELECT count(*) FROM f WHERE', None),
+    ('SELECT id FROM f, d', None),
+    # A join held whole (360,000 rows) and a sort of 100,000 rows in a
+    # workspace of 65,536; 5,000 rows returned at once with 2,048 allowed.
+    ('SELECT count(*) FROM (SELECT a.id + b.id AS s FROM f a, f b WHERE a.id <= 600 AND b.id <= 600 OFFSET 0) q', '--work-rows'),
+    ('SELECT id, val, name FROM f WHERE id <= 100000 ORDER BY name DESC, val OFFSET 99990', '--work-rows'),
+    ('SELECT id, val FROM f WHERE id <= 5000 ORDER BY val, id', '--result-rows'),
+    ('SELECT grp, k, count(*) FROM f WHERE id <= 30000 GROUP BY grp, k ORDER BY grp, k', '--result-rows'),
+]
+
 PARAMETERIZED = [
     ('SELECT count(*) FROM f WHERE grp = %s OR grp = %s', [(1, 3), (2, 2), (9, 0), (1, 3)]),
     ('SELECT count(*), sum(val) FROM f WHERE grp IN (%s, %s, %s)', [(1, 3, 5), (0, 0, 7), (1, 3, 5)]),
@@ -201,7 +263,14 @@ class Check:
             self.count += 1
             if got != expected:
                 self.failures.append(what)
-                print(f'FAIL {what}\n  ramsql   {str(got)[:400]} {detail}\n  postgres {str(expected)[:400]}', flush=True)
+                print(f'FAIL {what[:400]}\n  ramsql   {str(got)[:400]} {detail}\n  postgres {str(expected)[:400]}', flush=True)
+
+    def true(self, what, ok, detail=''):
+        with self.lock:
+            self.count += 1
+            if not ok:
+                self.failures.append(what)
+                print(f'FAIL {what[:400]}\n  {detail}', flush=True)
 
 
 def answers(target, check=None, expected=None, tag=''):
@@ -268,15 +337,91 @@ def snapshot_block(target, writes):
     return out
 
 
+FIELDS = (psycopg.pq.DiagnosticField.SQLSTATE, psycopg.pq.DiagnosticField.MESSAGE_PRIMARY, psycopg.pq.DiagnosticField.MESSAGE_DETAIL,
+          psycopg.pq.DiagnosticField.MESSAGE_HINT, psycopg.pq.DiagnosticField.STATEMENT_POSITION)
+
+
+def simple_failure(c, sql):
+    """(SQLSTATE, message, DETAIL, HINT, position) of a simple Query, None when it ran."""
+    result = c.pgconn.exec_(sql.encode())
+    if result.status in (psycopg.pq.ExecStatus.TUPLES_OK, psycopg.pq.ExecStatus.COMMAND_OK):
+        return None
+    return tuple(None if result.error_field(f) is None else result.error_field(f).decode(errors='replace') for f in FIELDS)
+
+
+def extended_failure(c, sql):
+    try:
+        c.execute(sql).fetchall()
+        return None
+    except psycopg.Error as error:
+        d = error.diag
+        return (d.sqlstate, d.message_primary, d.message_detail, d.message_hint, d.statement_position)
+
+
+def in_written_block(c, failure, sql):
+    """The statement on the exclusive lane: a block that has written keeps its transaction slot."""
+    for step in ('BEGIN', 'UPDATE d SET x = x WHERE id = 1'):
+        refused = simple_failure(c, step)
+        if refused is not None:
+            raise RuntimeError(f'{step} failed: {refused}')
+    try:
+        return failure(c, sql)
+    finally:
+        c.pgconn.exec_(b'ROLLBACK')
+
+
+def lane_errors(ramsql, postgres, check):
+    """Every failing statement says the same on a read worker and on the exclusive lane."""
+    with connect(postgres) as reference, connect(ramsql) as worker, connect(ramsql) as exclusive:
+        for sql, option in ERRORS:
+            seen = {
+                'worker simple': simple_failure(worker, sql),
+                'worker extended 1': extended_failure(worker, sql),
+                'worker extended 2': extended_failure(worker, sql),
+                'worker extended 3': extended_failure(worker, sql),
+                'exclusive simple': in_written_block(exclusive, simple_failure, sql),
+                'exclusive extended': in_written_block(exclusive, extended_failure, sql),
+            }
+            first = seen['worker simple']
+            listing = '\n  '.join(f'{path}: {value}' for path, value in seen.items())
+            check.true(f'lanes fail: {sql}', all(value is not None for value in seen.values()), listing)
+            check.true(f'lanes agree: {sql}', all(value == first for value in seen.values()), listing)
+            if option is not None:
+                check.true(f'refusal names {option}: {sql}',
+                           all(value is not None and option in (value[1] or '') for value in seen.values()), listing)
+            there = simple_failure(reference, sql)
+            print(f'ERROR {sql[:110]}\n  ramsql   {first}\n  postgres {there[:2] if there else "runs"}', flush=True)
+        # A statement the timer stops: the read worker and the exclusive
+        # lane both say why.
+        slow = 'SELECT count(*) FROM f a, f b WHERE a.val + b.val < 0'
+        seen = {}
+        for name, connection, run in (('worker', worker, lambda failure: failure(worker, slow)),
+                                      ('exclusive', exclusive, lambda failure: in_written_block(exclusive, failure, slow))):
+            simple_failure(connection, 'SET statement_timeout = 200')
+            seen[f'{name} simple'] = run(simple_failure)
+            seen[f'{name} extended'] = run(extended_failure)
+            simple_failure(connection, 'RESET statement_timeout')
+        first = seen['worker simple']
+        listing = '\n  '.join(f'{path}: {value}' for path, value in seen.items())
+        check.true('lanes fail: statement_timeout', all(value is not None and value[0] == '57014' for value in seen.values()), listing)
+        check.true('lanes agree: statement_timeout', all(value == first for value in seen.values()), listing)
+        print(f'ERROR statement_timeout\n  ramsql   {first}', flush=True)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--ramsql', required=True)
     p.add_argument('--postgres', required=True)
     p.add_argument('--rows', type=int, default=200000)
+    p.add_argument('--only', choices=('errors',), help='load, then run one section (exploration)')
     a = p.parse_args()
     for target in (a.postgres, a.ramsql):
         load(target, a.rows)
     check = Check()
+    if a.only == 'errors':
+        lane_errors(a.ramsql, a.postgres, check)
+        print(f'{check.count} comparisons, {len(check.failures)} failures')
+        return 1 if check.failures else 0
     expected = answers(a.postgres)
     errors = sorted(k for k, v in expected.items() if v == 'ERROR')
     if errors:
@@ -294,6 +439,7 @@ def main():
         check.same('snapshot ' + key, got.get(key), reference.get(key))
     expected = answers(a.postgres)
     answers(a.ramsql, check, expected, 'after writes ')
+    lane_errors(a.ramsql, a.postgres, check)
     print(f'{check.count} comparisons, {len(check.failures)} failures')
     return 1 if check.failures else 0
 
