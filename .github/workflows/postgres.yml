@@ -82,6 +82,8 @@ jobs:
             --output 'qualification/pg${{ matrix.reference }}-${{ matrix.mode }}'
       - name: Require stock PostgreSQL round trips in both directions
         if: matrix.mode != 'memory'
+        env:
+          RAMSQL_POSTGRES_COMPAT: ${{ matrix.reference }}
         run: |
           set +e
           python tools/test_stock_postgres_tools.py --reference '${{ matrix.reference }}' \
@@ -96,11 +98,15 @@ jobs:
           exit "$status"
       - name: Require stock large-object archives and compact checkpoint recovery
         if: matrix.mode != 'memory'
+        env:
+          RAMSQL_POSTGRES_COMPAT: ${{ matrix.reference }}
         run: |
           python tools/test_postgres_large_object_archives.py --reference '${{ matrix.reference }}' \
             --binary sig-out/bin/ramsql --work-dir 'qualification/large-objects-pg${{ matrix.reference }}'
       - name: Require large-object files, delegated EXECUTE and WAL recovery
         if: matrix.mode != 'memory'
+        env:
+          RAMSQL_POSTGRES_COMPAT: ${{ matrix.reference }}
         run: |
           python tools/test_postgres_large_object_files.py --reference '${{ matrix.reference }}' \
             --binary sig-out/bin/ramsql --work-dir 'qualification/large-object-files-pg${{ matrix.reference }}'

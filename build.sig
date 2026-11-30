@@ -43,8 +43,8 @@ fn runBinary(ctx: *sig_build.Step_Context) sig_build.SigError!void {
 /// CAPACITY.md lists every one with its error and how to change it.
 const SqlOption = struct { name: []const u8, field: []const u8, help: []const u8, default: usize, min: usize, max: usize };
 const sql_options = [_]SqlOption{
-    .{ .name = "subqueries", .field = "subqueries", .help = "Query blocks per statement (subqueries, CTE bodies, 2 per UNION branch)", .default = 32, .min = 1, .max = 1024 },
-    .{ .name = "ctes", .field = "ctes", .help = "Common table expressions per statement", .default = 16, .min = 1, .max = 1024 },
+    .{ .name = "subqueries", .field = "subqueries", .help = "Query blocks per statement (the statement, each WITH query, derived table, set-operation branch and subquery; written in at most twice as many)", .default = 256, .min = 1, .max = 1024 },
+    .{ .name = "ctes", .field = "ctes", .help = "Common table expressions per statement", .default = 64, .min = 1, .max = 1024 },
     .{ .name = "expr-depth", .field = "expr_depth", .help = "Parser nesting depth", .default = 64, .min = 8, .max = 1024 },
     .{ .name = "schemas", .field = "schemas", .help = "User schemas (CREATE SCHEMA)", .default = 64, .min = 1, .max = 255 },
     .{ .name = "table-indexes", .field = "table_indexes", .help = "Secondary indexes per table (each binds index storage per table slot)", .default = 8, .min = 1, .max = 64 },
@@ -139,6 +139,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     var workers_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const workers_path = try zpm.modulePath("src/platform/worker_thread.sig", &workers_buf);
     _ = try ctx.addModule("worker_thread", workers_path);
+    var lanes_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const lanes_path = try zpm.modulePath("src/platform/lane_pool.sig", &lanes_buf);
+    const lanes_module = try ctx.addModule("lane_pool", lanes_path);
+    try ctx.addImport(lanes_module, "worker_thread", workers_path);
     var resource_facts_buf:[sig_build.PATH_BUF_SIZE]u8=undefined;
     var resource_budget_buf:[sig_build.PATH_BUF_SIZE]u8=undefined;
     var machine_resources_buf:[sig_build.PATH_BUF_SIZE]u8=undefined;
@@ -164,10 +168,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const tables = ctx.option(usize, "tables", "Table capacity") orelse 8;
     const columns = ctx.option(usize, "columns", "Stored columns per table (1..255)") orelse 8;
     const projection_columns = ctx.option(usize, "projection-columns", "Maximum SELECT result columns") orelse @max(columns, 48);
-    const result_rows = ctx.option(usize, "result-rows", "Maximum rows returned by one statement") orelse 8192;
+    const result_rows = ctx.option(usize, "result-rows", "Rows per result batch; materialized queries remain bounded") orelse 8192;
     const row_locks = ctx.option(usize, "row-locks", "Shared row-lock entries (explicit FOR UPDATE/SHARE and foreign-key checks)") orelse 1024;
     const predicates = ctx.option(usize, "predicates", "Leaf predicates one compact-scan filter holds (WHERE takes any number; longer conditions use general evaluation)") orelse 8;
-    const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement (multi-row VALUES, IN lists)") orelse 16384;
+    const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement (multi-row VALUES, IN lists, the expressions of every query block)") orelse 32768;
     const relations = ctx.option(usize, "relations", "FROM items per query block") orelse 16;
     const text_bytes = ctx.option(usize, "text-bytes", "Bytes per text value") orelse 128;
     const transaction_bytes = ctx.option(usize, "transaction-bytes", "Minimum change-record encode and recovery buffer bytes (runtime --transaction-bytes)") orelse 1048576;
@@ -262,6 +266,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("profile", profile_path),
             importEntry("page_region", pages_path),
             importEntry("worker_thread", workers_path),
+            importEntry("lane_pool", lanes_path),
             importEntry("machine_resources",machine_resources_path),
             importEntry("resource_budget",resource_budget_path),
             importEntry("budgeted_region",budgeted_region_path),
@@ -379,6 +384,18 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
     const profile_reads=try ctx.addStep("profile-reads","ramsql-read-profile",&runBinary);
     try ctx.addDependency(profile_reads,read_profile);
+    // Analytics proof tools (docs/ANALYTICS_PROOF.md): oracle kernels over
+    // the narrow committed columns, and the machine's streaming read bound.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "src/scan_oracle.sig", .output_name = "ramsql-scan-oracle",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
+        .imports = &.{ importEntry("sql", sql_path), importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("profile", profile_path), importEntry("postgres", pg_path) }, .compiler_path = "",
+    });
+    _ = try ctx.addCompileStep(.{
+        .source_path = "src/scan_bandwidth.sig", .output_name = "ramsql-scan-bandwidth",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
+        .imports = &.{ importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("worker_thread", workers_path) }, .compiler_path = "",
+    });
     var test_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     inline for (.{ "postgres", "mysql", "tds", "db_store", "tcp_server", "sql_index", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "sql_storage", "sql_change_log", "sql_expr", "sql_mvcc", "sql_types", "sql_json_operators", "sql_window_offsets", "sql_window_ranking", "sql_named_windows", "sql_window_values", "sql_conditional_ddl", "sql_numeric_functions", "sql_square_root", "sql_planner_demand", "sql_aggregate_demand", "sql_query", "sql_stream_group", "sql_integer_topk", "sql_layout_order", "sql_summary", "sql_dense_group", "sql_rollup", "sql_ordered_probes", "sql_compact_scan", "sql_runtime_workspace", "sql_dml", "sql_catalog", "wall_clock", "pg_copy" }) |name| {
         const path = try zpm.modulePath("tests/test_" ++ name ++ ".sig", &test_buf);

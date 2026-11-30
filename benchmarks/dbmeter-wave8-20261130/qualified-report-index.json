@@ -1,0 +1,114 @@
+{
+  "schema": 1,
+  "ramsql_source": "35df4dd1465588314883e7f6e0ebfd7b1cb88f70",
+  "zpm": "aa904f943e8a28e33b6f50b441dd389b025d3429",
+  "sig_sdk": "0.6.6",
+  "source_ci_run": 46465790931,
+  "dbmeter_run": 46464531096,
+  "dbmeter_source": "c929d974e2ed12bdbbd3415c10b64e127904cc29",
+  "scope": "Completed source PostgreSQL lanes and complete original reviewer correctness/capacity/performance campaign on Sig 0.6.6. All correctness passes; unchanged advantage decision 14/16, so dbMeter PR2 cannot merge. Full product native/release matrix needs bounded CI time-budget follow-up.",
+  "reports": [
+    {
+      "path": "ci-46465790931/pg16/stock-tooling.json",
+      "sha256": "d9ad265599cf7795c0de0fe3c6bda1357e3b27ac3789edbc4ba9c847c683c5fe",
+      "postgres_major": 16,
+      "binary_sha256": "aa2f650e0aca79f4058418a359276cb475839ecee91fb3af65d3be1c156121c4",
+      "checks": 50
+    },
+    {
+      "path": "ci-46465790931/pg16/large-object-archives.json",
+      "sha256": "c009172e0db130af5f0aefd57cbcda8570beaf1bff15c55eb268bc4d89ec09b2",
+      "postgres_major": 16,
+      "binary_sha256": "aa2f650e0aca79f4058418a359276cb475839ecee91fb3af65d3be1c156121c4",
+      "checks": 10
+    },
+    {
+      "path": "ci-46465790931/pg16/large-object-files.json",
+      "sha256": "8d23a676a48b113227e1708e41f6ef128c9ca0055c6c03d80ed735499faeed0f",
+      "postgres_major": 16,
+      "binary_sha256": "aa2f650e0aca79f4058418a359276cb475839ecee91fb3af65d3be1c156121c4",
+      "checks": 13
+    },
+    {
+      "path": "ci-46465790931/pg16/qualification-pg16-durable-scram.json.gz",
+      "sha256": "229bea1c086f260ffd2986a2b4d810c52b219643f13f259f6c7199d744520c18",
+      "postgres_major": 16,
+      "binary_sha256": "aa2f650e0aca79f4058418a359276cb475839ecee91fb3af65d3be1c156121c4",
+      "checks": 0,
+      "uncompressed_sha256": "45225b08b40c6376d70f81b9507eace427d14e5d9e7f5cc350402c201dc46213",
+      "encoding": "gzip"
+    },
+    {
+      "path": "ci-46465790931/pg18/stock-tooling.json",
+      "sha256": "ed20489e723b6dd5eb93b553c0839a56eb6c0d39ced4d5b7378bc3a0a231e0dd",
+      "postgres_major": 18,
+      "binary_sha256": "08bc623d4e4b3eaa65c54b14fa2e5772fbf66b27ec40e52894d8a456463f798e",
+      "checks": 50
+    },
+    {
+      "path": "ci-46465790931/pg18/large-object-archives.json",
+      "sha256": "f4ccc74ee45231abdbec97cf41358bf436f6acacd9f8e56d8018fb45c3548429",
+      "postgres_major": 18,
+      "binary_sha256": "08bc623d4e4b3eaa65c54b14fa2e5772fbf66b27ec40e52894d8a456463f798e",
+      "checks": 10
+    },
+    {
+      "path": "ci-46465790931/pg18/large-object-files.json",
+      "sha256": "a3eae832c480550be363022eb7487ce08983929e54c73d16683ded4c9d952f0f",
+      "postgres_major": 18,
+      "binary_sha256": "08bc623d4e4b3eaa65c54b14fa2e5772fbf66b27ec40e52894d8a456463f798e",
+      "checks": 13
+    },
+    {
+      "path": "ci-46465790931/pg18/qualification-pg18-durable-scram.json.gz",
+      "sha256": "6376c81c67fc7792d29f4bcda3ac44b182d2b0bbe0e6314f3167d929a4738432",
+      "postgres_major": 18,
+      "binary_sha256": "08bc623d4e4b3eaa65c54b14fa2e5772fbf66b27ec40e52894d8a456463f798e",
+      "checks": 0,
+      "uncompressed_sha256": "694af7f73577fce5c05a353deea061af59554fe7134f0b742b8ebb0e52621886",
+      "encoding": "gzip"
+    },
+    {
+      "path": "ci-46464531096/ramsql-fetch-all-values.json",
+      "sha256": "ccc04fc47834ddaedd16afdef4a351e9c93259d19533ff8f81bf6742e7b16d69"
+    },
+    {
+      "path": "ci-46464531096/postgres-fetch-all-values.json",
+      "sha256": "ccc04fc47834ddaedd16afdef4a351e9c93259d19533ff8f81bf6742e7b16d69"
+    },
+    {
+      "path": "ci-46464531096/irdb-fetch-all-values.json",
+      "sha256": "ccc04fc47834ddaedd16afdef4a351e9c93259d19533ff8f81bf6742e7b16d69"
+    },
+    {
+      "path": "ci-46464531096/legacy-correctness.json",
+      "sha256": "ce1f574c8a4fd5d9b4212dbd176a0e33d4d6631bded6dac65a9f11763642d35e"
+    },
+    {
+      "path": "ci-46464531096/sales-subset/summary.json",
+      "sha256": "e679f9ff9416e04511f61a9c15338afc7ad2187014018aa690ea6708f2803015"
+    },
+    {
+      "path": "ci-46464531096/sales-subset/campaign.json",
+      "sha256": "5b5f932d0b078a55aeaeb3ecebdfde42083fc2bb12de37e48ca2c792839a76a6"
+    },
+    {
+      "path": "ci-46464531096/sales-full/summary.json",
+      "sha256": "1beb1680c19016930a1b1c9dda234dda8e4653315524fb2ea308cf3fa2a07f49"
+    },
+    {
+      "path": "ci-46464531096/sales-full/campaign.json",
+      "sha256": "c7e627f437a9591a06c14ed46f5fcfcd1a1ac7754bdef0b0e79d929440f906d5"
+    },
+    {
+      "path": "ci-46464531096/advantage.json",
+      "sha256": "fa7cd07b30fba9a55717476f3d5d260fd33173213c002a03520b4a18467e8855"
+    },
+    {
+      "path": "ci-46464531096/advantage.md.gz",
+      "sha256": "9d75a130cdbddbe745a3ffd7056f8b7887c1166d7b02189bfbfd1ff3332df432",
+      "encoding": "gzip",
+      "uncompressed_sha256": "51c1391fc868ce888553c00dc6bb5bce686717b9195b996ced708ee1393d35af"
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "scope": "functional correctness; no throughput claim",
+  "passed": true,
+  "cases": [
+    {
+      "workers": 1,
+      "rows": 10000,
+      "work_rows": 4,
+      "result_rows": 3,
+      "text": true,
+      "binary": true,
+      "simple_batch": true,
+      "snapshot": true,
+      "stalled_peer_cleanup": [
+        {
+          "mode": "cancel",
+          "unread_bytes": 98304,
+          "stable_window": true,
+          "resources_released": true
+        },
+        {
+          "mode": "timeout",
+          "unread_bytes": 98304,
+          "stable_window": true,
+          "resources_released": true
+        },
+        {
+          "mode": "disconnect",
+          "unread_bytes": 98304,
+          "stable_window": true,
+          "resources_released": true
+        }
+      ],
+      "passed": true
+    },
+    {
+      "workers": 4,
+      "rows": 10000,
+      "work_rows": 4,
+      "result_rows": 3,
+      "text": true,
+      "binary": true,
+      "simple_batch": true,
+      "snapshot": true,
+      "stalled_peer_cleanup": [
+        {
+          "mode": "cancel",
+          "unread_bytes": 98304,
+          "stable_window": true,
+          "resources_released": true
+        },
+        {
+          "mode": "timeout",
+          "unread_bytes": 98304,
+          "stable_window": true,
+          "resources_released": true
+        },
+        {
+          "mode": "disconnect",
+          "unread_bytes": 98304,
+          "stable_window": true,
+          "resources_released": true
+        }
+      ],
+      "passed": true
+    }
+  ],
+  "binary_sha256": "52a22010d1399791460e0374560c66c1c4c37f739b5b3097c111f47c9bae0cca",
+  "provenance": {
+    "platform": "Linux x86_64 under WSL; functional test only",
+    "source_revision": "8ca0b6c1bbb09ed3391abd71934640ee33177737",
+    "artifact_run": "https://github.com/benor1470/dbMeter/actions/runs/46277002165",
+    "artifact": "ramsql-benchmark-binary",
+    "fixture_change": "64 KiB receive budget; verify actual held-lock backpressure before each interrupt"
+  }
+}

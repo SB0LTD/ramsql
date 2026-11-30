@@ -1,0 +1,18 @@
+compile: tests/test_postgres.sig -> C:\Just-Things\Projects\sb0\.work\zpm-sql-active\sig-out\bin\contract-postgres.exe (244 modules)
+compile: tests/test_db_store.sig -> C:\Just-Things\Projects\sb0\.work\zpm-sql-active\sig-out\bin\contract-db_store.exe (244 modules)
+compile: executable verified at C:\Just-Things\Projects\sb0\.work\zpm-sql-active\sig-out\bin\contract-db_store.exe
+compile: tests/test_durable_log.sig -> C:\Just-Things\Projects\sb0\.work\zpm-sql-active\sig-out\bin\contract-durable_log.exe (244 modules)
+compile: executable verified at C:\Just-Things\Projects\sb0\.work\zpm-sql-active\sig-out\bin\contract-durable_log.exe
+compile: tests/test_pg_stream.sig -> C:\Just-Things\Projects\sb0\.work\zpm-sql-active\sig-out\bin\contract-pg_stream.exe (244 modules)
+compile: executable verified at C:\Just-Things\Projects\sb0\.work\zpm-sql-active\sig-out\bin\contract-postgres.exe
+compile: executable verified at C:\Just-Things\Projects\sb0\.work\zpm-sql-active\sig-out\bin\contract-pg_stream.exe
+store: 3275 assertions passed
+
+{"suite":"postgres","pass":true,"assertions":17128,"packets":1295,"fuzz_inputs":4096,"session_bytes":1062448}
+{"suite":"durable_log","pass":true,"assertions":11019}
+bounded PostgreSQL result stream contracts passed: 4572 assertions
+bounded result scan contracts passed: 854 assertions
+{"suite":"postgres-stream","pass":true,"assertions":924}
+
+
+Build summary: 592 total, 8 succeeded, 0 cached, 0 failed, 584 skipped in 479014 ms
