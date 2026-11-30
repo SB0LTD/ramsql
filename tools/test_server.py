@@ -681,10 +681,15 @@ def test_idle_expiry(binary):
         live_probe(server)
 
 
-# Correlated aggregates do substantial CPU work with bounded intermediate storage.
-SLOW_CONTROL_QUERY = ("SELECT a.id FROM running_work a WHERE "
-                      "(SELECT COUNT(*) FROM running_work b WHERE b.id < "
-                      "(SELECT COUNT(*) FROM running_work c WHERE c.id < a.id)) < 0")
+# Substantial CPU work with bounded intermediate storage that returns no
+# rows, slow by construction: a join with no equality key is a nested loop,
+# and the predicate reads a row of every table, so it is judged for each of
+# the 256^3 combinations (about a second) and never holds. Do not use
+# correlated subqueries here: the engine runs a correlated block once per
+# distinct outer value, which turned the former statement (nested
+# correlated COUNTs) into a few milliseconds of work.
+SLOW_CONTROL_QUERY = ("SELECT a.id FROM running_work a, running_work b, running_work c "
+                      "WHERE a.value + b.value + c.value < 0")
 
 
 def seed_control_query(pg):
