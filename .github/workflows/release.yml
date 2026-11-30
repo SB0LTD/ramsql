@@ -548,8 +548,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     env:
       SOURCE_REVISION: ${{ needs.metadata.outputs.revision }}
     steps:
@@ -596,10 +594,6 @@ jobs:
           PY
       - name: Require every target and verify every checksum
         run: python tools/package_release.py assemble --output dist --revision "$SOURCE_REVISION"
-      - name: Attest exact bundle bytes
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: ramsql-release-bundle
@@ -610,7 +604,8 @@ jobs:
   publish:
     name: Publish qualified release or CI prerelease
     needs: [metadata, assemble]
-    if: needs.metadata.outputs.publish_allowed == 'true'
+    # Integration lane (bench branch, never merged): nothing is published from here.
+    if: false && needs.metadata.outputs.publish_allowed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
