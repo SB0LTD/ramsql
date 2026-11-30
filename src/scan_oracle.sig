@@ -8,7 +8,7 @@
 //!   SQL machinery, and times it;
 //! - checks that both produce the same answer;
 //! - reports ns/row and scan bytes/row of each, and the ratio.
-//! Usage: ramsql-scan-oracle subset|full|filter [repeat] [query]. Memory: OS
+//! Usage: ramsql-scan-oracle subset|full|filter|filter400k [repeat] [query]. Memory: OS
 //! pages. `filter 20 vector` times the vector pipeline's shapes (expressions,
 //! CASE, OR, MIN/MAX, AVG of a modulo) against hand loops, with the pipeline's
 //! bytes/row and operations/block, and its fixed cost on 10-, 64- and 448-row
@@ -113,8 +113,11 @@ fn load(full: bool) !void {
         "FROM generate_series({d}::bigint, {d}) i", .{ low, @min(low + 9999, fact_rows) }));
 }
 
+/// Rows of the size-scaling table: 1,000,000, or 400,000 with `filter400k`.
+var filter_rows: usize = 1_000_000;
+
 fn loadFilter() !void {
-    fact_rows = 1_000_000;
+    fact_rows = filter_rows;
     try exec("CREATE TABLE t_1000000 (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, name TEXT NOT NULL)");
     var text: [512]u8 = undefined;
     var low: usize = 1;
@@ -947,7 +950,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // The iterator reuses its buffer: decide the mode before the next argument.
     const mode = (try args.next()) orelse "subset";
     const full = std.mem.eql(u8, mode, "full");
-    const filtering = std.mem.eql(u8, mode, "filter");
+    const filtering = std.mem.eql(u8, mode, "filter") or std.mem.eql(u8, mode, "filter400k");
+    if (std.mem.eql(u8, mode, "filter400k")) filter_rows = 400_000;
     if (try args.next()) |text| repeat = try sig.fmt.parseInt(usize, text, 10);
     if (try args.next()) |text| {
         const n = @min(text.len, only_buffer.len);
