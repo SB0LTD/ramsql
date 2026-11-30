@@ -10,7 +10,7 @@ later binary.
   (was 16) and `-Dexpr-nodes` 32,768 (was 16,384). A statement binds to up
   to 256 query blocks and may be written in 512. With ZPM's smaller query
   blocks this adds 10,490,816 bytes to each read worker's context
-  (`read_context_payload_bytes_per_worker` 50,687,712 for the hosted
+  (`read_context_payload_bytes_per_worker` 50,691,568 for the hosted
   profile) and about as much static memory for the database's own
   workspace; CAPACITY.md has the cost per unit and the options that restore
   the former sizes.

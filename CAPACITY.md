@@ -174,13 +174,13 @@ Measured on the hosted profile (9 columns, 16 relations, 200-byte text):
 | one unit of `-Dsubqueries` | 33,496 |
 | one unit of `-Dctes` | 4,004 at 32 blocks, 4,900 at 256 |
 | one expression node | 168 |
-| `read_context_payload_bytes_per_worker` at 32 / 16 / 16,384 (the former defaults) | 40,196,896 |
-| `read_context_payload_bytes_per_worker` at 256 / 64 / 32,768 | 50,687,712 |
+| `read_context_payload_bytes_per_worker` at 32 / 16 / 16,384 (the former defaults) | 40,200,752 |
+| `read_context_payload_bytes_per_worker` at 256 / 64 / 32,768 | 50,691,568 |
 
 So the defaults above add 10,490,816 bytes to every read worker's context
-(charged to admission with the worker) and 10,566,416 bytes to the server's
+(charged to admission with the worker) and 10,566,368 bytes to the server's
 static memory, where the database's own workspace lives (the executable's
-zero-initialized data grows from 39,418,245 to 49,984,661 bytes; it is not
+zero-initialized data grows from 39,418,405 to 49,984,773 bytes; it is not
 part of the memory ledger and becomes resident as statements use it). Client
 metadata, result and response buffers, `backing_bytes` and
 `query_workspace_bytes` (the row workspace, `--work-rows`) do not depend on
@@ -309,8 +309,8 @@ released when it disconnects. Lower `--result-rows` to admit more clients in
 less memory. Raising `--result-rows`, `-Dprojection-columns`,
 `-Dtext-bytes` or `-Dcatalog-objects` multiplies this cost. Each read worker
 adds `read_context_payload_bytes_per_worker`: its statement workspace, one
-query workspace and its value scratch, 50,687,712 bytes for the hosted
-profile at the default `--work-rows` (40,196,896 before `-Dsubqueries`,
+query workspace and its value scratch, 50,691,568 bytes for the hosted
+profile at the default `--work-rows` (40,200,752 before `-Dsubqueries`,
 `-Dctes` and `-Dexpr-nodes` were raised; Build options has the cost of each).
 
 Results are materialized in full: a SELECT or COPY TO returns at most
@@ -385,10 +385,10 @@ maxima; inspect `table_rows` / `table_versions` for the actual layout.
 Fixed process storage, stack, code, OS socket buffers and page alignment come
 **in addition** to the reported bytes. The fixed storage is the executable's
 zero-initialized data, which the process holds before any admission and
-`--machine-capacity` does not count: 49,984,661 bytes for the hosted profile
+`--machine-capacity` does not count: 49,984,773 bytes for the hosted profile
 (x86_64 Linux). It includes the database's own statement workspace (the
 256 / 64 / 32,768 defaults of `-Dsubqueries`, `-Dctes` and `-Dexpr-nodes`
-are 10,566,416 bytes more than 32 / 16 / 16,384; Build options) and becomes
+are 10,566,368 bytes more than 32 / 16 / 16,384; Build options) and becomes
 resident only as it is touched. The four-column compact integer
 projection adds about 41 backing bytes per row. Integral columns are stored there at their narrowest
 width (1, 2, 4 or 8 bytes, as offsets from the column minimum) and larger TEXT
