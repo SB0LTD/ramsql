@@ -61,7 +61,7 @@ jobs:
           for round in 1 2 3; do
             for mode in filter filter400k; do
               for block in 256 128; do
-                "$RUNNER_TEMP/b$block/bin/ramsql-scan-oracle" $mode 20 vector | grep -E '"[vgtfjx]_|fixed_cost' | sed "s/^{/{\"block\":$block,\"mode\":\"$mode\",\"round\":$round,/"
+                "$RUNNER_TEMP/b$block/bin/ramsql-scan-oracle" $mode 20 vector | grep -E '"[vgtfjxie]_|fixed_cost' | sed "s/^{/{\"block\":$block,\"mode\":\"$mode\",\"round\":$round,/"
               done
             done
           done
