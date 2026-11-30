@@ -67,6 +67,8 @@ jobs:
             echo "sha256 $(sha256sum "$RUNNER_TEMP/binary/ramsql" | cut -d' ' -f1)"
           } | tee "$RUNNER_TEMP/binary/provenance.txt"
           "$RUNNER_TEMP/binary/ramsql" --capabilities | tee "$RUNNER_TEMP/binary/capabilities.json"
+          "$RUNNER_TEMP/binary/ramsql" --machine-capacity --workers 4 --max-clients 12 | tee "$RUNNER_TEMP/binary/machine-capacity.json"
+          size "$RUNNER_TEMP/binary/ramsql" | tee "$RUNNER_TEMP/binary/size.txt"
       - name: Page churn of the measured binary (tools/test_page_faults.py)
         continue-on-error: true
         run: |
