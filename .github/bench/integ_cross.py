@@ -83,6 +83,25 @@ STATEMENTS = [
     'SELECT id, val FROM f WHERE grp = 3 AND val > 990000',
     'SELECT id, grp, val, name FROM f WHERE val > 999000',
     'SELECT id, val FROM f WHERE grp IN (1, 3) AND val > 995000',
+    # Grouped joins: folded while reading, hash-grouped, through a primary key.
+    'SELECT f.grp, count(*), sum(d.x) FROM f JOIN d ON d.id = f.k GROUP BY f.grp ORDER BY f.grp',
+    'SELECT d.x, f.grp, count(*), min(f.val), max(f.val) FROM f JOIN d ON d.id = f.k WHERE d.x < 4 GROUP BY d.x, f.grp ORDER BY d.x, f.grp',
+    'SELECT d.label, count(*) FROM f JOIN d ON d.id = f.k WHERE f.val > 995000 GROUP BY d.label ORDER BY d.label',
+    'SELECT a.grp, b.grp, count(*) FROM f a JOIN f b ON b.id = a.k GROUP BY a.grp, b.grp ORDER BY a.grp, b.grp',
+    # LEFT JOIN: streamed through a primary key, NULL-extended misses, grouped.
+    'SELECT d.x, count(f.id), coalesce(sum(f.val), 0) FROM d LEFT JOIN f ON f.id = d.id + 199000 GROUP BY d.x ORDER BY d.x',
+    'SELECT d.id, f.val FROM d LEFT JOIN f ON f.id = d.id * 100 WHERE d.id BETWEEN 1990 AND 2010 ORDER BY d.id',
+    'SELECT d.x, count(*) AS n, count(f.k) FROM d LEFT JOIN f ON f.k = d.id AND f.val > 990000 GROUP BY d.x ORDER BY d.x',
+    'SELECT count(*) FROM d LEFT JOIN f ON f.k = d.id AND f.grp = 11 WHERE f.id IS NULL',
+    # Equality joins whose build side (200,000 rows) exceeds the 65,536-row workspace.
+    'SELECT count(*), sum(a.val) FROM f a JOIN f b ON b.val = a.val',
+    'SELECT a.grp, count(*) FROM f a JOIN f b ON b.val = a.val AND b.id <> a.id GROUP BY a.grp ORDER BY a.grp',
+    'SELECT count(*) FROM f a JOIN f b ON b.k = a.k WHERE a.id <= 2000 AND b.val < 50000',
+    # IN lists over and under the workspace.
+    'SELECT count(*) FROM f WHERE val IN (SELECT val FROM f WHERE grp < 5)',
+    'SELECT count(*) FROM f WHERE val NOT IN (SELECT val FROM f WHERE grp < 5)',
+    'SELECT count(*), sum(val) FROM f WHERE k IN (SELECT id FROM d WHERE x < 50)',
+    'SELECT count(*) FROM d WHERE id IN (SELECT k FROM f WHERE val > 500000)',
 ]
 
 PARAMETERIZED = [

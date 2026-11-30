@@ -1,16 +1,20 @@
 name: Integration, RAMSQL fast checks (diagnostic)
 
-# Diagnostic branch only: never merged. The Linux fast checks for the
-# integrated candidate (perf/pk-lookup + perf/analytics on the integrated
-# ZPM pin): ReleaseSafe build, the CLI, server, worker, client and
-# authentication suites, and the lanes' new request-path contracts. Every
-# suite runs even if an earlier one fails.
+# Diagnostic branch only: never merged. The fast checks for the integrated
+# candidate (perf/pk-lookup + perf/analytics on the integrated ZPM pin):
+# ReleaseSafe build, the CLI, server, worker, client, authentication and TLS
+# suites, the lanes' request-path contracts, the cross-lane result check
+# against PostgreSQL, and one line per platform saying whether the build has
+# native worker threads. Every suite runs even if an earlier one fails.
 on:
   push:
     branches: ['bench/integ-ramsql*']
 
 permissions:
   contents: read
+
+env:
+  PG_IMAGE: postgres:18.3-bookworm@sha256:80630f83606d8db77d30b3851b16a9f78be2d0d4dda6f7b82a1fdca5ebe3acba
 
 jobs:
   checks:
@@ -25,7 +29,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Runner identity
-        run: lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2; cat /sys/kernel/mm/transparent_hugepage/enabled
+        run: lscpu | grep -E 'Model name|^CPU\(s\)'; free -g | head -2; cat /sys/kernel/mm/transparent_hugepage/enabled; cat .github/bench/candidate.txt
       - name: Install Sig and the no-libc runtime
         run: |
           curl -fsSL -o "$RUNNER_TEMP/sig.tar.xz" "$SIG_URL"
@@ -38,7 +42,7 @@ jobs:
         run: |
           /usr/bin/time -v "$SIG" build -Doptimize=ReleaseSafe 2> "$RUNNER_TEMP/time.txt" || { tail -60 "$RUNNER_TEMP/time.txt"; exit 1; }
           grep -E "Elapsed|Maximum resident" "$RUNNER_TEMP/time.txt"
-          git rev-parse HEAD; grep -o 'zpm/archive/[0-9a-f]*' build.sig.zon
+          grep -o 'zpm/archive/[0-9a-f]*' build.sig.zon
       - name: Test requirements
         run: python -m pip install -q -r tools/requirements-test.txt
       - name: test_cli
@@ -53,31 +57,6 @@ jobs:
       - name: test_workers
         if: ${{ !cancelled() }}
         run: python tools/test_workers.py
-      - name: Server and worker suites with a control statement the planner lane cannot memoize (runner-only patch)
-        if: ${{ !cancelled() }}
-        run: |
-          # tools/test_server.py's SLOW_CONTROL_QUERY is its "active CPU work".
-          # With perf/planner in the engine it takes a few ms instead of ~0.5 s
-          # (each correlated block runs once per distinct outer value), so
-          # test_running_query_controls fails before the later cases run. A
-          # block keyed on two enclosing rows is still slow; patch this
-          # checkout only, to see the rest of both suites.
-          python - <<'PY'
-          from pathlib import Path
-          import re
-          path = Path('tools/test_server.py')
-          slow = ('SLOW_CONTROL_QUERY = ("SELECT a.id FROM running_work a WHERE (SELECT COUNT(*) FROM running_work b WHERE '
-                  '(SELECT COUNT(*) FROM running_work c WHERE c.id < a.id + b.id) < 0) > 0")')
-          text, count = re.subn(r'SLOW_CONTROL_QUERY = \(.*?< 0"\)', lambda match: slow, path.read_text(encoding='utf-8'), count=1, flags=re.S)
-          assert count == 1
-          path.write_text(text, encoding='utf-8')
-          PY
-          rc=0
-          python tools/test_server.py || rc=1
-          python tools/test_server.py --workers 4 || rc=1
-          python tools/test_workers.py || rc=1
-          git checkout tools/test_server.py
-          exit $rc
       - name: test_clients (1 and 4 workers)
         if: ${{ !cancelled() }}
         run: python tools/test_clients.py && python tools/test_clients.py --workers 4
@@ -107,8 +86,123 @@ jobs:
         run: |
           python tools/test_pg_idle_transaction.py --binary sig-out/bin/ramsql --workers 1 4 --report "$RUNNER_TEMP/idle-transaction.json"
           python tools/test_pg_transaction_timeout.py --binary sig-out/bin/ramsql --workers 1 4 --report "$RUNNER_TEMP/transaction-timeout.json"
+      - name: PostgreSQL TLS with stock clients (2 and 4 workers; uses the slow control statement)
+        if: ${{ !cancelled() }}
+        run: |
+          if ! command -v psql >/dev/null; then sudo apt-get update -q > /dev/null; sudo apt-get install -y -q postgresql-client > /dev/null; fi
+          for workers in 2 4; do
+            python tools/test_postgres_tls.py --binary sig-out/bin/ramsql --workers "$workers" \
+              --scratch "$RUNNER_TEMP/ramsql-tls-$workers" --report "$RUNNER_TEMP/ramsql-tls-$workers.json"
+          done
+      - name: Cross-lane results against PostgreSQL 18.3 (this ReleaseSafe build)
+        if: ${{ !cancelled() }}
+        run: |
+          docker run -d --name cross-pg --network host -e POSTGRES_HOST_AUTH_METHOD=trust -e PGPORT=55620 "$PG_IMAGE" postgres -c port=55620 -c listen_addresses=127.0.0.1 -c work_mem=64MB > /dev/null
+          tables=$(sig-out/bin/ramsql --capabilities | python -c "import json,sys; print(json.load(sys.stdin)['tables'])")
+          rows=$(python -c "print(','.join(['210000','5100']+['1']*($tables-2)))"); versions=$(python -c "print(','.join(['420000','10200']+['2']*($tables-2)))")
+          sig-out/bin/ramsql --serve --memory --insecure-local --port 55630 --workers 4 --max-clients 12 --idle-ms 300000 \
+            --table-rows "$rows" --table-versions "$versions" --work-rows 65536 --result-rows 2048 > "$RUNNER_TEMP/cross-server.log" 2>&1 &
+          for i in $(seq 1 300); do docker exec cross-pg pg_isready -h 127.0.0.1 -p 55620 -U postgres > /dev/null 2>&1 && break; sleep .2; done
+          sleep 3; docker exec cross-pg pg_isready -h 127.0.0.1 -p 55620 -U postgres
+          rc=0; python .github/bench/integ_cross.py --ramsql 127.0.0.1:55630/ramsql --postgres 127.0.0.1:55620/postgres > "$RUNNER_TEMP/cross.log" 2>&1 || rc=$?
+          grep '^FAIL' "$RUNNER_TEMP/cross.log" | cut -c1-220 | sort | uniq -c | sort -rn | head -60 || true
+          tail -30 "$RUNNER_TEMP/cross.log"; echo "cross rc=$rc"; tail -5 "$RUNNER_TEMP/cross-server.log"
+          exit $rc
       - name: Debug workers smoke (4 MiB reactor stacks)
         if: ${{ !cancelled() }}
         run: |
           "$SIG" build --prefix .sig-cache/debug-workers
           python tools/test_workers.py --smoke --binary .sig-cache/debug-workers/bin/ramsql
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integ-ramsql-checks
+          path: |
+            ${{ runner.temp }}/cross.log
+            ${{ runner.temp }}/cross-server.log
+            ${{ runner.temp }}/ramsql-tls-*.json
+          retention-days: 14
+
+  # One line per platform and link mode: does this build have native worker
+  # threads (reactors and scan-lane helpers in RAMSQL; lane pool and read
+  # workers in ZPM's contracts)? ZPM worker_thread.available is Windows, or
+  # Linux without libc.
+  platforms:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, ramsql_flags: '', zpm_modes: 'default -Dlink-libc=false'}
+          - {os: macos-latest, ramsql_flags: '-Dlink-libc=true', zpm_modes: '-Dlink-libc=true'}
+          - {os: windows-latest, ramsql_flags: '', zpm_modes: 'default'}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install checksum-verified Sig release
+        run: |
+          $identity = python tools/release_matrix.py --compiler-host "$env:RUNNER_OS/$env:RUNNER_ARCH" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Join-Path $env:RUNNER_TEMP $identity.asset
+          $destination = Join-Path $env:RUNNER_TEMP "sig-toolchain"
+          $url = "https://github.com/SB0LTD/sig/releases/download/$($identity.tag)/$($identity.asset)"
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $identity.sha256) { throw "Sig release checksum mismatch: $actual" }
+          New-Item -ItemType Directory -Path $destination | Out-Null
+          if ($env:RUNNER_OS -eq "Windows") { Expand-Archive -LiteralPath $archive -DestinationPath $destination; $binaryName = "sig.exe" }
+          else { tar -xf $archive -C $destination; if ($LASTEXITCODE -ne 0) { throw "Sig release extraction failed" }; $binaryName = "sig" }
+          $compiler = Get-ChildItem -LiteralPath $destination -File -Recurse | Where-Object Name -eq $binaryName | Select-Object -First 1
+          $library = Get-ChildItem -LiteralPath $destination -Directory -Recurse |
+            Where-Object { $_.Name -eq "lib" -and (Test-Path (Join-Path $_.FullName "std/std.sig")) } | Select-Object -First 1
+          "SIG=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SIG_INSTALLED_LIB=$($library.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $compiler.FullName version
+      - name: ZPM lane pool and read workers per link mode
+        run: |
+          $pin = (Select-String -Path build.sig.zon -Pattern 'zpm/archive/([0-9a-f]{40})').Matches[0].Groups[1].Value
+          $zpm = Join-Path $env:RUNNER_TEMP "zpm"
+          New-Item -ItemType Directory -Path $zpm | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/SB0LTD/zpm/archive/$pin.tar.gz" -OutFile (Join-Path $env:RUNNER_TEMP "zpm.tar.gz") -MaximumRetryCount 3 -RetryIntervalSec 5
+          tar -xzf (Join-Path $env:RUNNER_TEMP "zpm.tar.gz") -C $zpm --strip-components=1
+          Push-Location $zpm
+          $suffix = if ($env:RUNNER_OS -eq "Windows") { ".exe" } else { "" }
+          foreach ($mode in '${{ matrix.zpm_modes }}'.Split(' ')) {
+            $flags = @(); if ($mode -ne 'default') { $flags = @($mode) }
+            foreach ($contract in 'sql-scan-lanes', 'parallel-read') {
+              $prefix = Join-Path $env:RUNNER_TEMP "out-$contract-$($mode.Replace('=', '_'))"
+              & $env:SIG build "contract-$contract" -Doptimize=ReleaseSafe @flags --prefix $prefix --Sig-lib-dir $env:SIG_INSTALLED_LIB *> (Join-Path $env:RUNNER_TEMP "build.log")
+              if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $env:RUNNER_TEMP "build.log") -Tail 30; Write-Output "PLATFORM $env:RUNNER_OS zpm $mode contract-$contract BUILD FAILED"; continue }
+              $output = & (Join-Path $prefix "bin/contract-$contract$suffix") 2>&1 | Select-Object -Last 1
+              Write-Output "PLATFORM $env:RUNNER_OS zpm link mode '$mode' contract-$contract rc=$LASTEXITCODE :: $output"
+              "| $env:RUNNER_OS | ZPM $mode | contract-$contract | $output |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
+          }
+          Pop-Location
+          exit 0
+      - name: RAMSQL workers and lane helpers
+        run: |
+          python tools/prepare_sig_runtime.py --installed-lib "$env:SIG_INSTALLED_LIB" --output "$env:RUNNER_TEMP/sig-runtime" --github-env "$env:RUNNER_TEMP/runtime.env"
+          $env:SIG_LIB_DIR = ((Get-Content "$env:RUNNER_TEMP/runtime.env" | Where-Object { $_ -like 'SIG_LIB_DIR=*' }) -replace '^SIG_LIB_DIR=', '')
+          $arguments = @('build', '-Doptimize=ReleaseSafe'); if ('${{ matrix.ramsql_flags }}' -ne '') { $arguments += '${{ matrix.ramsql_flags }}' }
+          & $env:SIG @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
+          $capabilities = & $binary --capabilities | ConvertFrom-Json
+          $raw = & $binary --machine-capacity --workers 4 --max-clients 12 2>&1 | Out-String
+          $workers = "machine-capacity --workers 4: $($raw.Trim().Substring(0, [Math]::Min(120, $raw.Trim().Length)))"
+          try { $machine = $raw | ConvertFrom-Json; $workers = "parallel_sql=$($machine.parallel_sql) read_workers=$($machine.read_workers) (asked for 4)" } catch {}
+          $line = "PLATFORM $env:RUNNER_OS ramsql libc_linked=$($capabilities.libc_linked) $workers"
+          Write-Output $line
+          "| $env:RUNNER_OS | RAMSQL | --machine-capacity --workers 4 | $line |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          python -m pip install -q -r tools/requirements-test.txt
+          $last = python tools/test_workers.py --binary $binary 2>&1 | Select-Object -Last 1
+          $text = "$last"
+          Write-Output ("PLATFORM $env:RUNNER_OS test_workers rc=$LASTEXITCODE :: " + $text.Substring(0, [Math]::Min(220, $text.Length)))
+          exit 0
