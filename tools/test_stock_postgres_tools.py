@@ -675,11 +675,7 @@ def check_relation_discovery(binary, native):
             assert [c.type_code for c in cur.description] == [19, 26, 23, 700, 23, 23, 28, 28, 1034, 26, 1009, 19]
             row_type = ("SELECT t.typname, t.typtype, t.typrelid = c.oid, t.typnamespace = c.relnamespace "
                         "FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.relname = 'accounts'")
-            pg.execute(SCHEMA[0])
-            try:
-                assert ram.execute(row_type).fetchall() == pg.execute(row_type).fetchall() == [("accounts", "c", True, True)]
-            finally:
-                pg.execute("DROP TABLE accounts")
+            assert ram.execute(row_type).fetchall() == pg.execute(row_type).fetchall() == [("accounts", "c", True, True)]
 
 
 def check_function_discovery(binary, native):
