@@ -529,6 +529,9 @@ jobs:
           python tools/test_pg_idle_transaction.py --binary sig-out/bin/ramsql \
             --reference-port "${endpoint##*:}" --reference-user ramsql --reference-database ramsql \
             --report evidence/session-idle-timeout.json
+          python tools/test_pg_idle_session.py --binary sig-out/bin/ramsql \
+            --reference-port "${endpoint##*:}" --reference-user ramsql --reference-database ramsql \
+            --report evidence/idle-session-timeout.json
       - name: Check ordinary one-statement wire routes
         shell: bash
         run: |

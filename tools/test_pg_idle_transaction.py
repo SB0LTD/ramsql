@@ -56,7 +56,7 @@ def expect_fatal(pg, started, code=b"25P03", maximum=5):
     message = pg.message()
     error, = errors([message])
     assert error[b"C"] == code and error[b"V"] == b"FATAL", error
-    reason = b"idle-in-transaction timeout" if code == b"25P03" else b"transaction timeout"
+    reason = {b"25P03": b"idle-in-transaction timeout", b"25P04": b"transaction timeout", b"57P05": b"idle-session timeout"}[code]
     assert error[b"M"] == b"terminating connection due to " + reason, error
     elapsed = time.monotonic() - started
     assert INTERVAL / 2 < elapsed < maximum, elapsed
