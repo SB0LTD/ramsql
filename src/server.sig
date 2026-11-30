@@ -627,6 +627,11 @@ const Client = struct {
     /// Result and response pages kept resident beyond the admission charges
     /// while the connection is active (PERF-16).
     surplus: Surplus = .{},
+    /// The idle limit of the waiting session (ZPM Connection.idleLimit):
+    /// idle_in_transaction_session_timeout inside a transaction block,
+    /// idle_session_timeout outside one. `after_flush_ms` is the limit to
+    /// arm once the reply has gone out (0: none, and then no clock is
+    /// read); `deadline` is armed until the client's next message.
     idle_transaction_deadline: ?i64 = null,
     idle_transaction_after_flush_ms: u32 = 0,
     output_len: usize = 0,
@@ -727,6 +732,9 @@ const Client = struct {
         const deadline = self.sessionDeadline() orelse return;
         if (now < deadline) return;
         const transaction_expired = self.connection.transactionDeadline() == deadline;
+        // The idle limit that ran out is the block's inside a transaction
+        // block and the session's (idle_session_timeout) outside one.
+        const in_block = self.connection.idleLimitInBlock();
         self.idle_transaction_deadline = null;
         self.idle_transaction_after_flush_ms = 0;
         self.closing = true;
@@ -744,7 +752,10 @@ const Client = struct {
             self.output_sent = 0;
         }
         const response = self.output[self.output_len..];
-        const written = (if (transaction_expired) pg.transactionTimeoutError(response) else pg.idleTransactionTimeoutError(response)) catch {
+        const written = (if (transaction_expired) pg.transactionTimeoutError(response) else if (in_block)
+            pg.idleTransactionTimeoutError(response)
+        else
+            pg.idleSessionTimeoutError(response)) catch {
             self.close();
             return;
         };
@@ -863,7 +874,7 @@ const Client = struct {
         if (self.protocol == .postgres and (reply.consumed != 0 or reply.written != 0 or reply.blocked)) {
             self.idle_transaction_deadline = null;
             self.idle_transaction_after_flush_ms = if (reply.close) 0 else
-                self.session.postgres.idleTransactionTimeout(&self.connection);
+                self.session.postgres.idleLimit(&self.connection);
         }
         if (reply.blocked) {
             // Only a parked COPY row consumes input (through that row).
@@ -994,7 +1005,7 @@ const Client = struct {
         reactor_stats.lazy += 1;
         // The block's idle-in-transaction timer, as after any request.
         self.idle_transaction_deadline = null;
-        self.idle_transaction_after_flush_ms = session.idleTransactionTimeout(&self.connection);
+        self.idle_transaction_after_flush_ms = session.idleLimit(&self.connection);
         return true;
     }
 
@@ -1120,7 +1131,7 @@ const Client = struct {
         // idle-in-transaction timer exactly as the serialized lane does.
         if (reply.consumed != 0 or reply.written != 0) {
             self.idle_transaction_deadline = null;
-            self.idle_transaction_after_flush_ms = if (reply.close) 0 else session.idleTransactionTimeout(&self.connection);
+            self.idle_transaction_after_flush_ms = if (reply.close) 0 else session.idleLimit(&self.connection);
         }
         return true;
     }

@@ -6,6 +6,13 @@ later binary.
 
 ## Unreleased
 
+- `idle_session_timeout` ends an idle session, as in PostgreSQL. The setting
+  was accepted and shown before, and did nothing. It now runs while a session
+  waits outside a transaction block, from the moment `ReadyForQuery` is sent
+  until the client's next complete message, and expires with FATAL `57P05`
+  "terminating connection due to idle-session timeout". Zero (the default)
+  disables it. `tools/test_pg_idle_session.py` takes the same observations
+  from PostgreSQL and from RAMSQL with one and with four workers.
 - Larger statements by default: `-Dsubqueries` 256 (was 32), `-Dctes` 64
   (was 16) and `-Dexpr-nodes` 32,768 (was 16,384). A statement binds to up
   to 256 query blocks and may be written in 512. With ZPM's smaller query

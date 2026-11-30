@@ -300,6 +300,18 @@ block. Expiry rolls the transaction back, releases its locks, sends fatal
 SQLSTATE `25P03`, and closes the connection. Running and lock-waiting statements
 use their own limits. `--idle-ms` remains a separate server-side socket limit.
 
+PostgreSQL `idle_session_timeout` is the same kind of setting for a session
+that waits outside a transaction block (milliseconds, zero by default, `SET`,
+`SET LOCAL`, `SHOW`, `RESET`, startup options). A nonzero value starts when
+`ReadyForQuery` has gone out with no block open; any complete message from the
+client stops it, and a block that opens puts the session under
+`idle_in_transaction_session_timeout` instead. Expiry sends fatal SQLSTATE
+`57P05` ("terminating connection due to idle-session timeout") and closes the
+connection. A session that sets it is served by its reactor's ordinary pass
+rather than the single-exchange shortcut, which is skipped while any session
+timer is armed; a session that leaves it at zero arms nothing. `--idle-ms`
+closes an idle socket without a message whatever this setting says.
+
 PostgreSQL `transaction_timeout` starts at the beginning of an explicit or
 implicit engine transaction. It runs during execution, lock waits and time
 between statements, and expires with fatal SQLSTATE `25P04`. Zero disables
