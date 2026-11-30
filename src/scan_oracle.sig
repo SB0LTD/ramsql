@@ -682,6 +682,78 @@ fn filterShapes() !void {
     }
 }
 
+/// Joins of t_1000000 to d_dim on d_dim.id = grp (ids 0..9 without 7, so
+/// grp 7 has no row): x = id % 3, w = id. The oracle reads the dimension
+/// through a 10-entry array, as the pipeline does through its key map.
+const JoinShape = enum { left_group, expr_group, filtered };
+var join_sums: [5]i64 = undefined;
+var join_counts: [5]i64 = undefined;
+
+fn oracleJoin(comptime shape: JoinShape) void {
+    const t = &db.tables[0];
+    const grp = Typed(u8).of(DB.scanColumn(t, 1));
+    const val = Typed(u32).of(DB.scanColumn(t, 2));
+    // Group 3 is NULL (no dimension row), groups 0..2 are x.
+    const dim_x = [10]i64{ 0, 1, 2, 0, 1, 2, 0, 3, 2, 0 };
+    const dim_w = [10]i64{ 0, 1, 2, 3, 4, 5, 6, -1, 8, 9 };
+    @memset(&join_sums, 0);
+    @memset(&join_counts, 0);
+    for (0..fact_rows) |slot| {
+        const g: usize = @intCast(grp.at(slot));
+        const v = val.at(slot);
+        switch (shape) {
+            .left_group => {
+                join_counts[@intCast(dim_x[g])] += 1;
+                join_sums[@intCast(dim_x[g])] += v;
+            },
+            .expr_group => if (g != 7) {
+                join_sums[@intCast(dim_x[g])] += v * 2 + dim_w[g];
+            },
+            .filtered => if (g != 7 and dim_w[g] > 5) {
+                join_counts[0] += 1;
+                join_sums[0] += v;
+            },
+        }
+    }
+}
+
+fn joinShapes() !void {
+    try exec("CREATE TABLE d_dim (id INT PRIMARY KEY, x INT NOT NULL, w INT NOT NULL)");
+    try exec("INSERT INTO d_dim SELECT i, i % 3, i FROM generate_series(0, 9) i WHERE i <> 7");
+    const cases = [_]struct { name: []const u8, sql: []const u8, shape: JoinShape }{
+        .{ .name = "j_left_group", .sql = "SELECT d.x, COUNT(*), SUM(t.val) FROM t_1000000 t LEFT JOIN d_dim d ON d.id = t.grp GROUP BY d.x", .shape = .left_group },
+        .{ .name = "j_expr_group", .sql = "SELECT d.x, SUM(t.val * 2 + d.w) FROM t_1000000 t JOIN d_dim d ON d.id = t.grp GROUP BY d.x", .shape = .expr_group },
+        .{ .name = "j_filtered", .sql = "SELECT COUNT(*), SUM(t.val) FROM t_1000000 t JOIN d_dim d ON d.id = t.grp WHERE d.w > 5", .shape = .filtered },
+    };
+    var bytes: usize = 0;
+    inline for (cases) |case| {
+        if (want(case.name) or want("vector")) {
+            const ns = try timeSql(case.sql, &bytes);
+            const stats = db.workspace.query.stream_stats;
+            const oracle = timeOracle(oracleJoin, .{case.shape});
+            switch (case.shape) {
+                .left_group => {
+                    // NULL first, then x = 0, 1, 2.
+                    try same(result.row_count == 4);
+                    try same(result.rows[0].cells[0] == .null_value and integerOf(&result.rows[0].cells[1]) == join_counts[3] and integerOf(&result.rows[0].cells[2]) == join_sums[3]);
+                    for (result.rows[1..4], 0..) |row, x| try same(integerOf(&row.cells[0]) == @as(i64, @intCast(x)) and integerOf(&row.cells[1]) == join_counts[x] and integerOf(&row.cells[2]) == join_sums[x]);
+                },
+                .expr_group => {
+                    try same(result.row_count == 3);
+                    for (result.rows[0..3], 0..) |row, x| try same(integerOf(&row.cells[1]) == join_sums[x]);
+                },
+                .filtered => try same(integerOf(&result.rows[0].cells[0]) == join_counts[0] and integerOf(&result.rows[0].cells[1]) == join_sums[0]),
+            }
+            const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+            const oracle_query: u64 = @intCast(@divTrunc(oracle, @as(i64, @intCast(repeat))));
+            print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"executor_over_oracle_x100\":{d},\"vector_plans\":{d},\"vector_joins\":{d},\"vector_bytes_per_row_x100\":{d},\"vector_ops_per_block\":{d},\"checked\":true}}\n", .{
+                case.name, fact_rows, per_query, per_query * 1000 / fact_rows, oracle_query, oracle_query * 1000 / fact_rows,
+                per_query * 100 / @max(oracle_query, 1), stats.vector_plans, stats.vector_joins, stats.vector_column_bytes * 100 / fact_rows, stats.vector_ops / @max(stats.vector_blocks, 1),
+            });
+        }
+    }
+}
+
 fn vectorShapes() !void {
     if (want("vector")) try vectorFixedCost();
     const cases = [_]struct { name: []const u8, sql: []const u8, shape: VectorShape }{
@@ -1052,6 +1124,7 @@ fn filter() !void {
     try groupShapes();
     try topShapes();
     try filterShapes();
+    try joinShapes();
     if (want("s1000000_topn")) {
         const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
         const topn_oracle = timeOracle(oracleTopN, .{V});
@@ -1188,6 +1261,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         budgets[1] = .{ .rows = 512, .versions = 1024 };
         budgets[2] = .{ .rows = 64, .versions = 128 };
         budgets[3] = .{ .rows = 128, .versions = 256 };
+        budgets[4] = .{ .rows = 64, .versions = 128 };
     }
     if (!filtering) {
         budgets[1] = .{ .rows = 64, .versions = 128 };
