@@ -177,10 +177,12 @@ ERRORS = [
     ("SELECT '2024-13-45'::date FROM f", None),
     ('SELECT count(*) FROM f WHERE', None),
     ('SELECT id FROM f, d', None),
-    # A join held whole (360,000 rows) and a sort of 100,000 rows in a
-    # workspace of 65,536; 5,000 rows returned at once with 2,048 allowed.
-    ('SELECT count(*) FROM (SELECT a.id + b.id AS s FROM f a, f b WHERE a.id <= 600 AND b.id <= 600 OFFSET 0) q', '--work-rows'),
-    ('SELECT id, val, name FROM f WHERE id <= 100000 ORDER BY name DESC, val OFFSET 99990', '--work-rows'),
+    # 200,000 groups and a join of 400,000 five-column rows held whole in a
+    # workspace of 65,536 rows; 3,000 and 5,000 rows returned at once with
+    # 2,048 allowed (measured on candidate 3: each is refused on both lanes).
+    ('SELECT max(n) FROM (SELECT val, id, count(*) AS n FROM f GROUP BY val, id) q', '--work-rows'),
+    ('SELECT count(*) FROM (SELECT a.id, b.id, a.val, b.val, a.name FROM f a JOIN f b ON b.grp = a.grp WHERE a.id <= 2000 AND b.id <= 2000 OFFSET 0) q', '--work-rows'),
+    ('SELECT id FROM f WHERE id <= 3000', '--result-rows'),
     ('SELECT id, val FROM f WHERE id <= 5000 ORDER BY val, id', '--result-rows'),
     ('SELECT grp, k, count(*) FROM f WHERE id <= 30000 GROUP BY grp, k ORDER BY grp, k', '--result-rows'),
 ]
@@ -413,13 +415,25 @@ def main():
     p.add_argument('--ramsql', required=True)
     p.add_argument('--postgres', required=True)
     p.add_argument('--rows', type=int, default=200000)
-    p.add_argument('--only', choices=('errors',), help='load, then run one section (exploration)')
+    p.add_argument('--only', choices=('errors', 'chains'), help='load, then run one section (exploration)')
     a = p.parse_args()
     for target in (a.postgres, a.ramsql):
         load(target, a.rows)
     check = Check()
     if a.only == 'errors':
         lane_errors(a.ramsql, a.postgres, check)
+        print(f'{check.count} comparisons, {len(check.failures)} failures')
+        return 1 if check.failures else 0
+    if a.only == 'chains':
+        with connect(a.postgres) as reference, connect(a.ramsql) as c:
+            for sql in chains():
+                expected = simple(reference, sql)
+                try:
+                    got = simple(c, sql)
+                except RuntimeError as error:
+                    got = f'ERROR {error}'
+                check.same(f'chain ({len(sql)} bytes): {sql[:80]}', got, expected)
+                print(f'chain {len(sql)} bytes: postgres {str(expected)[:120]}', flush=True)
         print(f'{check.count} comparisons, {len(check.failures)} failures')
         return 1 if check.failures else 0
     expected = answers(a.postgres)
