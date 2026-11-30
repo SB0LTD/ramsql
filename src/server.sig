@@ -610,6 +610,10 @@ const Client = struct {
     database_binding: ?ClusterRegistry.Binding = null,
     reader:?*Reader=null,
     read_deadline:?i64=null,
+    /// What ended the read request's statement, while read_deadline is
+    /// read_ended (endRead). Not reset between requests: each request
+    /// sets read_deadline anew, and that is what makes this valid.
+    read_ending: Store.Connection.DetachedEnding = .cancel_request,
     /// Storage for the connection's retained prepared PK plans (round 3).
     pk_plans: if (@hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) DB.PrimaryKeyPlanStorage else void =
         if (@hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) .{} else {},
@@ -901,12 +905,35 @@ const Client = struct {
         }
     }
 
+    /// The read lane's execution poll. Its statement timer, a cancel
+    /// request and a gone peer each end the statement, and the client is
+    /// told which (endRead): a passed timer before a cancel request that
+    /// is pending as well, as PostgreSQL's ProcessInterrupts reports them
+    /// and as ZPM's exclusive lane does. A poll that ends nothing does
+    /// exactly what it did before the causes were told apart: one
+    /// exchange of the cancel flag, the deadline test, the peer check.
     fn pollRead(raw:?*anyopaque) Raw.SqlError!void {
         const self:*Client=@ptrCast(@alignCast(raw.?));
         const requested=self.cancel_request.swap(0,.acq_rel);
-        if(requested!=0 and requested==self.cancel_key.load(.acquire)) return error.QueryCanceled;
-        if(self.read_deadline) |deadline| if(monotonicClock()>=deadline) return error.QueryCanceled;
-        if(self.peerGone()) return error.QueryCanceled;
+        const canceled=requested!=0 and requested==self.cancel_key.load(.acquire);
+        if(self.read_deadline) |deadline| if(monotonicClock()>=deadline) return self.endRead(.statement_timeout);
+        if(canceled) return self.endRead(.cancel_request);
+        if(self.peerGone()) return self.endRead(.peer_gone);
+    }
+
+    /// This request's statement ends here. ZPM words the cause in the
+    /// worker's read context (never in the database's shared report); a
+    /// gone peer gets no text. The first cause stands for the request: the
+    /// deadline is left in the past, so every later poll of the request
+    /// ends the statement again with the same words. A cancel request is
+    /// consumed by the poll that sees it, and without this a caller that
+    /// went on to another way of preparing the statement (the key-plan
+    /// hint is tried before the ordinary prepare) would run it.
+    fn endRead(self: *Client, cause: Store.Connection.DetachedEnding) Raw.SqlError {
+        const first = if (self.read_deadline == read_ended) self.read_ending else cause;
+        self.read_ending = first;
+        self.read_deadline = read_ended;
+        return Store.Connection.detachedEnding(self.reader.?.context.?, first);
     }
 
     /// A statement whose client closed the connection is canceled at an
@@ -1707,6 +1734,9 @@ const peer_check_interval_ns: i64 = 50 * 1000000;
 /// Execution polls between two looks at the clock for the peer check (a
 /// poll comes every 256 checkpoints, or every pg_sleep step of 10 ms).
 const peer_poll_stride: u32 = 32;
+/// Client.read_deadline once a poll has ended the read request's statement
+/// (Client.endRead): a deadline every later poll of the request has passed.
+const read_ended: i64 = std.math.minInt(i64);
 /// The client whose statement this thread runs on the serialized lane of
 /// the single-reactor server (pollInterrupts asks its socket).
 threadlocal var running_client: ?*Client = null;

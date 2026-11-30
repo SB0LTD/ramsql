@@ -847,6 +847,65 @@ def test_running_query_controls(binary):
             pg.ok("SELECT value FROM budgeted WHERE id = 0", [["0"]])
 
 
+def test_statement_endings(binary):
+    """A statement ended by its timer or by a cancel request says which, the same on every lane.
+
+    The slow statement runs three ways: in autocommit (on a read worker when
+    the server has them), inside a block that has written (the exclusive
+    lane), and inside a block that has only read (a lazy block: a read
+    worker at the block's snapshot). On each, statement_timeout ends it
+    with 57014 "canceling statement due to statement timeout" and a
+    CancelRequest with 57014 "canceling statement due to user request", as
+    PostgreSQL words them. The read lane used to answer a timeout with the
+    cancel request's text. With one worker every lane is the exclusive one.
+    """
+    slow = SLOW_CONTROL_QUERY
+    told = {"timeout": "canceling statement due to statement timeout", "cancel": "canceling statement due to user request"}
+    lanes = (
+        ("autocommit", (), b"I"),
+        ("block that has written", ("BEGIN", "INSERT INTO ending_marks VALUES (1)"), b"E"),
+        ("block that has only read", ("BEGIN", "SELECT COUNT(*) FROM running_work"), b"E"),
+    )
+    with Server(binary, max_clients=4) as server:
+        pg = PG(server.raw())
+        try:
+            startup = pg.startup()
+            keys = [struct.unpack("!II", body) for tag, body in startup if tag == b"K"]
+            check(len(keys) == 1, "missing cancellation key")
+            seed_control_query(pg)
+            pg.ok("CREATE TABLE ending_marks (id INT PRIMARY KEY)")
+            seen = {}
+            for lane, opening, status in lanes:
+                for cause in ("timeout", "cancel"):
+                    if cause == "timeout":
+                        pg.ok("SET statement_timeout = 50")
+                    for step in opening:
+                        pg.ok(step, status=b"T")
+                    pg.sock.sendall(query_packet(slow))
+                    if cause == "cancel":
+                        # The statement is running (it takes a second or more).
+                        time.sleep(0.1)
+                        with server.raw() as sock:
+                            sock.sendall(struct.pack("!IIII", 16, 80877102, *keys[0]))
+                            expect_closed(PG(sock))
+                    messages = pg.ready()
+                    found = errors(messages)
+                    check(len(found) == 1, f"{lane}, {cause}: {messages!r}")
+                    seen[lane, cause] = (found[0]["C"], found[0]["M"])
+                    check(seen[lane, cause] == ("57014", told[cause]), f"{lane}, {cause}: told {seen[lane, cause]!r}")
+                    check(messages[-1] == (b"Z", status), f"{lane}, {cause}: transaction status {messages[-1]!r}")
+                    if opening:
+                        pg.ok("ROLLBACK")
+                    if cause == "timeout":
+                        pg.ok("SET statement_timeout = 0")
+                    pg.ok("SELECT COUNT(*) FROM running_work", [["256"]])
+            for cause in ("timeout", "cancel"):
+                check(len({seen[lane, cause] for lane, _, _ in lanes}) == 1, f"{cause}: the lanes differ: {seen!r}")
+            pg.ok("SELECT COUNT(*) FROM ending_marks", [["0"]])
+        finally:
+            pg.close()
+
+
 def test_read_cache(binary, read_cache_bytes=8388608):
     with Server(binary, extra_arguments=("--read-cache-bytes", str(read_cache_bytes))) as server:
         test_detached_relation_locks(server, warm_cache=True)
@@ -1167,6 +1226,8 @@ def main():
     test_temporal_read_routing(binary)
     cases += 1
     test_running_query_controls(binary)
+    cases += 1
+    test_statement_endings(binary)
     cases += 1
     test_activity_and_signals(binary)
     cases += 1
