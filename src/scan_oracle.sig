@@ -121,11 +121,11 @@ var filter_rows: usize = 1_000_000;
 
 fn loadFilter() !void {
     fact_rows = filter_rows;
-    try exec("CREATE TABLE t_1000000 (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, name TEXT NOT NULL)");
+    try exec("CREATE TABLE t_1000000 (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, name TEXT NOT NULL, tag TEXT NOT NULL)");
     var text: [512]u8 = undefined;
     var low: usize = 1;
     while (low <= fact_rows) : (low += 10000) try exec(try sig.fmt.bufPrint(&text,
-        "INSERT INTO t_1000000 SELECT i, i % 10, (i::bigint * 7919) % 1000003, 'row-' || i FROM generate_series({d}, {d}) i", .{ low, @min(low + 9999, fact_rows) }));
+        "INSERT INTO t_1000000 SELECT i, i % 10, (i::bigint * 7919) % 1000003, 'row-' || i, 'tag-' || (i * 7 % 1000) FROM generate_series({d}, {d}) i", .{ low, @min(low + 9999, fact_rows) }));
 }
 
 // ---- narrow columns ----------------------------------------------------------
@@ -754,6 +754,72 @@ fn joinShapes() !void {
     }
 }
 
+/// The probe's text shapes. `name` ('row-' || id) is unique, past the
+/// dictionary's limit: the row path. `tag` has 1,000 values: dictionary
+/// codes. The oracles read the codes (counts by code, a match per entry).
+const TextShape = enum { eq, like, group };
+var text_count: i64 = 0;
+var text_groups: [1000]i64 = undefined;
+
+fn oracleText(comptime shape: TextShape) void {
+    const t = &db.tables[0];
+    const view = DB.textCodes(t, 4).?;
+    var matches: [1024]bool = undefined;
+    for (0..view.count) |code| {
+        const bytes = view.text(code);
+        matches[code] = switch (shape) {
+            .eq => std.mem.eql(u8, bytes, "tag-777"),
+            .like => std.mem.startsWith(u8, bytes, "tag-1"),
+            .group => true,
+        };
+    }
+    text_count = 0;
+    @memset(text_groups[0..view.count], 0);
+    for (view.codes[0..fact_rows]) |code| {
+        if (shape == .group) text_groups[code] += 1 else text_count += @intFromBool(matches[code]);
+    }
+}
+
+fn textShapes() !void {
+    const cases = [_]struct { name: []const u8, sql: []const u8, shape: TextShape, unique: bool }{
+        .{ .name = "x_eq_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name = 'row-777'", .shape = .eq, .unique = true },
+        .{ .name = "x_like_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name LIKE 'row-1%'", .shape = .like, .unique = true },
+        .{ .name = "x_group_name", .sql = "SELECT name, COUNT(*) FROM t_1000000 GROUP BY name LIMIT 10", .shape = .group, .unique = true },
+        .{ .name = "x_eq_tag", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE tag = 'tag-777'", .shape = .eq, .unique = false },
+        .{ .name = "x_like_tag", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE tag LIKE 'tag-1%'", .shape = .like, .unique = false },
+        .{ .name = "x_group_tag", .sql = "SELECT tag, COUNT(*) FROM t_1000000 GROUP BY tag LIMIT 10", .shape = .group, .unique = false },
+    };
+    var bytes: usize = 0;
+    inline for (cases) |case| {
+        if (want(case.name) or want("vector")) {
+            const ns = try timeSql(case.sql, &bytes);
+            const stats = db.workspace.query.stream_stats;
+            const oracle = timeOracle(oracleText, .{case.shape});
+            if (!case.unique) switch (case.shape) {
+                .group => {
+                    // The first ten tags in text order: all have counts.
+                    try same(result.row_count == 10);
+                    const view = DB.textCodes(&db.tables[0], 4).?;
+                    for (result.rows[0..10]) |row| {
+                        const text = row.cells[0].text.slice();
+                        const code = for (0..view.count) |k| {
+                            if (std.mem.eql(u8, view.text(k), text)) break k;
+                        } else return error.OracleMismatch;
+                        try same(integerOf(&row.cells[1]) == text_groups[code]);
+                    }
+                },
+                else => try same(integerOf(&result.rows[0].cells[0]) == text_count),
+            };
+            const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+            const oracle_query: u64 = @intCast(@divTrunc(oracle, @as(i64, @intCast(repeat))));
+            print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"executor_over_oracle_x100\":{d},\"vector_plans\":{d},\"vector_code_predicates\":{d},\"vector_text_groups\":{d},\"vector_bytes_per_row_x100\":{d},\"checked\":true}}\n", .{
+                case.name, fact_rows, per_query, per_query * 1000 / fact_rows, oracle_query, oracle_query * 1000 / fact_rows,
+                per_query * 100 / @max(oracle_query, 1), stats.vector_plans, stats.vector_code_predicates, stats.vector_text_groups, stats.vector_column_bytes * 100 / fact_rows,
+            });
+        }
+    }
+}
+
 fn vectorShapes() !void {
     if (want("vector")) try vectorFixedCost();
     const cases = [_]struct { name: []const u8, sql: []const u8, shape: VectorShape }{
@@ -1125,6 +1191,7 @@ fn filter() !void {
     try topShapes();
     try filterShapes();
     try joinShapes();
+    try textShapes();
     if (want("s1000000_topn")) {
         const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
         const topn_oracle = timeOracle(oracleTopN, .{V});
