@@ -6,7 +6,7 @@
   "source_ci_run": 46465790931,
   "dbmeter_run": 46464531096,
   "dbmeter_source": "c929d974e2ed12bdbbd3415c10b64e127904cc29",
-  "scope": "Completed source PostgreSQL lanes, original reviewer JDBC/fetch-all correctness and both original sales suites (four complete advantage cases) only; full native/release and remaining 12 performance cases pending.",
+  "scope": "Completed source PostgreSQL lanes and complete original reviewer correctness/capacity/performance campaign on Sig 0.6.6. All correctness passes; unchanged advantage decision 14/16, so dbMeter PR2 cannot merge. Full product native/release matrix needs bounded CI time-budget follow-up.",
   "reports": [
     {
       "path": "ci-46465790931/pg16/stock-tooling.json",
@@ -99,6 +99,16 @@
     {
       "path": "ci-46464531096/sales-full/campaign.json",
       "sha256": "c7e627f437a9591a06c14ed46f5fcfcd1a1ac7754bdef0b0e79d929440f906d5"
+    },
+    {
+      "path": "ci-46464531096/advantage.json",
+      "sha256": "fa7cd07b30fba9a55717476f3d5d260fd33173213c002a03520b4a18467e8855"
+    },
+    {
+      "path": "ci-46464531096/advantage.md.gz",
+      "sha256": "9d75a130cdbddbe745a3ffd7056f8b7887c1166d7b02189bfbfd1ff3332df432",
+      "encoding": "gzip",
+      "uncompressed_sha256": "51c1391fc868ce888553c00dc6bb5bce686717b9195b996ced708ee1393d35af"
     }
   ]
 }

@@ -31,25 +31,23 @@ jobs:
     if: inputs.stock_tooling_only != true
     name: Native Sig (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Cold native builds on Windows, macOS and Linux reached 30 minutes.
-    # ZPM waves 5-7 made each SQL engine compile about 1.6x longer; with the
-    # contracts stripped, Linux jobs take 46-49 minutes and macOS and Windows
-    # jobs reach their last step at the 60-minute mark (CI run 46286678720).
-    # Linux x86 varies with the runner's CPU model: 46 minutes in that run and
-    # 59 min 53 s in run 46292408271, so every native job gets 75 minutes.
+    # The combined SQL wave's Windows job passed its main contracts and client/
+    # durability checks but hit 75 minutes compiling the remaining tools
+    # (46465790931). Those contracts alone took 57 minutes; keep all checks and
+    # leave bounded headroom for the tool and wide-profile builds on cold hosts.
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            timeout_minutes: 75
+            timeout_minutes: 105
           - os: ubuntu-24.04-arm
-            timeout_minutes: 75
+            timeout_minutes: 105
           - os: macos-latest
-            timeout_minutes: 75
+            timeout_minutes: 105
           - os: windows-latest
-            timeout_minutes: 75
+            timeout_minutes: 105
     defaults:
       run:
         shell: pwsh

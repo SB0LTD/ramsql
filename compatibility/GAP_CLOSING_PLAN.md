@@ -10,7 +10,13 @@ PG16/PG18 memory and durable lanes. Each major completes 50 stock, 10 large-obje
 archive and 13 file/permission checks, with real plain/custom archive round trips
 both directions and no version-refusal substitute. Strict inventory
 [46465790154](https://github.com/SB0LTD/ramsql/actions/runs/46465790154) is green.
-Native OS and full exact-artifact/SB0 release qualification are still pending.
+The native Windows source job hit its 75-minute deadline compiling remaining
+tools after the main contracts/client/durability checks passed. All six hosted
+artifacts, COPY, SB0X/SB0K and exact Linux PG16/18 lanes passed in release run
+46465790981; its full native gate remains incomplete. The candidate keeps every
+check, raises the native ceiling to 105 minutes, and advances ZPM to CI/TDD-only
+`e9cd2290` to reduce ReleaseSafe contract debug overhead. Fresh CI must qualify
+that follow-up.
 
 The new reviewer
 [campaign 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
@@ -19,7 +25,8 @@ runtime-identical `c929d974` and unchanged workspace/result budgets. Thus the
 older direct fetch-all capacity failure below is historical. Original JDBC
 and both actual 1M/5M sales suites pass every engine's checks. All four sales
 advantage cases pass (3.16x/3.19x subset, 3.96x/3.84x full, at one/eight clients,
-against the faster reference, IRDB). The other 12 timed cases are pending. Keep
+against the faster reference, IRDB). The final full advantage decision is 14/16: eight-client PK remains below 2x
+(100K 1.83x, 1M 1.50x); single-client PK passes at 2.07x/2.55x. Keep
 benchmark PR2 unmerged unless all 16 unchanged significant-advantage gates pass.
 The latest completed predecessor remains 7/16, with no application read cache.
 

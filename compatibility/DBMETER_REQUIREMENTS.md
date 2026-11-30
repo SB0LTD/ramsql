@@ -1,7 +1,9 @@
 # dbMeter requirement qualification
 
-The 30 November consolidation candidate is RAMSQL `35df4dd1`, pinned to pure-Sig
-ZPM `aa904f94` by immutable archive and verified SHA256. It combines the team's
+The 30 November consolidation contains the runtime tested at RAMSQL `35df4dd1`
+and pure-Sig ZPM `aa904f94`. The dependency advances to `e9cd2290` by immutable
+archive and verified SHA256; that follow-up changes only CI and this wave's TDD
+record, with identical engine source. It combines the team's
 planner, narrow analytics, PK/read path, capacity and locking work with bounded
 PostgreSQL result streaming, strict complete-frame WAL recovery and explicit
 PG16/PG18 tooling profiles. Shared implementation stays in ZPM; server policy
@@ -14,8 +16,12 @@ each major contain **50/50 stock tooling**, **10/10 large-object archives** and
 directions, record a consistent binary hash within each lane, and contain no
 newer-server refusal. The unchanged strict inventory is green in
 [46465790154](https://github.com/SB0LTD/ramsql/actions/runs/46465790154).
-Native OS and the complete exact-artifact release matrix remain pending; these
-source results do not qualify a later binary or SDK.
+The full native source run hit its 75-minute Windows deadline after passing the
+main contracts and client/durability checks. The candidate retains every check
+with a 105-minute ceiling. All six exact hosted artifacts, COPY, SB0X/SB0K and
+exact Linux PG16/18 lanes passed in release run 46465790981, whose full native
+gates are incomplete (including GitHub macOS runner acquisition failure). Fresh
+complete source/release CI is still required; no failed job counts as a pass.
 
 [dbMeter campaign 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
 uses runtime-identical source `c929d974`: the follow-up only corrects duplicate
@@ -26,7 +32,9 @@ budgets, checking every value, unique ID and exact count through 1M. The origina
 1M/5M sales suites pass every check on every engine, and all four sales advantage
 cases pass: 3.16x/3.19x the fastest reference for the subset at one/eight clients,
 3.96x/3.84x for the full dataset. IRDB is the faster reference in these cases.
-The remaining 12 timed size cases are pending. Hosted SDK is checksum-verified Sig
+The complete unchanged advantage decision is **14/16**. Eight-client PK lookups
+miss the 2x throughput gate (100K: 1.83x, 1M: 1.50x); their single-client cases
+pass at 2.07x and 2.55x. All filters, top-N and four sales cases pass. Hosted SDK is checksum-verified Sig
 0.6.6; release and requalification on Sig 0.6.7 remain required.
 
 The latest completed predecessor campaign
