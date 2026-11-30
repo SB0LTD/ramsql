@@ -755,13 +755,74 @@ fn joinShapes() !void {
 }
 
 /// The probe's text shapes. `name` ('row-' || id) is unique, past the
-/// dictionary's limit: the row path. `tag` has 1,000 values: dictionary
-/// codes. The oracles read the codes (counts by code, a match per entry).
-const TextShape = enum { eq, like, group };
+/// dictionary's limit: the prefix form (8 bytes per row). `tag` has 1,000
+/// values: dictionary codes. The tag oracles read the codes (counts by code,
+/// a match per entry); the name oracles read the prefixes.
+const TextShape = enum { eq, like, group, range, between };
 var text_count: i64 = 0;
 var text_groups: [1000]i64 = undefined;
+/// The ten smallest name prefixes (a lower bound for any prefix method of
+/// GROUP BY name LIMIT 10: it still has to group the candidates).
+var name_smallest: [10]u64 = undefined;
+
+fn prefixOf(bytes: []const u8) u64 {
+    var padded: [8]u8 = @splat(0);
+    const n = @min(bytes.len, 8);
+    @memcpy(padded[0..n], bytes[0..n]);
+    return std.mem.readInt(u64, &padded, .big);
+}
+
+fn oracleName(comptime shape: TextShape) void {
+    const prefixes = DB.textPrefixes(&db.tables[0], 3).?;
+    text_count = 0;
+    switch (shape) {
+        .eq => {
+            const value = prefixOf("row-777");
+            for (prefixes[0..fact_rows]) |prefix| text_count += @intFromBool(prefix == value);
+        },
+        .like => {
+            const value = prefixOf("row-1");
+            const mask: u64 = ~(~@as(u64, 0) >> 40);
+            for (prefixes[0..fact_rows]) |prefix| text_count += @intFromBool(prefix & mask == value);
+        },
+        .range => {
+            const low = prefixOf("row-2");
+            const high = prefixOf("row-3");
+            for (prefixes[0..fact_rows]) |prefix| text_count += @intFromBool(prefix >= low and prefix < high);
+        },
+        .between => {
+            const low = prefixOf("row-5");
+            const high = prefixOf("row-6");
+            for (prefixes[0..fact_rows]) |prefix| text_count += @intFromBool(prefix >= low and prefix <= high);
+        },
+        .group => {
+            // Sorted ascending; a prefix enters only below the largest kept.
+            var kept: usize = 0;
+            for (prefixes[0..fact_rows]) |prefix| {
+                if (kept == 10 and prefix >= name_smallest[9]) continue;
+                var at = if (kept == 10) 9 else kept;
+                if (kept < 10) kept += 1;
+                while (at > 0 and name_smallest[at - 1] > prefix) : (at -= 1) name_smallest[at] = name_smallest[at - 1];
+                name_smallest[at] = prefix;
+            }
+        },
+    }
+}
+
+/// The ids in [1, rows] whose decimal digits start with `digit`.
+fn leadingDigit(rows: usize, digit: usize) i64 {
+    var total: i64 = 0;
+    var span: usize = 1;
+    while (digit * span <= rows) : (span *= 10) {
+        const first = digit * span;
+        const last = @min((digit + 1) * span - 1, rows);
+        total += @intCast(last - first + 1);
+    }
+    return total;
+}
 
 fn oracleText(comptime shape: TextShape) void {
+    if (shape == .range or shape == .between) return;
     const t = &db.tables[0];
     const view = DB.textCodes(t, 4).?;
     var matches: [1024]bool = undefined;
@@ -771,6 +832,7 @@ fn oracleText(comptime shape: TextShape) void {
             .eq => std.mem.eql(u8, bytes, "tag-777"),
             .like => std.mem.startsWith(u8, bytes, "tag-1"),
             .group => true,
+            .range, .between => false,
         };
     }
     text_count = 0;
@@ -785,6 +847,8 @@ fn textShapes() !void {
         .{ .name = "x_eq_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name = 'row-777'", .shape = .eq, .unique = true },
         .{ .name = "x_like_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name LIKE 'row-1%'", .shape = .like, .unique = true },
         .{ .name = "x_group_name", .sql = "SELECT name, COUNT(*) FROM t_1000000 GROUP BY name LIMIT 10", .shape = .group, .unique = true },
+        .{ .name = "x_range_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name >= 'row-2' AND name < 'row-3'", .shape = .range, .unique = true },
+        .{ .name = "x_between_name", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name BETWEEN 'row-5' AND 'row-6'", .shape = .between, .unique = true },
         .{ .name = "x_eq_tag", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE tag = 'tag-777'", .shape = .eq, .unique = false },
         .{ .name = "x_like_tag", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE tag LIKE 'tag-1%'", .shape = .like, .unique = false },
         .{ .name = "x_group_tag", .sql = "SELECT tag, COUNT(*) FROM t_1000000 GROUP BY tag LIMIT 10", .shape = .group, .unique = false },
@@ -794,7 +858,21 @@ fn textShapes() !void {
         if (want(case.name) or want("vector")) {
             const ns = try timeSql(case.sql, &bytes);
             const stats = db.workspace.query.stream_stats;
-            const oracle = timeOracle(oracleText, .{case.shape});
+            const oracle = if (case.unique) timeOracle(oracleName, .{case.shape}) else timeOracle(oracleText, .{case.shape});
+            if (case.unique) switch (case.shape) {
+                // The ten smallest names, one row each.
+                .group => {
+                    try same(result.row_count == 10);
+                    for (result.rows[0..10], 0..) |row, k| {
+                        try same(prefixOf(row.cells[0].text.slice()) == name_smallest[k] and integerOf(&row.cells[1]) == 1);
+                    }
+                },
+                .eq => try same(integerOf(&result.rows[0].cells[0]) == text_count and text_count == @intFromBool(fact_rows >= 777)),
+                .like => try same(integerOf(&result.rows[0].cells[0]) == text_count and text_count == leadingDigit(fact_rows, 1)),
+                .range => try same(integerOf(&result.rows[0].cells[0]) == text_count and text_count == leadingDigit(fact_rows, 2)),
+                // 'row-6' itself is the one name past the 5s.
+                .between => try same(integerOf(&result.rows[0].cells[0]) == text_count and text_count == leadingDigit(fact_rows, 5) + 1),
+            };
             if (!case.unique) switch (case.shape) {
                 .group => {
                     // The first ten tags in text order: all have counts.
@@ -808,6 +886,7 @@ fn textShapes() !void {
                         try same(integerOf(&row.cells[1]) == text_groups[code]);
                     }
                 },
+                .range, .between => unreachable,
                 else => try same(integerOf(&result.rows[0].cells[0]) == text_count),
             };
             const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
