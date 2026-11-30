@@ -12,7 +12,10 @@
 //! pages. `filter 20 vector` times the vector pipeline's shapes (expressions,
 //! CASE, OR, MIN/MAX, AVG of a modulo) against hand loops, with the pipeline's
 //! bytes/row and operations/block, and its fixed cost on 10-, 64- and 448-row
-//! tables with the pipeline on and off.
+//! tables with the pipeline on and off, and GROUP BY shapes (expression keys
+//! and arguments, dense group ids) against arrays filled by hand loops, and
+//! ORDER BY ... LIMIT shapes against a hand-kept sorted array, and plain
+//! SELECT shapes (vector WHERE) against a loop collecting the same ids.
 const std = @import("std");
 const sql = @import("sql");
 const sig = @import("sig");
@@ -463,6 +466,222 @@ fn vectorFixedCost() !void {
     print("{{\"fixed_cost\":\"{s}\",\"vector_ns\":{d},\"row_path_ns\":{d}}}\n", .{ tiny, tiny_ns[0], tiny_ns[1] });
 }
 
+/// GROUP BY shapes over t_1000000 (grp 0..9, val 0..1000002). Each oracle
+/// fills plain arrays by group; the SQL rows are checked against them.
+const GroupShape = enum { two_keys, expr_sum, case_sum, mod_key, filtered_minmax, wide_having };
+var group_counts: [10002]i64 = undefined;
+var group_sums: [10002]i64 = undefined;
+var group_mins: [10002]i64 = undefined;
+var group_maxs: [10002]i64 = undefined;
+
+fn oracleGroups(comptime shape: GroupShape) void {
+    const t = &db.tables[0];
+    const grp = Typed(u8).of(DB.scanColumn(t, 1));
+    const val = Typed(u32).of(DB.scanColumn(t, 2));
+    const size: usize = switch (shape) {
+        .two_keys => 70,
+        .expr_sum, .case_sum, .filtered_minmax => 10,
+        .mod_key => 100,
+        .wide_having => 10001,
+    };
+    @memset(group_counts[0..size], 0);
+    @memset(group_sums[0..size], 0);
+    @memset(group_mins[0..size], std.math.maxInt(i64));
+    @memset(group_maxs[0..size], std.math.minInt(i64));
+    switch (shape) {
+        .two_keys => for (0..fact_rows) |slot| {
+            const v = val.at(slot);
+            const g: usize = @intCast(grp.at(slot) * 7 + @rem(v, 7));
+            group_counts[g] += 1;
+            group_sums[g] += v;
+        },
+        .expr_sum => for (0..fact_rows) |slot| {
+            const g: usize = @intCast(grp.at(slot));
+            group_sums[g] += val.at(slot) * 2 + grp.at(slot);
+        },
+        .case_sum => for (0..fact_rows) |slot| {
+            const v = val.at(slot);
+            group_sums[@intCast(grp.at(slot))] += if (v > 500000) v else 0;
+        },
+        .mod_key => for (0..fact_rows) |slot| {
+            group_counts[@intCast(@rem(val.at(slot), 100))] += 1;
+        },
+        .filtered_minmax => for (0..fact_rows) |slot| {
+            const v = val.at(slot);
+            if (@rem(v, 3) != 0) continue;
+            const g: usize = @intCast(grp.at(slot));
+            group_counts[g] += 1;
+            group_mins[g] = @min(group_mins[g], v);
+            group_maxs[g] = @max(group_maxs[g], v);
+        },
+        .wide_having => for (0..fact_rows) |slot| {
+            group_counts[@intCast(@divTrunc(val.at(slot), 100))] += 1;
+        },
+    }
+}
+
+fn checkGroups(comptime shape: GroupShape) !void {
+    var expected_rows: usize = 0;
+    switch (shape) {
+        .two_keys => {
+            for (0..70) |g| expected_rows += @intFromBool(group_counts[g] != 0);
+            for (result.rows[0..result.row_count]) |row| {
+                const g: usize = @intCast(integerOf(&row.cells[0]) * 7 + integerOf(&row.cells[1]));
+                try same(integerOf(&row.cells[2]) == group_sums[g]);
+            }
+        },
+        .expr_sum, .case_sum => {
+            expected_rows = 10;
+            for (result.rows[0..result.row_count]) |row| try same(integerOf(&row.cells[1]) == group_sums[@intCast(integerOf(&row.cells[0]))]);
+        },
+        .mod_key => {
+            expected_rows = 100;
+            for (result.rows[0..result.row_count]) |row| try same(integerOf(&row.cells[1]) == group_counts[@intCast(integerOf(&row.cells[0]))]);
+        },
+        .filtered_minmax => {
+            for (0..10) |g| expected_rows += @intFromBool(group_counts[g] != 0);
+            for (result.rows[0..result.row_count]) |row| {
+                const g: usize = @intCast(integerOf(&row.cells[0]));
+                try same(integerOf(&row.cells[1]) == group_counts[g] and integerOf(&row.cells[2]) == group_mins[g] and integerOf(&row.cells[3]) == group_maxs[g]);
+            }
+        },
+        .wide_having => {
+            for (0..10001) |g| expected_rows += @intFromBool(group_counts[g] > 115);
+            for (result.rows[0..result.row_count]) |row| try same(integerOf(&row.cells[1]) == group_counts[@intCast(integerOf(&row.cells[0]))]);
+        },
+    }
+    try same(result.row_count == expected_rows);
+}
+
+fn groupShapes() !void {
+    const cases = [_]struct { name: []const u8, sql: []const u8, shape: GroupShape }{
+        .{ .name = "g_two_keys", .sql = "SELECT grp, val % 7, SUM(val) FROM t_1000000 GROUP BY grp, val % 7", .shape = .two_keys },
+        .{ .name = "g_expr_sum", .sql = "SELECT grp, SUM(val * 2 + grp) FROM t_1000000 GROUP BY grp", .shape = .expr_sum },
+        .{ .name = "g_case_sum", .sql = "SELECT grp, SUM(CASE WHEN val > 500000 THEN val ELSE 0 END) FROM t_1000000 GROUP BY grp", .shape = .case_sum },
+        .{ .name = "g_mod_key", .sql = "SELECT val % 100, COUNT(*) FROM t_1000000 GROUP BY val % 100", .shape = .mod_key },
+        .{ .name = "g_filtered_minmax", .sql = "SELECT grp, COUNT(*), MIN(val), MAX(val) FROM t_1000000 WHERE val % 3 = 0 GROUP BY grp", .shape = .filtered_minmax },
+        .{ .name = "g_wide_having", .sql = "SELECT val / 100, COUNT(*) FROM t_1000000 GROUP BY val / 100 HAVING COUNT(*) > 115", .shape = .wide_having },
+    };
+    var bytes: usize = 0;
+    inline for (cases) |case| {
+        if (want(case.name) or want("vector")) {
+            const ns = try timeSql(case.sql, &bytes);
+            const stats = db.workspace.query.stream_stats;
+            const oracle = timeOracle(oracleGroups, .{case.shape});
+            try checkGroups(case.shape);
+            const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+            const oracle_query: u64 = @intCast(@divTrunc(oracle, @as(i64, @intCast(repeat))));
+            print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"executor_over_oracle_x100\":{d},\"vector_plans\":{d},\"vector_groups\":{d},\"vector_bytes_per_row_x100\":{d},\"vector_ops_per_block\":{d},\"checked\":true}}\n", .{
+                case.name, fact_rows, per_query, per_query * 1000 / fact_rows, oracle_query, oracle_query * 1000 / fact_rows,
+                per_query * 100 / @max(oracle_query, 1), stats.vector_plans, stats.vector_groups, stats.vector_column_bytes * 100 / fact_rows, stats.vector_ops / @max(stats.vector_blocks, 1),
+            });
+        }
+    }
+}
+
+/// ORDER BY ... LIMIT shapes: an expression key (FINDINGS: 54000 past 65,537
+/// rows), and k past the integer kernel's 256 (LIMIT 257, OFFSET 1000).
+const TopShape = enum { expr_desc, offset_1000, limit_257 };
+var top_keys: [1024]i64 = undefined;
+var top_ids: [1024]i64 = undefined;
+var top_n: usize = 0;
+
+fn oracleTop(comptime shape: TopShape) void {
+    const t = &db.tables[0];
+    const val = Typed(u32).of(DB.scanColumn(t, 2));
+    const k: usize = switch (shape) {
+        .expr_desc => 10,
+        .offset_1000 => 1010,
+        .limit_257 => 257,
+    };
+    top_n = 0;
+    for (0..fact_rows) |slot| {
+        const v = if (shape == .expr_desc) val.at(slot) * 2 else val.at(slot);
+        // Descending; an equal key keeps the earlier slot first.
+        if (top_n == k and v <= top_keys[k - 1]) continue;
+        var i = if (top_n == k) k - 1 else top_n;
+        while (i > 0 and top_keys[i - 1] < v) : (i -= 1) {
+            top_keys[i] = top_keys[i - 1];
+            top_ids[i] = top_ids[i - 1];
+        }
+        top_keys[i] = v;
+        top_ids[i] = DB.scanValue(t, 0, slot);
+        if (top_n < k) top_n += 1;
+    }
+}
+
+fn topShapes() !void {
+    const cases = [_]struct { name: []const u8, sql: []const u8, shape: TopShape, offset: usize }{
+        .{ .name = "t_expr_desc", .sql = "SELECT id, val * 2 FROM t_1000000 ORDER BY val * 2 DESC LIMIT 10", .shape = .expr_desc, .offset = 0 },
+        .{ .name = "t_offset_1000", .sql = "SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10 OFFSET 1000", .shape = .offset_1000, .offset = 1000 },
+        .{ .name = "t_limit_257", .sql = "SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 257", .shape = .limit_257, .offset = 0 },
+    };
+    var bytes: usize = 0;
+    inline for (cases) |case| {
+        if (want(case.name) or want("vector")) {
+            const ns = try timeSql(case.sql, &bytes);
+            const stats = db.workspace.query.stream_stats;
+            const oracle = timeOracle(oracleTop, .{case.shape});
+            try same(result.row_count == top_n - case.offset);
+            for (result.rows[0..result.row_count], 0..) |row, i| {
+                try same(integerOf(&row.cells[0]) == top_ids[case.offset + i] and integerOf(&row.cells[1]) == top_keys[case.offset + i]);
+            }
+            const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+            const oracle_query: u64 = @intCast(@divTrunc(oracle, @as(i64, @intCast(repeat))));
+            print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"executor_over_oracle_x100\":{d},\"vector_plans\":{d},\"vector_top_rows\":{d},\"vector_bytes_per_row_x100\":{d},\"vector_ops_per_block\":{d},\"checked\":true}}\n", .{
+                case.name, fact_rows, per_query, per_query * 1000 / fact_rows, oracle_query, oracle_query * 1000 / fact_rows,
+                per_query * 100 / @max(oracle_query, 1), stats.vector_plans, stats.vector_top_rows, stats.vector_column_bytes * 100 / fact_rows, stats.vector_ops / @max(stats.vector_blocks, 1),
+            });
+        }
+    }
+}
+
+/// Plain SELECT shapes whose WHERE the kernels decline (an expression, an OR):
+/// the vector WHERE against a loop collecting the same ids in scan order.
+const FilterShape = enum { plus, either };
+var filter_ids: [4096]i64 = undefined;
+var filter_n: usize = 0;
+
+fn oracleFilters(comptime shape: FilterShape) void {
+    const t = &db.tables[0];
+    const grp = Typed(u8).of(DB.scanColumn(t, 1));
+    const val = Typed(u32).of(DB.scanColumn(t, 2));
+    filter_n = 0;
+    for (0..fact_rows) |slot| {
+        const v = val.at(slot);
+        const hit = switch (shape) {
+            .plus => v + 0 > 999000,
+            .either => (grp.at(slot) == 3 and v > 999500) or v < 500,
+        };
+        if (!hit) continue;
+        filter_ids[filter_n] = DB.scanValue(t, 0, slot);
+        filter_n += 1;
+    }
+}
+
+fn filterShapes() !void {
+    const cases = [_]struct { name: []const u8, sql: []const u8, shape: FilterShape }{
+        .{ .name = "f_plus", .sql = "SELECT id, val FROM t_1000000 WHERE val + 0 > 999000", .shape = .plus },
+        .{ .name = "f_either", .sql = "SELECT id FROM t_1000000 WHERE grp = 3 AND val > 999500 OR val < 500", .shape = .either },
+    };
+    var bytes: usize = 0;
+    inline for (cases) |case| {
+        if (want(case.name) or want("vector")) {
+            const ns = try timeSql(case.sql, &bytes);
+            const stats = db.workspace.query.stream_stats;
+            const oracle = timeOracle(oracleFilters, .{case.shape});
+            try same(result.row_count == filter_n);
+            for (result.rows[0..result.row_count], 0..) |row, i| try same(integerOf(&row.cells[0]) == filter_ids[i]);
+            const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+            const oracle_query: u64 = @intCast(@divTrunc(oracle, @as(i64, @intCast(repeat))));
+            print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"oracle_ns\":{d},\"oracle_ps_per_row\":{d},\"executor_over_oracle_x100\":{d},\"vector_plans\":{d},\"vector_filter_rows\":{d},\"vector_bytes_per_row_x100\":{d},\"vector_ops_per_block\":{d},\"checked\":true}}\n", .{
+                case.name, fact_rows, per_query, per_query * 1000 / fact_rows, oracle_query, oracle_query * 1000 / fact_rows,
+                per_query * 100 / @max(oracle_query, 1), stats.vector_plans, stats.vector_filter_rows, stats.vector_column_bytes * 100 / fact_rows, stats.vector_ops / @max(stats.vector_blocks, 1),
+            });
+        }
+    }
+}
+
 fn vectorShapes() !void {
     if (want("vector")) try vectorFixedCost();
     const cases = [_]struct { name: []const u8, sql: []const u8, shape: VectorShape }{
@@ -830,6 +1049,9 @@ fn filter() !void {
         report("s1000000_filter", fact_rows, ns, bytes, oracle, V + G);
     }
     try vectorShapes();
+    try groupShapes();
+    try topShapes();
+    try filterShapes();
     if (want("s1000000_topn")) {
         const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
         const topn_oracle = timeOracle(oracleTopN, .{V});
