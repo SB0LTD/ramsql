@@ -127,9 +127,11 @@ bitmap domains and all window/group state must fit the caller's query arena.
 See the [qualification record](compatibility/REPORTING_SQL_PROGRESS.md);
 these additions do not close full PostgreSQL compatibility or dbMeter's gate.
 
-Other functions (including `pg_typeof`), complete formatting/grouping/windows,
-arrays, JSON (non-B) operators, jsonpath, zone abbreviations (`EST`),
-non-ISO DateStyle and non-postgres IntervalStyle are not supported. MySQL and
+`pg_typeof`, arrays, JSON and JSONB operators and jsonpath are available.
+Functions and settings that are still missing (for example `gen_random_uuid`,
+`md5`, `format`, the JSON set-returning functions and non-postgres
+IntervalStyle) are listed with their SQLSTATEs in
+[the gap list](docs/compatibility/FEATURE_GAPS.md). MySQL and
 TDS clients receive NUMERIC, REAL/DOUBLE, temporal and JSON values as text
 columns (no native DECIMAL/DOUBLE/DATETIME metadata).
 
@@ -204,13 +206,16 @@ duplicate key (`23505`), a client CopyFail (`57014`) or a disconnect rolls the
 whole COPY back. A row whose key is held by an in-progress inserter waits for
 it like INSERT and is re-checked when that transaction ends. CopyData messages
 are streamed, so their size is not bounded by the 64 KiB receive buffer; one
-data row (text line, CSV record or binary tuple) is at most 8192 bytes
-(`54000` beyond). FORCE_QUOTE/FORCE_NOT_NULL/FORCE_NULL, `DEFAULT`, `ON_ERROR`,
-`WHERE`, encodings other than UTF-8 and COPY over the extended query protocol
-are not supported (`0A000`); option SQLSTATEs follow PostgreSQL 16.
+data row (text line, CSV record or binary tuple) is at most `-Dcopy-line-bytes`
+(8,192 in hosted packages; `54000` beyond). COPY FROM and COPY TO also run
+over the extended query protocol as portals. FORCE_QUOTE/FORCE_NOT_NULL/
+FORCE_NULL, `DEFAULT`, `ON_ERROR`, `WHERE` and encodings other than UTF-8 are
+not supported (`0A000`); option SQLSTATEs follow PostgreSQL 16.
 
-Foreign keys, secondary indexes, complete window coverage and complete SQL-standard
-semantics remain release blockers. The committed finite differential gate
+Foreign keys and secondary indexes are available. Complete window coverage,
+complete SQL-standard semantics and the gaps in
+[the gap list](docs/compatibility/FEATURE_GAPS.md) remain release blockers.
+Capacity limits are listed in [CAPACITY.md](CAPACITY.md). The committed finite differential gate
 reports ([PostgreSQL 18](compatibility/postgres-report.json),
 [PostgreSQL 16](compatibility/postgres16-report.json)) match 37/37 probes, and
 the same 37 match in durable+SCRAM mode; the differential semantics,

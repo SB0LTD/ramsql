@@ -47,13 +47,36 @@ def ramsql_settings(server):
                 autocommit=True, connect_timeout=5)
 
 
+class NewerServerRefused(Exception):
+    """A stock dump client refused a server newer than itself, as it must.
+
+    pg_dump and pg_dumpall abort against any server whose major version is
+    newer than their own, and an archive from a newer major does not restore
+    into an older one (pg_restore cannot read its format; the script sets
+    parameters the older server lacks). RAMSQL reports PostgreSQL 18.7, so an
+    older reference's tools must refuse it exactly as they refuse PostgreSQL
+    18; the round trip itself runs against the matching reference.
+    """
+
+
+def server_major(arguments):
+    with psycopg.connect(**arguments) as db:
+        return int(db.execute("SHOW server_version_num").fetchone()[0]) // 10000
+
+
 class Tools:
-    def __init__(self, root, native_bin, image):
+    def __init__(self, root, native_bin, image, client_major):
         self.root = root
         self.native_bin = native_bin
         self.image = image
+        self.client_major = client_major
 
     def run(self, label, command, arguments, *options):
+        newer = None
+        if command in ("pg_dump", "pg_dumpall") and arguments is not None:
+            server = server_major(arguments)
+            if server > self.client_major:
+                newer = server
         env = os.environ.copy()
         env.pop("PGPASSWORD", None)
         if arguments is not None and (password := arguments.get("password")):
@@ -70,6 +93,14 @@ class Tools:
                                    capture_output=True, text=True, timeout=90, env=env)
         (self.root / f"{label}.stdout").write_text(completed.stdout, encoding="utf-8")
         (self.root / f"{label}.stderr").write_text(completed.stderr, encoding="utf-8")
+        if newer is not None:
+            refusal = (f"{command}: error: aborting because of server version mismatch",
+                       f"server version: {newer}.", f"{command} version: {self.client_major}.")
+            if completed.returncode == 0 or not all(part in completed.stderr for part in refusal):
+                raise RuntimeError(f"{label}: stock {command} {self.client_major} did not refuse a "
+                                   f"PostgreSQL {newer} server as PostgreSQL does\n{completed.stderr}")
+            raise NewerServerRefused(f"{label}: stock {command} {self.client_major} refused the "
+                                     f"PostgreSQL {newer} server, as it refuses PostgreSQL {newer}")
         if completed.returncode:
             raise RuntimeError(f"{label} exited {completed.returncode}\n{completed.stderr}")
 
@@ -258,7 +289,7 @@ def main():
             docker("image", "inspect", image)
         except subprocess.CalledProcessError:
             docker("pull", image)
-    tools = Tools(root, args.postgres_bin, image)
+    tools = Tools(root, args.postgres_bin, image, int(args.reference))
     result = {}
     for name, check in (
         ("namespace_acl", lambda db: check_namespaces(binary, db)),
@@ -316,6 +347,10 @@ def main():
                                  work_directory=root / name) as (native, _):
                 check(native)
             result[name] = {"passed": True}
+        except NewerServerRefused as refusal:
+            # Everything before the outbound dump ran and passed; the round
+            # trip out of RAMSQL is qualified by the matching reference.
+            result[name] = {"passed": True, "newer_server_refused": str(refusal)}
         except (AssertionError, RuntimeError, OSError, psycopg.Error, subprocess.SubprocessError) as error:
             result[name] = {"passed": False, "error": str(error)}
     passed = all(item["passed"] for item in result.values())
@@ -619,8 +654,19 @@ def check_relation_discovery(binary, native):
                 "WHERE c.relname='accounts'"
             )
             cur = ram.execute(query)
-            assert cur.fetchall() == [("accounts", 10, 0, -1, 0, 0, "0", "0", None, 0, None, None)]
+            rows = cur.fetchall()
+            # reltype names the table's composite row type, as in PostgreSQL;
+            # its OID is the candidate's own, so it is checked by meaning.
+            assert len(rows) == 1 and rows[0][9] != 0, rows
+            assert rows[0][:9] + rows[0][10:] == ("accounts", 10, 0, -1, 0, 0, "0", "0", None, None, None), rows
             assert [c.type_code for c in cur.description] == [19, 26, 23, 700, 23, 23, 28, 28, 1034, 26, 1009, 19]
+            row_type = ("SELECT t.typname, t.typtype, t.typrelid = c.oid, t.typnamespace = c.relnamespace "
+                        "FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.relname = 'accounts'")
+            pg.execute(SCHEMA[0])
+            try:
+                assert ram.execute(row_type).fetchall() == pg.execute(row_type).fetchall() == [("accounts", "c", True, True)]
+            finally:
+                pg.execute("DROP TABLE accounts")
 
 
 def check_function_discovery(binary, native):
@@ -815,7 +861,10 @@ def check_access_method_discovery(binary, native):
                 ref, actual = pg.execute(query), ram.execute(query)
                 assert ref.fetchall() == actual.fetchall(), query
                 assert [c.type_code for c in ref.description] == [c.type_code for c in actual.description], query
-            assert ram.execute("SELECT COUNT(*) FROM pg_am").fetchone() == (2,)
+            # Every access method PostgreSQL lists (18.7: heap, btree, hash,
+            # gist, gin, brin, spgist), compared with the reference.
+            methods = "SELECT oid, amname, amtype FROM pg_am ORDER BY oid"
+            assert ram.execute(methods).fetchall() == pg.execute(methods).fetchall()
             binary_query = "SELECT amhandler FROM pg_am WHERE amname IN ('heap','btree') ORDER BY oid"
             ref, actual = pg.execute(binary_query, binary=True), ram.execute(binary_query, binary=True)
             assert ref.description[0].type_code == actual.description[0].type_code == 24
@@ -1159,7 +1208,9 @@ def check_conversion(binary, native):
             try:
                 ram.execute("SET client_encoding TO 'LATIN1'")
             except psycopg.Error as error:
-                assert error.sqlstate == "22023", (error.sqlstate, str(error))
+                # PostgreSQL's check_client_encoding errcode for a conversion
+                # the server cannot perform (RamSQL converts only UTF8).
+                assert error.sqlstate == "0A000", (error.sqlstate, str(error))
             else:
                 raise AssertionError("RamSQL accepted an unsupported client encoding")
             assert ram.execute("SHOW client_encoding").fetchone() == ("UTF8",)

@@ -54,8 +54,8 @@ as `FileRenameFailed` from `publishNew`.
   after rename has an uncertain outcome and the caller must not retry by
   overwriting (doc comment 19-20).
 - **INV-BAK-5** Memory is bounded by `scratch`: the copy uses all of it and the
-  compare uses two halves (41-60). The server passes its 1 MiB recovery buffer
-  (`server.sig:1073`).
+  compare uses two halves (41-60). The server passes its recovery buffer,
+  sized by `--transaction-bytes` (at least 1 MiB).
 
 ## 5. Current status and evidence
 

@@ -37,6 +37,51 @@ fn runBinary(ctx: *sig_build.Step_Context) sig_build.SigError!void {
     if (status != 0) return error.BufferTooSmall;
 }
 
+/// SQL Config capacities exposed as build options (capacity lane, B12 wave
+/// 7): `-D<name>=N`. A default of 0 here is derived in build() from other
+/// options. Defaults are the production profile hosted packages ship;
+/// CAPACITY.md lists every one with its error and how to change it.
+const SqlOption = struct { name: []const u8, field: []const u8, help: []const u8, default: usize, min: usize, max: usize };
+const sql_options = [_]SqlOption{
+    .{ .name = "subqueries", .field = "subqueries", .help = "Query blocks per statement (subqueries, CTE bodies, 2 per UNION branch)", .default = 32, .min = 1, .max = 1024 },
+    .{ .name = "ctes", .field = "ctes", .help = "Common table expressions per statement", .default = 16, .min = 1, .max = 1024 },
+    .{ .name = "expr-depth", .field = "expr_depth", .help = "Parser nesting depth", .default = 64, .min = 8, .max = 1024 },
+    .{ .name = "schemas", .field = "schemas", .help = "User schemas (CREATE SCHEMA)", .default = 64, .min = 1, .max = 255 },
+    .{ .name = "table-indexes", .field = "table_indexes", .help = "Secondary indexes per table (each binds index storage per table slot)", .default = 8, .min = 1, .max = 64 },
+    .{ .name = "table-constraints", .field = "table_constraints", .help = "CHECK, UNIQUE and composite PRIMARY KEY constraints per table", .default = 32, .min = 1, .max = 255 },
+    .{ .name = "constraint-modes", .field = "constraint_modes", .help = "SET CONSTRAINTS names per transaction", .default = 32, .min = 1, .max = 1024 },
+    .{ .name = "savepoints", .field = "savepoints", .help = "Savepoints per transaction", .default = 64, .min = 1, .max = 4096 },
+    .{ .name = "sequences", .field = "sequences", .help = "Sequences, including SERIAL and IDENTITY columns (default 2 x tables, 64..255)", .default = 0, .min = 1, .max = 255 },
+    .{ .name = "expansion-bytes", .field = "expansion_bytes", .help = "View, inheritance and partition expansion text per statement (and one view definition)", .default = 32768, .min = 4096, .max = 65535 },
+    .{ .name = "copy-line-bytes", .field = "copy_line_bytes", .help = "Longest COPY FROM data row (default fits a full-width row escaped)", .default = 0, .min = 1024, .max = 16777216 },
+    .{ .name = "routines", .field = "routines", .help = "Function and procedure versions", .default = 255, .min = 1, .max = 255 },
+    .{ .name = "triggers", .field = "triggers", .help = "Trigger versions", .default = 255, .min = 1, .max = 255 },
+    .{ .name = "rules", .field = "rules", .help = "Rewrite-rule versions", .default = 128, .min = 1, .max = 255 },
+    .{ .name = "casts", .field = "casts", .help = "User cast versions", .default = 64, .min = 1, .max = 255 },
+    .{ .name = "routine-bytes", .field = "routine_bytes", .help = "Routine body, trigger WHEN or rule qualification bytes (stack use scales with it)", .default = 4096, .min = 256, .max = 65535 },
+    .{ .name = "routine-depth", .field = "routine_depth", .help = "Nested routine calls and trigger firings", .default = 16, .min = 1, .max = 256 },
+    .{ .name = "routine-args", .field = "routine_args", .help = "Arguments per routine and CALL", .default = 16, .min = 1, .max = 255 },
+    .{ .name = "routine-variables", .field = "routine_variables", .help = "PL/pgSQL variables per routine frame", .default = 32, .min = 4, .max = 1024 },
+    .{ .name = "nested-statements", .field = "nested_statements", .help = "Statements running inside a statement (trigger and function SQL)", .default = 8, .min = 1, .max = 64 },
+    .{ .name = "catalog-objects", .field = "catalog_objects", .help = "Roles, grants, policies, comments and other catalog object versions (each one adds about 4 KiB per client result and 12 KiB per client response buffer)", .default = 512, .min = 32, .max = 65535 },
+    .{ .name = "object-text-bytes", .field = "object_text_bytes", .help = "Text of one catalog object (comment, policy expressions, enum labels)", .default = 1024, .min = 256, .max = 65535 },
+    .{ .name = "policy-roles", .field = "policy_roles", .help = "Roles one row-security policy names", .default = 16, .min = 1, .max = 255 },
+    .{ .name = "cursors", .field = "cursors", .help = "Open cursors, all sessions", .default = 128, .min = 1, .max = 65534 },
+    .{ .name = "cursor-rows", .field = "cursor_rows", .help = "Smallest default --cursor-rows (materialized cursor rows, all sessions)", .default = 4096, .min = 1, .max = 16777216 },
+    .{ .name = "listen-channels", .field = "listen_channels", .help = "LISTEN channels per session", .default = 64, .min = 1, .max = 4096 },
+    .{ .name = "notify-queue", .field = "notify_queue", .help = "Committed notifications not yet read by every listener", .default = 1024, .min = 1, .max = 1048576 },
+    .{ .name = "notify-pending", .field = "notify_pending", .help = "Uncommitted NOTIFY entries, all transactions", .default = 256, .min = 1, .max = 1048576 },
+    .{ .name = "notify-payload-bytes", .field = "notify_payload_bytes", .help = "NOTIFY payload bytes (also bounded by -Dtext-bytes)", .default = 0, .min = 16, .max = 8000 },
+    .{ .name = "advisory-locks", .field = "advisory_locks", .help = "Advisory-lock keys held or awaited, all sessions", .default = 1024, .min = 1, .max = 65535 },
+    .{ .name = "share-holders", .field = "share_holders", .help = "Holders of one locked row or advisory key", .default = 32, .min = 1, .max = 255 },
+    .{ .name = "temp-relations", .field = "temp_relations", .help = "Temporary relations per session", .default = 16, .min = 1, .max = 255 },
+    .{ .name = "json-depth", .field = "json_depth", .help = "JSON nesting depth", .default = 64, .min = 1, .max = 1024 },
+    .{ .name = "numeric-digits", .field = "numeric_digits", .help = "NUMERIC significant digits (1..76)", .default = 64, .min = 1, .max = 76 },
+    .{ .name = "jsonpath-nodes", .field = "jsonpath_nodes", .help = "Nodes of one parsed jsonpath", .default = 512, .min = 16, .max = 65534 },
+    .{ .name = "jsonpath-items", .field = "jsonpath_items", .help = "Items one jsonpath evaluation holds at once", .default = 512, .min = 16, .max = 65535 },
+    .{ .name = "pool-reserve-divisor", .field = "pool_reserve_divisor", .help = "Fair share of row locks, advisory locks and cursors: 1/N kept for other sessions (0 disables)", .default = 4, .min = 0, .max = 64 },
+};
+
 fn libPath(base: []const u8, suffix: []const u8, buf: []u8) ![]const u8 {
     if (base.len + suffix.len > buf.len) return error.BufferTooSmall;
     @memcpy(buf[0..base.len], base);
@@ -120,13 +165,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const columns = ctx.option(usize, "columns", "Stored columns per table (1..255)") orelse 8;
     const projection_columns = ctx.option(usize, "projection-columns", "Maximum SELECT result columns") orelse @max(columns, 48);
     const result_rows = ctx.option(usize, "result-rows", "Maximum rows returned by one statement") orelse 8192;
-    const row_locks = ctx.option(usize, "row-locks", "Shared row-lock entries") orelse 256;
-    const predicates = ctx.option(usize, "predicates", "Boolean leaf predicates per WHERE") orelse 8;
-    const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement") orelse 8192;
-    const relations = ctx.option(usize, "relations", "FROM items per query block") orelse 8;
+    const row_locks = ctx.option(usize, "row-locks", "Shared row-lock entries (explicit FOR UPDATE/SHARE and foreign-key checks)") orelse 1024;
+    const predicates = ctx.option(usize, "predicates", "Leaf predicates one compact-scan filter holds (WHERE takes any number; longer conditions use general evaluation)") orelse 8;
+    const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement (multi-row VALUES, IN lists)") orelse 16384;
+    const relations = ctx.option(usize, "relations", "FROM items per query block") orelse 16;
     const text_bytes = ctx.option(usize, "text-bytes", "Bytes per text value") orelse 128;
-    const transaction_bytes = ctx.option(usize, "transaction-bytes", "Change-record encode and recovery buffer bytes per transaction") orelse 1048576;
-    const tx_writes = ctx.option(usize, "tx-writes", "Write-set entries (rows changed) per transaction") orelse 4096;
+    const transaction_bytes = ctx.option(usize, "transaction-bytes", "Minimum change-record encode and recovery buffer bytes (runtime --transaction-bytes)") orelse 1048576;
+    const tx_writes = ctx.option(usize, "tx-writes", "Default write-set entries per transaction (runtime --tx-writes; large-object replay overlay)") orelse 4096;
     const versions = ctx.option(usize, "versions", "Row-version slots per table (must exceed rows)") orelse rows * 2;
     const timezones = ctx.option(usize, "timezones", "Cached named time zones (16 KiB each)") orelse 8;
     const work_rows = ctx.option(usize, "work-rows", "Query workspace rows for sorts, groups, joins and CTEs (2 x 8 cells each)") orelse rows;
@@ -135,13 +180,26 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const integral_version_banks = ctx.option(bool, "integral-version-banks", "Enable experimental per-table integral version storage") orelse false;
     const compact_version_stamps = ctx.option(bool, "compact-version-stamps", "Use opt-in 32-byte external MVCC version headers") orelse false;
     if ((client_ceiling != 60 and client_ceiling != 128) or clients == 0 or clients > client_ceiling or rows == 0 or tables == 0 or text_bytes == 0 or text_bytes > 65535 or transaction_bytes < 65540 or tx_writes == 0 or versions <= rows or timezones == 0 or timezones > 256 or work_rows == 0) return error.BufferTooSmall;
-    if (columns == 0 or columns > 255 or projection_columns < columns or projection_columns > 255 or result_rows == 0 or row_locks == 0 or predicates == 0 or expr_nodes == 0 or relations == 0) return error.BufferTooSmall;
-    var profile_buf: [2048]u8 = undefined;
+    if (columns == 0 or columns > 255 or projection_columns < columns or projection_columns > 255 or result_rows == 0 or row_locks == 0 or predicates == 0 or expr_nodes == 0 or expr_nodes > 65535 or relations == 0 or row_locks > 65535) return error.BufferTooSmall;
+    var capacity_buf: [8192]u8 = undefined;
+    var capacity_len: usize = 0;
+    inline for (sql_options) |item| {
+        const derived: usize = if (comptime std.mem.eql(u8, item.field, "sequences")) @min(255, @max(64, 2 * tables))
+            else if (comptime std.mem.eql(u8, item.field, "copy_line_bytes")) @max(8192, columns * (2 * text_bytes + 8) + 64)
+            else if (comptime std.mem.eql(u8, item.field, "notify_payload_bytes")) @min(8000, @max(256, text_bytes))
+            else item.default;
+        const value = ctx.option(usize, item.name, item.help) orelse derived;
+        if (value < item.min or value > item.max) return error.BufferTooSmall;
+        const line = try std.fmt.bufPrint(capacity_buf[capacity_len..], "pub const {s}={d};", .{ item.field, value });
+        capacity_len += line.len;
+    }
+    var profile_buf: [16384]u8 = undefined;
     const profile = try std.fmt.bufPrint(&profile_buf, "pub const clients={d}; pub const client_ceiling={d}; pub const rows={d}; pub const tables={d}; pub const text_bytes={d}; pub const transaction_bytes={d}; pub const tx_writes={d}; pub const versions={d}; pub const transactions={d}; pub const timezones={d}; pub const work_rows={d}; pub const summary_groups={d}; pub const compact_integral_scans={s};\n", .{ clients, client_ceiling, rows, tables, text_bytes, transaction_bytes, tx_writes, versions, client_ceiling + 2, timezones, work_rows, summary_groups, if(compact_integral_scans) "true" else "false" });
     var extra_buf: [512]u8 = undefined;
     const extra = try std.fmt.bufPrint(&extra_buf, "pub const columns={d}; pub const projection_columns={d}; pub const result_rows={d}; pub const row_locks={d}; pub const predicates={d}; pub const expr_nodes={d}; pub const relations={d}; pub const integral_version_banks={s}; pub const compact_version_stamps={s};\n", .{ columns, projection_columns, result_rows, row_locks, predicates, expr_nodes, relations, if (integral_version_banks) "true" else "false", if (compact_version_stamps) "true" else "false" });
     @memcpy(profile_buf[profile.len..][0..extra.len], extra);
-    const full_profile = profile_buf[0..profile.len + extra.len];
+    @memcpy(profile_buf[profile.len + extra.len ..][0..capacity_len], capacity_buf[0..capacity_len]);
+    const full_profile = profile_buf[0 .. profile.len + extra.len + capacity_len];
     var profile_path_buf: [256]u8 = undefined;
     const profile_path = try std.fmt.bufPrint(&profile_path_buf, ".sig-cache/profile-{x}.sig", .{std.hash.Wyhash.hash(0, full_profile)});
     try sig_build.sig_io.Dir.cwd().createDirPath(.{}, ".sig-cache");

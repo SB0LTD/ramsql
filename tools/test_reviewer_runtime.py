@@ -27,6 +27,62 @@ def seed(db):
     db.execute('INSERT INTO shops VALUES '+','.join(f'({i})' for i in range(40)),prepare=False)
 
 
+# What the executable maps from its file: measured 15.1 MB for the default
+# ReleaseSafe x86_64 Linux build and 15.6 MB for the hosted ReleaseFast one
+# once large types are initialised in place (ZPM mem_init). The limit leaves
+# about 1.5x for other targets (aarch64 and Mach-O code is larger) and
+# growth, and still fails if the database's default image (20 MB) is
+# embedded again.
+LOADABLE_LIMIT = 24 * 1024 * 1024
+
+
+def loadable_bytes(binary):
+    """Bytes of the executable the loader maps from the file: the file sizes of
+    ELF PT_LOAD segments, Mach-O segments other than __PAGEZERO, __LINKEDIT
+    (symbol tables) and __DWARF, or non-discardable PE sections. Debug
+    information and symbol tables are not counted: they neither ship in
+    stripped release archives nor cost memory at run time."""
+    data = binary.read_bytes()
+    if data[:4] == b'\x7fELF':
+        endian = '<' if data[5] == 1 else '>'
+        if data[4] == 2:
+            phoff, = struct.unpack_from(endian + 'Q', data, 0x20)
+            size, count = struct.unpack_from(endian + 'HH', data, 0x36)
+            entries = (struct.unpack_from(endian + 'I', data, phoff + i * size)[0:1] +
+                       struct.unpack_from(endian + 'Q', data, phoff + i * size + 0x20) for i in range(count))
+        else:
+            phoff, = struct.unpack_from(endian + 'I', data, 0x1c)
+            size, count = struct.unpack_from(endian + 'HH', data, 0x2a)
+            entries = (struct.unpack_from(endian + 'I', data, phoff + i * size)[0:1] +
+                       struct.unpack_from(endian + 'I', data, phoff + i * size + 0x10) for i in range(count))
+        return sum(filesz for kind, filesz in entries if kind == 1)
+    if data[:4] == b'\xcf\xfa\xed\xfe':
+        commands, = struct.unpack_from('<I', data, 16)
+        at, total = 32, 0
+        for _ in range(commands):
+            command, command_size = struct.unpack_from('<II', data, at)
+            if command == 0x19:  # LC_SEGMENT_64
+                name = data[at + 8:at + 24].rstrip(b'\0')
+                if name not in (b'__PAGEZERO', b'__LINKEDIT', b'__DWARF'):
+                    total += struct.unpack_from('<Q', data, at + 48)[0]
+            at += command_size
+        return total
+    if data[:2] == b'MZ':
+        pe, = struct.unpack_from('<I', data, 0x3c)
+        assert data[pe:pe + 4] == b'PE\0\0', 'not a PE image'
+        sections, = struct.unpack_from('<H', data, pe + 6)
+        optional, = struct.unpack_from('<H', data, pe + 20)
+        table = pe + 24 + optional
+        total = 0
+        for index in range(sections):
+            raw_size, = struct.unpack_from('<I', data, table + index * 40 + 16)
+            flags, = struct.unpack_from('<I', data, table + index * 40 + 36)
+            if not flags & 0x02000000:  # IMAGE_SCN_MEM_DISCARDABLE
+                total += raw_size
+        return total
+    raise AssertionError(f'unknown executable format: {binary}')
+
+
 def prove_hosted_profile(binary, caps, psycopg):
     assert caps["tables"] >= 32 and caps["columns"] >= 9 and caps["text_bytes"] >= 200, caps
     payload = "x" * 198 + "é"
@@ -65,7 +121,8 @@ def main():
         '--work-rows','1000000','--result-rows','4096','--max-clients','32']))
     assert caps['work_rows']==1000000 and caps['result_rows']==4096 and caps['clients']==32
     assert caps['query_workspace_bytes']>caps['result_bytes_per_client']
-    assert binary.stat().st_size<100*1024*1024,'runtime budgets must not produce giant executable data'
+    loadable=loadable_bytes(binary)
+    assert loadable<LOADABLE_LIMIT,f'runtime budgets must not produce giant executable data: {loadable} loadable bytes'
     slots = caps["tables"]
     large=['--capabilities','--rows','5000000','--versions','5065536','--work-rows','8192','--result-rows','4096']
     uniform=json.loads(subprocess.check_output([str(binary),*large]))
