@@ -1,0 +1,67 @@
+name: Oracle tool, vector pipeline (diagnostic)
+
+# Bench branch only, never merged: the vector pipeline's shapes against their
+# hand loops at 400K and 1M rows, with ZPM's block size at 256 (as pinned) and
+# at 128 (the pinned revision with one constant changed), on whichever CPUs
+# the hosted runners are.
+on:
+  push:
+    branches: ['bench/oracle-vector*']
+
+permissions:
+  contents: read
+
+jobs:
+  vector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6]
+    env:
+      SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+      SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Sig
+        run: |
+          curl -fsSL -o sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  sig.tar.xz" | sha256sum -c -
+          mkdir sdk && tar -xJf sig.tar.xz -C sdk
+          SIG=$(find "$PWD/sdk" -type f -name sig -path '*/bin/*' | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          python tools/prepare_sig_runtime.py --installed-lib "$(dirname "$(dirname "$SIG")")/lib" --output "$PWD/prepared"
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+      - name: Build the oracle tool, block 256 (pinned ZPM) and block 128
+        run: |
+          flags="-Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dlink-libc=false -Dcolumns=9 -Dintegral-version-banks=true -Dtables=32 -Dtext-bytes=200"
+          SIG_LIB_DIR="$PWD/prepared/lib" /usr/bin/time -v "$SIG" build ramsql-scan-oracle $flags --prefix "$RUNNER_TEMP/b256" 2> build.time || { tail -40 build.time; exit 1; }
+          grep -E 'Elapsed|Maximum resident' build.time
+          ref=$(grep -o 'zpm/archive/[0-9a-f]*' build.sig.zon | cut -d/ -f3)
+          git clone -q --filter=blob:none https://github.com/SB0LTD/zpm zpm-src && git -C zpm-src checkout -q "$ref"
+          git -C zpm-src log --oneline -1
+          grep -n 'pub const block_rows: usize = 256;' zpm-src/src/core/sql/vector.sig
+          sed -i 's/pub const block_rows: usize = 256;/pub const block_rows: usize = 128;/' zpm-src/src/core/sql/vector.sig
+          grep -n 'pub const block_rows' zpm-src/src/core/sql/vector.sig
+          python - <<'PY'
+          import re
+          p = 'build.sig.zon'
+          s = open(p).read()
+          s = re.sub(r'\.zpm = \.\{[^}]*\}', '.zpm = .{ .path = "zpm-src" }', s, count=1, flags=re.S)
+          open(p, 'w').write(s)
+          PY
+          SIG_LIB_DIR="$PWD/prepared/lib" "$SIG" build ramsql-scan-oracle $flags --prefix "$RUNNER_TEMP/b128" 2> build128.time || { tail -40 build128.time; exit 1; }
+      - name: Vector shapes, alternating builds
+        run: |
+          lscpu | grep -E 'Model name'
+          for round in 1 2 3; do
+            for mode in filter filter400k; do
+              for block in 256 128; do
+                "$RUNNER_TEMP/b$block/bin/ramsql-scan-oracle" $mode 20 vector | grep -E '"v_|fixed_cost' | sed "s/^{/{\"block\":$block,\"mode\":\"$mode\",\"round\":$round,/"
+              done
+            done
+          done
