@@ -83,6 +83,17 @@ including macOS. The runtime evidence list now requires all 19 integration
 programs. Packaging and publication contracts pass locally; fresh CI must execute
 the added gates before merging that follow-up.
 
+Follow-up `f37cf7e` passes every native OS lane of the release workflow and all
+four source PostgreSQL lanes. Source macOS and exact-artifact macOS ARM64 jobs
+also retain runner-acquisition cancellations, so the full matrix is incomplete.
+Windows ARM64 exposed a wrong diagnostic assertion: 202 correct responses used
+202 sends, but 227 reactor visits included idle maintenance. `turns` cannot count
+productive query work. The response test now records that counter, retains its
+single-send/framing checks, checks every value on every exchange, and deliberately
+idles between two exchanges. The local regression passes 1,203,322 assertions with
+one send per response and extra idle visits. Fresh CI must qualify this test fix;
+the 16-case dbMeter throughput, p99 and trial-separation criteria are unchanged.
+
 The follow-up advances ZPM from `aa904f94` to `e9cd2290` (archive SHA256
 `25af5f2fa8dafd7a104fd381c649eabcb32ef80f937718c8c7c1a29360f3bcbd`).
 Its engine source is identical; only ReleaseSafe contract debug stripping and the
