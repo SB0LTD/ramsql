@@ -863,6 +863,41 @@ fn oracleSet(comptime shape: SetShape) void {
     set_answer = .{ count, sum };
 }
 
+/// Statements the pipeline declines, timed with it on (`fallback`).
+fn fallbackShapes() !void {
+    if (!want("fallback")) return;
+    const cases = [_]struct { name: []const u8, sql: []const u8 }{
+        .{ .name = "r_group_text", .sql = "SELECT name, COUNT(*) FROM t_1000000 GROUP BY name LIMIT 10" },
+        .{ .name = "r_order_text", .sql = "SELECT id FROM t_1000000 ORDER BY name LIMIT 10" },
+        .{ .name = "r_ilike", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name ILIKE 'ROW-1%'" },
+        .{ .name = "r_like_underscore", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE name LIKE 'row-_1%'" },
+        .{ .name = "r_text_function", .sql = "SELECT COUNT(*) FROM t_1000000 WHERE length(name) = 9" },
+        .{ .name = "r_numeric_sum", .sql = "SELECT SUM(val * 1.5) FROM t_1000000" },
+        .{ .name = "r_function_sum", .sql = "SELECT SUM(abs(val - 500000)) FROM t_1000000" },
+        .{ .name = "r_count_distinct_text", .sql = "SELECT COUNT(DISTINCT name) FROM t_1000000 WHERE id <= 50000" },
+        .{ .name = "r_in_set_raising", .sql = "SELECT SUM(val / (id - id + 1)) FROM t_1000000 WHERE val IN (SELECT v FROM i_keys)" },
+        .{ .name = "r_in_correlated", .sql = "SELECT COUNT(*) FROM t_1000000 t WHERE t.val IN (SELECT k.v FROM i_keys k WHERE k.id = t.grp)" },
+        .{ .name = "r_join_not_pk", .sql = "SELECT COUNT(*) FROM t_1000000 t JOIN d_dim d ON d.x = t.grp" },
+        .{ .name = "r_key_join_expr", .sql = "SELECT COUNT(*) FROM i_keys k JOIN t_1000000 t ON t.val = k.v + 1 WHERE k.id = 77" },
+        .{ .name = "r_window", .sql = "SELECT COUNT(*) FROM (SELECT val, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) AS n FROM t_1000000 WHERE id <= 50000) q WHERE n < 10" },
+    };
+    const saved = repeat;
+    repeat = @min(repeat, 3);
+    defer repeat = saved;
+    var bytes: usize = 0;
+    for (cases) |case| {
+        const ns = timeSql(case.sql, &bytes) catch |err| {
+            print("{{\"query\":\"{s}\",\"error\":\"{s}\"}}\n", .{ case.name, @errorName(err) });
+            continue;
+        };
+        const stats = db.workspace.query.stream_stats;
+        const per_query: u64 = @intCast(@divTrunc(ns, @as(i64, @intCast(repeat))));
+        print("{{\"query\":\"{s}\",\"rows\":{d},\"executor_ns\":{d},\"executor_ps_per_row\":{d},\"vector_plans\":{d},\"fallback\":true}}\n", .{
+            case.name, fact_rows, per_query, per_query * 1000 / fact_rows, stats.vector_plans,
+        });
+    }
+}
+
 fn setShapes() !void {
     try exec("CREATE TABLE i_keys (id INT PRIMARY KEY, v INT NOT NULL)");
     try exec("INSERT INTO i_keys SELECT i, (i * 7919) % 1000003 FROM generate_series(1, 1000) i");
@@ -1452,6 +1487,7 @@ fn filter() !void {
     try filterShapes();
     try joinShapes();
     try setShapes();
+    try fallbackShapes();
     try textShapes();
     if (want("s1000000_topn")) {
         const topn_ns = try timeSql("SELECT id, val FROM t_1000000 ORDER BY val DESC LIMIT 10", &bytes);
