@@ -6,7 +6,7 @@
   "source_ci_run": 46465790931,
   "dbmeter_run": 46464531096,
   "dbmeter_source": "c929d974e2ed12bdbbd3415c10b64e127904cc29",
-  "scope": "Completed source PostgreSQL lanes and original reviewer JDBC/fetch-all correctness only; full native/release/performance decisions pending.",
+  "scope": "Completed source PostgreSQL lanes, original reviewer JDBC/fetch-all correctness and both original sales suites (four complete advantage cases) only; full native/release and remaining 12 performance cases pending.",
   "reports": [
     {
       "path": "ci-46465790931/pg16/stock-tooling.json",
@@ -83,6 +83,22 @@
     {
       "path": "ci-46464531096/legacy-correctness.json",
       "sha256": "ce1f574c8a4fd5d9b4212dbd176a0e33d4d6631bded6dac65a9f11763642d35e"
+    },
+    {
+      "path": "ci-46464531096/sales-subset/summary.json",
+      "sha256": "e679f9ff9416e04511f61a9c15338afc7ad2187014018aa690ea6708f2803015"
+    },
+    {
+      "path": "ci-46464531096/sales-subset/campaign.json",
+      "sha256": "5b5f932d0b078a55aeaeb3ecebdfde42083fc2bb12de37e48ca2c792839a76a6"
+    },
+    {
+      "path": "ci-46464531096/sales-full/summary.json",
+      "sha256": "1beb1680c19016930a1b1c9dda234dda8e4653315524fb2ea308cf3fa2a07f49"
+    },
+    {
+      "path": "ci-46464531096/sales-full/campaign.json",
+      "sha256": "c7e627f437a9591a06c14ed46f5fcfcd1a1ac7754bdef0b0e79d929440f906d5"
     }
   ]
 }

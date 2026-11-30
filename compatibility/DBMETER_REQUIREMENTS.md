@@ -22,8 +22,11 @@ uses runtime-identical source `c929d974`: the follow-up only corrects duplicate
 native-table creation in the stock-tool test fixture. It passes all six full
 fetch-all results on RAMSQL, PostgreSQL and IRDB at unchanged workspace/result
 budgets, checking every value, unique ID and exact count through 1M. The original
-500-row JDBC checks also pass with all 119 frozen inputs intact. Timed size and
-1M/5M sales campaigns are still running. Hosted SDK is checksum-verified Sig
+500-row JDBC checks also pass with all 119 frozen inputs intact. Both original
+1M/5M sales suites pass every check on every engine, and all four sales advantage
+cases pass: 3.16x/3.19x the fastest reference for the subset at one/eight clients,
+3.96x/3.84x for the full dataset. IRDB is the faster reference in these cases.
+The remaining 12 timed size cases are pending. Hosted SDK is checksum-verified Sig
 0.6.6; release and requalification on Sig 0.6.7 remain required.
 
 The latest completed predecessor campaign

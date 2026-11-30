@@ -55,6 +55,12 @@ passes the original JDBC checks and all six complete fetch-all datasets through
 is checked at unchanged workspace/result budgets. The timed decision is still
 pending. This campaign uses runtime-identical `c929d974`; `35df4dd1` changes only
 the stock-tool fixture's duplicate native-table creation.
+
+Both original sales datasets now complete every check on all three engines.
+All four sales advantage cases pass, including latency and separated trial
+ranges: 3.16x/3.19x the faster reference for the 1M subset at one/eight clients,
+and 3.96x/3.84x for the full 5M dataset. IRDB is the faster reference in all four.
+The other 12 timed cases are pending; this is not an all-workload win.
 The [report index](qualified-report-index.json) records source and report hashes;
 the retained JSON files come from those completed CI artifacts.
 
@@ -62,6 +68,18 @@ Additional local checks on the same ReleaseSafe binary pass lazy transaction
 blocks (7,927 assertions), statement reuse (11,537), PK requests (4,224), response
 framing (805,324) and abandoned-peer cleanup. These verify implementation paths
 and returned values; they do not qualify comparative performance.
+
+An early API check runs all 14 ZPM CLI build/test steps and real Unicode/quoting/
+child-exit forwarding with the merged Sig 0.6.7 runtime sources. Its 562 standard
+library files match the installed 0.6.6 SDK byte-for-byte. The compiler used is
+still published 0.6.6, so this does not qualify the future 0.6.7 SDK binaries.
+
+The SDK follow-up also adds the focused retained-plan/lazy-block/read-response/
+abandoned-peer checks to native CI and every exact hosted release artifact.
+Bounded result streaming will execute with one/four workers on all hosted OSes,
+including macOS. The runtime evidence list now requires all 19 integration
+programs. Packaging and publication contracts pass locally; fresh CI must execute
+the added gates before merging that follow-up.
 
 ## Remaining qualification
 

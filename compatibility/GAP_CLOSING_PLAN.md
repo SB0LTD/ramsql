@@ -17,7 +17,9 @@ The new reviewer
 passes every full fetch-all value/count through 1M on all three engines using
 runtime-identical `c929d974` and unchanged workspace/result budgets. Thus the
 older direct fetch-all capacity failure below is historical. Original JDBC
-checks pass; the full timed and actual 1M/5M sales decision is pending. Keep
+and both actual 1M/5M sales suites pass every engine's checks. All four sales
+advantage cases pass (3.16x/3.19x subset, 3.96x/3.84x full, at one/eight clients,
+against the faster reference, IRDB). The other 12 timed cases are pending. Keep
 benchmark PR2 unmerged unless all 16 unchanged significant-advantage gates pass.
 The latest completed predecessor remains 7/16, with no application read cache.
 

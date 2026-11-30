@@ -76,7 +76,7 @@
       "requirement": "Qualify published artifacts across the original full suite and production-like workloads, including multi-table reads and durable concurrency.",
       "qualified": "The wider published image passed the three capacity probes and both mixed sales workloads. Its eight-client million-row lookup measured 2.04x PostgreSQL in the paired hosted run and 1.84x on the earlier runner, both with opt-in Linux loopback reply caching. The full gate and production workload comparison remain open.",
       "consolidated_wave_correctness_evidence": "https://github.com/benor1470/dbMeter/actions/runs/46464531096",
-      "consolidated_wave_scope": "Runtime-identical c929d974 passes original JDBC checks and all six complete fetch-all datasets through 1M on all three engines at unchanged workspace/result budgets. Timed decision pending; previous full decision 7/16. Keep all 119 original inputs and unchanged all-16 >=2x/p99/trial-separation gate; application read cache disabled."
+      "consolidated_wave_scope": "Runtime-identical c929d974 passes original JDBC, all six full fetch-all datasets through 1M and both original 1M/5M sales suites on all three engines at unchanged workspace/result budgets. Four sales advantage cases pass (subset 3.16x/3.19x, full 3.96x/3.84x fastest reference at one/eight clients); the remaining 12 timed cases are pending. Previous complete decision 7/16. Keep all 119 original inputs and unchanged all-16 >=2x/p99/trial-separation gate; application read cache disabled."
     },
     {
       "id": "operations",

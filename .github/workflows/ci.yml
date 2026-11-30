@@ -162,10 +162,17 @@ jobs:
       - name: Test SCRAM authentication with independent clients
         run: python tools/test_auth.py
 
+      - name: Test retained read plans, lazy transactions and abandoned peers
+        run: |
+          foreach ($script in @('test_lazy_blocks.py', 'test_statement_reuse.py', 'test_pk_path.py', 'test_response_path.py', 'test_abandoned.py')) {
+            python "tools/$script"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Test bounded PostgreSQL results, snapshots and stalled readers
         run: |
           $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
-          [int[]]$workers = if ($env:RUNNER_OS -eq 'macOS') { @(1) } else { @(1, 4) }
+          [int[]]$workers = @(1, 4)
           python tools/test_result_streaming.py --binary $binary --report sig-out/result-streaming.json --workers @workers
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
