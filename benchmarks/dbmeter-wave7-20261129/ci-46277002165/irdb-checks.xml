@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="dbmeter" tests="24" failures="0" errors="0" time="2.370">
+  <testcase classname="dbmeter.check" name="s1000000_a_pk" time="1.754"/>
+  <testcase classname="dbmeter.check" name="s1000000_b_filter" time="0.070"/>
+  <testcase classname="dbmeter.check" name="s1000000_c_topn" time="0.208"/>
+  <testcase classname="dbmeter.check" name="s1000000_d_last" time="0.028"/>
+  <testcase classname="dbmeter.check" name="s100000_a_pk" time="0.003"/>
+  <testcase classname="dbmeter.check" name="s100000_b_filter" time="0.003"/>
+  <testcase classname="dbmeter.check" name="s100000_c_topn" time="0.024"/>
+  <testcase classname="dbmeter.check" name="s100000_d_last" time="0.006"/>
+  <testcase classname="dbmeter.check" name="s10000_a_pk" time="0.148"/>
+  <testcase classname="dbmeter.check" name="s10000_b_filter" time="0.038"/>
+  <testcase classname="dbmeter.check" name="s10000_c_topn" time="0.003"/>
+  <testcase classname="dbmeter.check" name="s10000_d_last" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s1000_a_pk" time="0.002"/>
+  <testcase classname="dbmeter.check" name="s1000_b_filter" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s1000_c_topn" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s1000_d_last" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s100_a_pk" time="0.039"/>
+  <testcase classname="dbmeter.check" name="s100_b_filter" time="0.036"/>
+  <testcase classname="dbmeter.check" name="s100_c_topn" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s100_d_last" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s512_a_pk" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s512_b_filter" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s512_c_topn" time="0.001"/>
+  <testcase classname="dbmeter.check" name="s512_d_last" time="0.001"/>
+</testsuite>

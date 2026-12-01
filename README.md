@@ -180,6 +180,15 @@ See [operations](OPERATIONS.md) for backup, restoration and failure handling.
 
 ## Client and SQL compatibility
 
+PostgreSQL 18 is the default tooling profile. Use `--postgres-compat 16` when
+exporting with stock PostgreSQL 16 tools; `pg_dump` refuses a server advertising
+a newer major version. The explicit profile keeps startup parameters,
+`SHOW server_version`, `current_setting` and `version()` consistent. Inspect
+`postgres_compat_major` in `--capabilities` to confirm the selection. Both
+profiles expose the supported SQL subset described below; neither implies full
+PostgreSQL release parity. Archive CI selects the matching profile and requires
+unmodified plain/custom dumps and restores in both directions.
+
 | Interface | Independently tested client | Current scope |
 | --- | --- | --- |
 | PostgreSQL v3, default | psycopg 3/libpq | SCRAM; simple/extended queries, prepared statements, portals, text/binary values, COPY subset and cancellation |
@@ -240,11 +249,22 @@ transactions, COPY, suspended portals and dynamic time-zone resolution retain ex
 A reader/writer gate prevents publication or reclamation while readers execute.
 Worker read storage is reused between clients and released when its reactor
 becomes idle or stops. It is charged to the machine budget; insufficient headroom
-falls back to exclusive execution. macOS/native SB0 still use one worker.
+falls back to exclusive execution. macOS workers run on pthreads (it links libc);
+native SB0 still uses one worker.
 Check `parallel_simple_reads`, `parallel_extended_reads`, `sql_execution_workers` and
-`native_workers_available` in `--capabilities`. This is inter-query concurrency;
-one query does not yet distribute its work across cores. Benchmark improvements
-must be measured for the actual workload.
+`native_workers_available` in `--capabilities`.
+
+With more than one worker, large scans inside one read also split across cores
+(ZPM scan lanes): filtered scans of the committed integer columns, aggregates
+before unique-key joins, dimension grouping (including formatted dates and
+ROLLUP), DISTINCT counts per dimension label, single-key grouping and fused
+CTE producer/consumer aggregates, plus the dimension key maps they build.
+`--workers N` starts N - 1 helper threads (at most 15) with a CPU budget of N:
+a statement gets only idle helpers, and only while the statements running on
+all workers plus busy helpers leave CPUs free, so a saturated server runs each
+scan on its own worker. Helpers only read data the statement's read gate
+protects and write per-lane scratch from the statement's workspace.
+Benchmark improvements must be measured for the actual workload.
 
 ## Bounded joined aggregates in development
 
@@ -272,12 +292,35 @@ high-cardinality groups retain their existing bounded paths; physical SQL storag
 is still inline. Neither this test nor the packed-column tests demonstrate a
 100M-row SQL server or a PostgreSQL/IRDB win.
 
+## Bounded PostgreSQL fetch-all results in development
+
+The current development candidate streams direct column projections from a
+physical table through bounded result batches, including PostgreSQL Simple Query
+and extended text/binary Execute. It pins the statement snapshot while the
+response drains, so concurrent writes cannot change the remaining rows. Limited
+Execute can suspend and resume; cancellation, timeout, Close and disconnect
+release the snapshot, including a client that stops reading.
+
+This targets the original dbMeter fetch-all failures at 10K, 100K and 1M without
+rewriting SQL or enlarging the benchmark's workspace/result budgets. All six
+original JDBC fetch-all sizes through 1M and the original 24 size checks pass
+locally with one and four workers; fresh hosted qualification is pending. See
+the [candidate evidence](benchmarks/dbmeter-wave7-20261129/REPORT.md). The previously
+published preview does not contain this change. Run
+`python tools/test_result_streaming.py --binary /path/to/ramsql
+--workers 1 4 --report result-streaming.json` for stock libpq and live socket
+correctness checks with a three-row result buffer and four-row workspace.
+
+Sorts, joins, DISTINCT, aggregates, filtered/expression projections, SQL cursors
+and MySQL/TDS retain their existing execution paths and budgets. Only one
+streaming database scan is active per connection.
+
 ## Inspect capacity before loading
 
 Allocator-free means explicit owned storage, not unlimited RAM. **Stored rows
 are not permanently limited to 512:** hosted `--rows`/`--versions` bind larger
 OS page buffers; checked benchmarks store one million rows. The stock binary
-defaults to **4,096 stored rows/table, 8,192 returned rows/statement, 4,096 workspace
+defaults to **4,096 stored rows/table, an 8,192-row result buffer, 4,096 workspace
 rows and 16 clients**. Hosted release archives support 32 tables, 9 stored columns
 per table and 200 bytes per text value. Use `--work-rows`, `--result-rows`
 and `--max-clients` (up to 60) without rebuilding. `--table-rows n,n,...` and
@@ -286,7 +329,7 @@ order; supply one value for each compiled table slot. `--rows` is the uniform
 fallback. `--work-rows` follows the largest table and `--tx-writes` its versions
 (up to 1,048,576 rows), so one statement can sort, group or rewrite a whole table. Text/schema/parser
 limits are build options (every one is listed in [CAPACITY.md](CAPACITY.md)).
-There is no automatic disk spill or arbitrarily large result stream.
+Eligible PostgreSQL direct projections reuse bounded result batches. There is no automatic disk spill or arbitrarily large materialized result stream.
 
 ```sh
 ./ramsql --capabilities --work-rows 8192 --result-rows 4096 --max-clients 32
@@ -447,6 +490,17 @@ Six hosted targets: x86_64/AArch64 Linux GNU, macOS and Windows. Native AArch64
 SB0X (EL0 process channel) and SB0K (EL1 UART) use trusted, memory-only transport:
 **no hosted TCP, WAL or SCRAM**. QEMU ABI/transaction tests are distinct from
 testing a complete SB0S distribution.
+
+The development candidate uses Sig 0.6.6 and a pinned native compiler source
+with upstream AArch64 fixes. Both native protocol suites pass locally (SB0X:
+20 tests/1,010 assertions; SB0K: 17/996). ZPM initializes the PL011 receive FIFO
+before readiness. QEMU tests carry serial bytes over a binary socket backend
+to preserve control bytes on Windows; the guest still executes its actual UART
+or delegated channel. The complete
+[matrix 46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075)
+published a [review prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46498718075.1).
+Its notes disclose a subsequently discovered macOS recursion-guard issue. The
+development dependency fixes that issue and requires fresh full-matrix CI.
 
 Publication waits for hosted tests, exact packaged binary execution on all six
 hosted targets, PostgreSQL 16/18 qualification, native SB0X/SB0K execution and

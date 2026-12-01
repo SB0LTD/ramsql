@@ -1,5 +1,101 @@
 # RAMSQL gap-closing plan
 
+## Clock and production-worker follow-up — 1 December 2026
+
+The complete source/native/PG16/PG18 run 46542578545 passes. The exact-artifact
+matrix 46542578486 passes native SB0, COPY, five hosted runtime images, four
+stock tooling lanes and the durable benchmark, but rejects Windows x64's early
+pg_sleep completion. ZPM's remaining platform failure is the JSON fixture's
+256 KiB pthread being correctly rejected by the new stack guard.
+
+The current immutable pin uses the existing monotonic clock for relative sleeps
+and the actual production worker for all 8,051 JSON assertions. All guards,
+cancellation checks and original assertions stay enabled. Deterministic old-code
+negative controls fail 13 SQL assertions and the Store boundary regression;
+the fix passes Linux Debug/ReleaseSafe, including actual 4 MiB main stacks.
+Repeated wire sleeps now allow only 1 ms of lower-bound tolerance (previously
+10 ms). The actual Windows ReleaseFast server passes 219 assertions with one
+worker and 219 with four, including timeout/cancel/recovery. Fresh complete
+ZPM/RamSQL CI, both stock majors and release attestation
+must pass before merge. The latest published review prerelease's notes disclose
+the sleep/depth findings. Sig 0.6.7 publication still follows consolidation.
+
+## Consolidated wave — qualification checkpoint, 1 December 2026
+
+The candidate pins ZPM `8df98c76`, combining planner/analytics/PK work with
+bounded direct-projection result streaming, matching-major tooling profiles and
+strict WAL corruption refusal. Source CI
+[46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147) passes
+PG16/PG18 memory and durable lanes. Each major completes 50 stock, 10 large-object
+archive and 13 file/permission checks, with real plain/custom archive round trips
+both directions and no version-refusal substitute. Strict inventory
+[46498716975](https://github.com/SB0LTD/ramsql/actions/runs/46498716975) is green.
+The complete [release matrix 46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075)
+also passes all native source suites, six hosted artifacts with 19 integration
+programs each, COPY, SB0X/SB0K, exact Linux PG16/18 and bundle attestation.
+Its [29-asset prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46498718075.1)
+is published. This qualifies the preceding `5d415591`/ZPM `e9cd2290` candidate.
+
+Broader ZPM [46500784351](https://github.com/SB0LTD/zpm/actions/runs/46500784351)
+then exposed a real macOS recursion crash in one of 15 mandatory shards.
+ZPM `8df98c76` adds allocator-free pthread stack discovery and thread-local
+guards; Windows and actual Linux 4 MiB Debug/ReleaseSafe each pass 358 safety
+assertions/63 replayed records. Mandatory macOS tests and all 15 shards must
+pass, and RamSQL must repeat its complete source/release/PG16/18 matrix on this
+new runtime pin before merge. The published prerelease notes disclose the gap.
+
+The new reviewer
+[campaign 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
+passes every full fetch-all value/count through 1M on all three engines using
+runtime-identical `c929d974` and unchanged workspace/result budgets. Thus the
+older direct fetch-all capacity failure below is historical. Original JDBC
+and both actual 1M/5M sales suites pass every engine's checks. All four sales
+advantage cases pass (3.16x/3.19x subset, 3.96x/3.84x full, at one/eight clients,
+against the faster reference, IRDB). The final full advantage decision is 14/16: eight-client PK remains below 2x
+(100K 1.83x, 1M 1.50x); single-client PK passes at 2.07x/2.55x. Keep
+benchmark PR2 unmerged unless all 16 unchanged significant-advantage gates pass.
+The latest completed predecessor remains 7/16, with no application read cache.
+
+Debug/ReleaseSafe ZPM contracts and actual Linux 4 MiB-stack PostgreSQL/stream/temp
+execution pass locally. The integrated server also passes lazy-block visibility,
+retained plans, PK protocol, response framing, abandoned-peer cleanup, bounded
+streaming and strict persistence checks. These are correctness checks, not CI
+performance qualification. See [the requirement map](DBMETER_REQUIREMENTS.md) and
+[combined evidence](../benchmarks/dbmeter-wave8-20261130/REPORT.md).
+
+After consolidated merges, publish the requested Sig 0.6.7 SDK, verify its manifest
+and immutable source/asset hashes, and rerun downstream qualification on those
+exact pins. Do not transfer Sig 0.6.6 measurements to the new SDK. General
+resumable filtered/sorted/joined/expression results, broader PostgreSQL/tooling
+coverage, other dialects and production qualification remain separate open work.
+The dated sections below retain their original observations.
+
+## Wave-5/6 dbMeter requalification — pending, 28 November 2026
+
+The candidate adopts ZPM `64e996b6` (main `f062c770` plus ZPM #370) after the latest merged SQL/planner,
+domain/routine, temporary-table, privilege and catalog work. The preceding
+`17f3301e`/`61f24e5e` reviewer run passed every original correctness/capacity
+check, but only 7/16 full performance gates without RAMSQL's application cache.
+Its evidence does not qualify this newer pin. See the
+[requirement-to-gate map](DBMETER_REQUIREMENTS.md). Fresh native/product,
+PG16/18 stock and original dbMeter CI are required; the 2x target and original
+SQL/data/expected results remain unchanged. Keep correctness, performance and
+production qualification distinct.
+
+The first fresh CI exposed a namespace rollback regression (105/106 strict
+inventory) and unqualified public SERIAL defaults breaking PG16/18 stock
+outbound restore. The candidate retains merged #369 and adds parse-only,
+savepoint, cross-session and failed-durability namespace contracts plus native
+sequence-default deparsing expectations. These fixes require fresh CI.
+
+The original 10K-row fetch-all SQL also fails with 54000 WorkspaceCapacity at
+the normal 4096 workspace/2048 result-row budgets. dbMeter now requires a
+separate all-six-size fetch-all correctness job; failed, skipped or missing
+results block the final decision even when timed cases win. Resumable execution,
+snapshot ownership, cancellation/error cleanup and bounded wire backpressure
+must be implemented in ZPM and integrated with the RamSQL reactor. This is an
+open infrastructure gap, not permission to shrink the dataset or alter its SQL.
+
 ## Wave-4 integration — qualification pending, 27 November 2026
 
 The candidate also integrates main 08519544's copied-database state and index

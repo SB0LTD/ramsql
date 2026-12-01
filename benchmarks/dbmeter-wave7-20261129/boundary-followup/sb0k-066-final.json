@@ -1,0 +1,31 @@
+{
+  "passed": true,
+  "target": "aarch64-sb0",
+  "format": "sb0k",
+  "image_sha256": "08ee73e09119e3eb4021fb8d91e8213f8d6f4772f7eb47db4d44447711296f58",
+  "assertions": 996,
+  "tests": [
+    "native_container_bounds_and_entry",
+    "privileged_native_reset_and_UART",
+    "fragmented_postgres_startup",
+    "SQL_create_insert_select_null",
+    "bounded_window_prefix_tree_FILTER_GROUPS_RANGE_exclusion_extreme_offsets",
+    "temporal_overflow_SQLSTATE_and_session_survival",
+    "dense_ordered_PK_ranges_and_i64_endpoints",
+    "independent_transaction_rollback",
+    "transaction_commit",
+    "simple_query_batch_stream_and_rollback",
+    "extended_transaction_crossing_and_copy_sync",
+    "copy_input_resumes_native_simple_query",
+    "extended_Parse_Bind_Describe_Execute_binary",
+    "large_text_aggregate_copies_and_multirow_result",
+    "failed_transaction_rollback",
+    "SQL_error_recovery_delete_drop",
+    "clean_termination_and_no_native_fault"
+  ],
+  "transport": "uart",
+  "durable_storage": false,
+  "tcp": false,
+  "scram": false,
+  "qemu_serial_backend": "binary socket; real PL011 UART"
+}

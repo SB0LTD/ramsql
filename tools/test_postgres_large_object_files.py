@@ -573,6 +573,7 @@ def main():
     parser.add_argument("--postgres-bin", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args()
+    os.environ["RAMSQL_POSTGRES_COMPAT"] = args.reference
     root = args.work_dir.resolve()
     root.mkdir(parents=True)
     binary = args.binary.resolve(strict=True)
@@ -656,11 +657,7 @@ def main():
                 try:
                     tools.run(f"ramsql-{label}-dump", "pg_dump", endpoint, "--no-owner", f"--format={fmt}", f"--file=ramsql-{label}.{suffix}")
                 except NewerServerRefused as refusal:
-                    # An older reference's pg_dump refuses RAMSQL as it
-                    # refuses PostgreSQL of RAMSQL's major; the matching
-                    # reference job qualifies this round trip.
-                    checks[f"ramsql_to_native_{label}"] = {"newer_server_refused": str(refusal)}
-                    continue
+                    raise AssertionError("Matching tooling profile failed: " + str(refusal)) from refusal
                 with native_postgres(image, psycopg, binary_directory=args.postgres_bin, work_directory=root) as (dest, dest_metadata):
                     restore_roles(dest)
                     if fmt == "p":

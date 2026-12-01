@@ -6,6 +6,158 @@ later binary.
 
 ## Unreleased
 
+- Relative `pg_sleep` and `pg_sleep_for` use ZPM's elapsed-time clock, so wall
+  clock corrections cannot shorten a requested delay. Absolute `pg_sleep_until`
+  retains its wall-time deadline. Deterministic tests cover clock jumps, early
+  wakes, positive sub-microsecond requests, huge delays and cancellation. The
+  wire suite repeats relative sleeps with a stricter 1 ms lower-bound tolerance.
+- JSON's complete 8,051-assertion canonicalization fixture uses production
+  workers on every host, retaining stack guards and removing the old 256 KiB
+  fixture and Linux main-thread workaround. Linux Debug/ReleaseSafe pass.
+- Pin pure-Sig ZPM `8df98c76` to discover macOS main/worker stack bounds and
+  keep recursion guards thread-local. Linux worker depth excludes
+  adjacent mappings merged by procfs, preserving the existing safety floor. Deep queries return SQLSTATE 54001 before
+  native stack exhaustion; the regression covers recovery, worker isolation and
+  tiny caller-provided stacks. Fresh full-matrix qualification is required.
+- Larger statements by default: `-Dsubqueries` 256 (was 32), `-Dctes` 64
+  (was 16) and `-Dexpr-nodes` 32,768 (was 16,384). A statement binds to up
+  to 256 query blocks and may be written in 512. With ZPM's smaller query
+  blocks this adds 10,490,816 bytes to each read worker's context
+  (`read_context_payload_bytes_per_worker` 50,691,568 for the hosted
+  profile) and about as much static memory for the database's own
+  workspace; CAPACITY.md has the cost per unit and the options that restore
+  the former sizes.
+- macOS builds run parallel workers. ZPM's worker threads now have a
+  libc-linked backend, and macOS always links libc:
+  - pthreads on a stack the worker maps itself, with a guard page;
+  - wait/wake through pthread mutex and condition-variable buckets.
+  `--workers N` works there instead of failing with
+  `WorkersUnsupportedOnPlatform`. `tools/test_workers.py` and the macOS CI
+  job now run the multi-worker tests.
+- An active connection keeps its result and output pages between requests.
+  - Each 1,000-row response used to give its pages back to the OS and fault
+    them in again on the next request: about 2 MB of page faults and
+    0.9-1.9 ms of kernel time per query.
+  - Pages are now returned only after the connection has been idle for
+    250 ms. Resident pages beyond the admission charge are held as a surplus
+    grant on the admission ledger. If the ledger refuses the grant, the pages
+    go back at once.
+  - dbMeter's 1M-row filter on hosted runners, 3 trials of 5/15/60 s:
+    - EPYC 9V74: 334 -> 896 q/s at 1 client, 877 -> 2,063 at 8.
+    - Xeon 6975P-C: 414 -> 733 and 1,160 -> 2,098.
+  - `--reactor-stats` adds `pages_released` and `surplus_charges`.
+    `tools/test_page_faults.py` asserts that PK, filter, top-N and join
+    requests take no minor faults in steady state (OPERATIONS.md, CAPACITY.md).
+- Prepared reads skip repeated parsing.
+  - A connection retains the bound plans of eight prepared PK lookups, so
+    clients cycling through several statements stay on the fused path.
+  - A detached Describe copies the row description of the request's bound
+    plan, which its Execute then runs: psycopg's Parse/Bind/Describe/Execute
+    is parsed and bound once instead of three times.
+  - Each read context keeps its last bound plan, so a repeated `SELECT 1`,
+    small scan or `COUNT(*)` skips parsing and binding until the next
+    commit or session change.
+  - A statement with one integer parameter that is not a PK lookup is
+    remembered as such: dbMeter's filter case parses and binds once per
+    request instead of three times.
+  - ReadyForQuery after a detached read skips the reported-parameter scan.
+  - `--reactor-stats` adds `prepares` and `plan_hits`, which
+    `tools/test_statement_reuse.py` asserts.
+- The response path is pinned and measured:
+  - `--reactor-stats` adds send bytes, partial sends, responses, serve
+    turns, request-to-last-byte wall time and session time.
+    `tools/test_response_path.py` pins a 1,000-row response at one send and
+    one serve turn.
+  - `tools/transport_floor.sig` answers dbMeter's filter and top-N cases
+    with canned rows.
+- Read-only transaction blocks run on the parallel read lane, so psycopg's
+  default mode and ORMs scale like autocommit (ZPM lazy transaction blocks,
+  OPERATIONS.md).
+  - `BEGIN` / `START TRANSACTION` at READ COMMITTED or REPEATABLE READ takes
+    no transaction slot. Neither it nor the `COMMIT` or `ROLLBACK` of a block
+    that has only read enters the exclusive lane.
+  - The block's reads follow PostgreSQL's snapshot rules: a snapshot per
+    statement, or the snapshot of the block's first statement.
+  - The first write, lock, `FOR UPDATE`, `SAVEPOINT`, `SET` or DDL gives the
+    block its slot, with ACCESS SHARE on the tables it read and its first
+    snapshot. A writer entering the exclusive lane does the same for every
+    lazy block that has read something.
+  - A prepared PK lookup in a lazy block takes the fused read that
+    autocommit takes, and the block keeps its unnamed portal after Sync as
+    in PostgreSQL. That portal is bound only when a later message could
+    observe it, so a stream of lookups never renders it.
+  - ZPM starts lazy blocks only for stores whose embedder flushes them
+    before writers (`lazy_blocks_enabled`): RAMSQL's standalone store, not
+    `--database-cluster` databases.
+  - SERIALIZABLE blocks keep the exclusive lane.
+  - `--reactor-stats` counts `exclusive` and `lazy` requests.
+    `tools/test_lazy_blocks.py` checks visibility under concurrent writers,
+    the upgrade path, ACCESS SHARE against DDL, pg_stat_activity and the
+    idle timeout. It also asserts that a read-only block never takes the
+    exclusive lane.
+- A statement whose client disconnected without Terminate is canceled at
+  its next execution checkpoint, as a CancelRequest cancels it (parallel
+  read lane, exclusive lane and single reactor); a fire-and-forget
+  statement still completes (ZPM tcp_server.peerClosed,
+  `tools/test_abandoned.py`). The checkpoint reads the clock once every 32
+  execution polls.
+- PK request path, round 2:
+  - A reactor reads the clock once per pass.
+  - While every connection is settled, the reactor reuses its last wait set
+    for up to 1 ms.
+  - ZPM #393 overlaps the lookup's cache misses (prefetch). It also stops
+    each request from walking 65 portal slots and every reported
+    parameter.
+  - Server user time per prepared PK lookup on hosted runners:
+    - Xeon 6975P-C: 2.57 -> 2.06 µs (1 client), 2.41 -> 1.86 µs (8 clients).
+    - EPYC 9V45: 2.58 -> 2.06 µs and 2.12 -> 1.70 µs.
+  - Throughput on the same runner is +2-6% against round 1. The single-client
+    cases pass dbMeter's 2x gate on Xeon 6975P-C: 2.47x at 100K rows and
+    2.36x at 1M.
+- `--reactor-stats` prints each reactor's receive, send, wait, fused-read
+  and exclusive-lane counters when it goes idle. `tools/test_pk_path.py`
+  uses them to keep a prepared PK request at exactly one receive and one
+  send.
+- `tools/transport_floor.sig` is a zero-engine server that measures the
+  transport floor of the PK cases. The 8-client cases cannot reach 2x
+  PostgreSQL by server work on hosted 4-vCPU runners (OPERATIONS.md).
+- On Linux the store uses transparent huge pages (`MADV_HUGEPAGE`, aligned
+  to 2 MiB; `--no-huge-pages` turns it off). Eight-client PK lookups use
+  10-17% less server user time, at +1% resident memory.
+- Parallel reactors spin briefly before sleeping in the socket wait
+  (`--reactor-spin-us`, default 200, adaptive; 0 restores always-sleeping
+  reactors; OPERATIONS.md). A synchronous client's next request no longer
+  pays a scheduler wakeup on the server, and a lone socket is probed by its
+  receive. dbMeter's prepared PK lookups at one client on GitHub-hosted
+  4-vCPU runners, same-runner A/B against native PostgreSQL 18.3: AMD EPYC
+  7763 19.9k -> 26.9k q/s (1.5x -> 2.0x), Xeon 6975P-C 45k -> 74-77k
+  (1.3x -> 2.2x, profiled), EPYC 9V45 33.5k -> 42.8k (1.15x -> 1.5x,
+  profiled). Eight clients on four vCPUs gain 1-10% (1.2-1.8x): the
+  co-located JDBC client and loopback TCP dominate there.
+- Scan-dominated reads move a fraction of the bytes (ZPM narrow committed
+  projection): every integral column of the committed scan projection is kept
+  at its narrowest width (1, 2, 4 or 8 bytes, offsets from the column minimum)
+  inside the region it always had, and larger TEXT columns as dictionary codes.
+  The reviewer's sales fact row drops from 56 to 13 bytes of scan traffic, the
+  size-scaling filter from 16 to 5. Projected filters emit their result rows
+  from the narrow columns; dimension maps and CTE consumers read the
+  dimension's projection in one pass instead of probing a version row per key;
+  ORDER BY ... LIMIT k over materialized rows keeps a k-row heap; NUMERIC
+  division runs in 128-bit arithmetic for ordinary operands. Lane helpers serve
+  only a statement running alone, so 8 clients keep one CPU per statement. No
+  capacity change: backing bytes and the integral-word budgets are unchanged.
+- `sig build ramsql-scan-oracle` and `sig build ramsql-scan-bandwidth`
+  (docs/ANALYTICS_PROOF.md): oracle loops over the narrow columns checked
+  against the SQL answers with ns/row and bytes/row, and the machine's
+  streaming read bound.
+
+- One read can use several cores (ZPM scan lanes): `--workers N` starts N - 1
+  lane helpers, granted only while CPUs of the N-worker budget are idle, so
+  concurrent clients keep one worker each. Large filtered scans, aggregates
+  before joins, dimension grouping, per-label DISTINCT, single-key grouping,
+  fused CTE aggregates and dimension key maps split their scans; dense
+  NULL-free scans fold in column-at-a-time blocks. Helper stacks are charged
+  with the reactor stacks.
 - Integrate ZPM wave 7 (B12 production readiness). gen_random_uuid, uuidv7
   and pgcrypto read the OS CSPRNG; pg_sleep sleeps instead of spinning and
   stops within 10 ms on cancel or statement_timeout. pg_stat_activity lists
@@ -25,6 +177,35 @@ later binary.
   search_path (ZPM #370). A statement parked on a row keeps its place in
   line for it, so a later conflicting NOWAIT gets 55P03 as in PostgreSQL
   (ZPM #390, isolation LK9).
+
+- Add an explicit PostgreSQL 16 tooling profile, with PostgreSQL 18 remaining
+  the default. Keep startup, SHOW/current_setting, version() and detached reads
+  consistent; select the matching profile for stock PG16/18 archive CI, without
+  rewriting dumps or bypassing pg_dump's server-version check. Full archive
+  qualification on the final SDK/dependency pin remains required.
+
+- Update hosted tools to verified Sig 0.6.6 and native source `385e9158`,
+  including upstream AArch64 code-generation fixes. Initialize the QEMU virt
+  PL011 in pure Sig ZPM before native readiness and use a binary QEMU serial
+  backend in the test harness. Real native SB0X (20 tests/1,010 assertions) and
+  SB0K (17/996) pass locally. Full CI on the final candidate remains required.
+
+- Requalify the merged-wave boundary after hosted fetch-all passes every
+  original query through 1M. Fix detached command-cycle idle bookkeeping and
+  read-only transaction Describe; use explicit fail-closed ZPM recovery for
+  checksum-damaged complete WAL frames, retaining repair of incomplete appends.
+  Update archive checks for real table row types, native access methods and
+  unsupported-conversion SQLSTATEs. Follow-up CI is pending. The completed
+  preceding dbMeter campaign passes correctness but only 7/16 performance gates.
+
+- Qualify the merged ZPM wave through `fc47291b` together with bounded
+  PostgreSQL direct-projection streaming. The candidate preserves MVCC snapshots
+  across owned result batches and portal suspension, and releases held resources
+  on cancellation/timeout even when a client stops reading. Add real libpq and
+  socket tests with three result rows/four workspace rows to native CI. Original
+  JDBC fetch-all through 1M and all 24 size checks pass locally with one and four
+  workers at unchanged benchmark budgets. PG16/18 stock archives and hosted
+  performance qualification are pending; this is not a release or speed claim.
 
 - Deparse view/materialized-view `_RETURN` rules in pure Sig ZPM,
   reusing real view definitions and caller-owned wide output. Stock PG16/18

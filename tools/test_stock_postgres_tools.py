@@ -53,9 +53,8 @@ class NewerServerRefused(Exception):
     pg_dump and pg_dumpall abort against any server whose major version is
     newer than their own, and an archive from a newer major does not restore
     into an older one (pg_restore cannot read its format; the script sets
-    parameters the older server lacks). RAMSQL reports PostgreSQL 18.7, so an
-    older reference's tools must refuse it exactly as they refuse PostgreSQL
-    18; the round trip itself runs against the matching reference.
+    parameters the older server lacks). Qualification selects the matching
+    explicit RAMSQL tooling profile; a refusal therefore fails that round trip.
     """
 
 
@@ -67,7 +66,7 @@ def server_major(arguments):
 class Tools:
     def __init__(self, root, native_bin, image, client_major):
         self.root = root
-        self.native_bin = native_bin
+        self.native_bin = native_bin.resolve(strict=True) if native_bin else None
         self.image = image
         self.client_major = client_major
 
@@ -280,6 +279,7 @@ def main():
     parser.add_argument("--reference", choices=REFERENCES, required=True)
     parser.add_argument("--postgres-bin", type=Path)
     args = parser.parse_args()
+    os.environ["RAMSQL_POSTGRES_COMPAT"] = args.reference
     root = args.work_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     binary = args.binary.resolve()
@@ -292,6 +292,7 @@ def main():
     tools = Tools(root, args.postgres_bin, image, int(args.reference))
     result = {}
     for name, check in (
+        ("version_profile", lambda db: check_tooling_profile(binary, db, args.reference)),
         ("namespace_acl", lambda db: check_namespaces(binary, db)),
         ("global_role_archives", lambda db: check_global_role_archives(binary, tools, db)),
         ("global_archives", lambda db: check_global_role_archives(binary, tools, db, scope="globals")),
@@ -348,19 +349,30 @@ def main():
                 check(native)
             result[name] = {"passed": True}
         except NewerServerRefused as refusal:
-            # Everything before the outbound dump ran and passed; the round
-            # trip out of RAMSQL is qualified by the matching reference.
-            result[name] = {"passed": True, "newer_server_refused": str(refusal)}
+            result[name] = {"passed": False, "error": "Matching tooling profile failed: " + str(refusal)}
         except (AssertionError, RuntimeError, OSError, psycopg.Error, subprocess.SubprocessError) as error:
             result[name] = {"passed": False, "error": str(error)}
     passed = all(item["passed"] for item in result.values())
     with binary.open("rb") as source:
         binary_hash = hashlib.file_digest(source, "sha256").hexdigest()
-    report = {"reference": args.reference, "binary_sha256": binary_hash, "passed": passed, "checks": result}
+    report = {"reference": args.reference, "postgres_compat_major": int(args.reference),
+              "binary_sha256": binary_hash, "passed": passed, "checks": result}
     text = json.dumps(report, indent=2)
     print(text)
     (root / "stock-tooling.json").write_text(text + "\n", encoding="utf-8")
     return 0 if passed else 1
+
+
+def check_tooling_profile(binary, native, reference):
+    with psycopg.connect(**native) as pg:
+        assert pg.info.server_version // 10000 == int(reference), "Native reference major differs from the requested suite"
+    with running_ramsql(binary, extra_arguments=("--workers", "1")) as candidate:
+        with psycopg.connect(**candidate) as ram:
+            version = ram.execute("SHOW server_version").fetchone()[0]
+            number = ram.execute("SHOW server_version_num").fetchone()[0]
+            assert ram.info.server_version == int(number) and int(number) // 10000 == int(reference)
+            assert ram.execute("SELECT current_setting('server_version'),current_setting('server_version_num')").fetchone() == (version, number)
+            assert ram.execute("SELECT version()").fetchone()[0].startswith("PostgreSQL " + version + " on ")
 
 
 def check_namespaces(binary, native):
@@ -639,6 +651,7 @@ def check_quoted_archives(binary, tools, native):
 def check_relation_discovery(binary, native):
     with running_ramsql(binary, extra_arguments=("--workers", "1")) as candidate:
         seed(candidate)
+        seed(native)
         with psycopg.connect(**native) as pg, psycopg.connect(**candidate) as ram:
             spaces = "SELECT oid, spcname, spcowner, spcacl IS NULL, spcoptions IS NULL FROM pg_tablespace ORDER BY oid"
             assert pg.execute(spaces).fetchall() == ram.execute(spaces).fetchall()
@@ -662,11 +675,7 @@ def check_relation_discovery(binary, native):
             assert [c.type_code for c in cur.description] == [19, 26, 23, 700, 23, 23, 28, 28, 1034, 26, 1009, 19]
             row_type = ("SELECT t.typname, t.typtype, t.typrelid = c.oid, t.typnamespace = c.relnamespace "
                         "FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.relname = 'accounts'")
-            pg.execute(SCHEMA[0])
-            try:
-                assert ram.execute(row_type).fetchall() == pg.execute(row_type).fetchall() == [("accounts", "c", True, True)]
-            finally:
-                pg.execute("DROP TABLE accounts")
+            assert ram.execute(row_type).fetchall() == pg.execute(row_type).fetchall() == [("accounts", "c", True, True)]
 
 
 def check_function_discovery(binary, native):
@@ -861,10 +870,10 @@ def check_access_method_discovery(binary, native):
                 ref, actual = pg.execute(query), ram.execute(query)
                 assert ref.fetchall() == actual.fetchall(), query
                 assert [c.type_code for c in ref.description] == [c.type_code for c in actual.description], query
-            # Every access method PostgreSQL lists (18.7: heap, btree, hash,
-            # gist, gin, brin, spgist), compared with the reference.
-            methods = "SELECT oid, amname, amtype FROM pg_am ORDER BY oid"
-            assert ram.execute(methods).fetchall() == pg.execute(methods).fetchall()
+            # All implemented index methods now appear, with native handler
+            # OIDs. Validate every row instead of the former two-row snapshot.
+            all_methods = "SELECT oid,amname,amtype,amhandler::text FROM pg_am ORDER BY oid"
+            assert pg.execute(all_methods).fetchall() == ram.execute(all_methods).fetchall()
             binary_query = "SELECT amhandler FROM pg_am WHERE amname IN ('heap','btree') ORDER BY oid"
             ref, actual = pg.execute(binary_query, binary=True), ram.execute(binary_query, binary=True)
             assert ref.description[0].type_code == actual.description[0].type_code == 24
@@ -1213,6 +1222,16 @@ def check_conversion(binary, native):
                 assert error.sqlstate == "0A000", (error.sqlstate, str(error))
             else:
                 raise AssertionError("RamSQL accepted an unsupported client encoding")
+            # Valid encodings without a conversion are distinct from unknown
+            # encoding names. Verify both SQLSTATEs against stock PostgreSQL.
+            for conn in (pg, ram):
+                for encoding, sqlstate in (("MULE_INTERNAL", "0A000"), ("not_an_encoding", "22023")):
+                    try:
+                        conn.execute("SET client_encoding TO '" + encoding + "'")
+                    except psycopg.Error as error:
+                        assert error.sqlstate == sqlstate, (encoding, error.sqlstate, str(error))
+                    else:
+                        raise AssertionError("Unsupported encoding accepted: " + encoding)
             assert ram.execute("SHOW client_encoding").fetchone() == ("UTF8",)
             assert ram.execute("SHOW server_encoding").fetchone() == ("UTF8",)
 

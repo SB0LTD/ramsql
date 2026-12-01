@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
@@ -39,14 +40,18 @@ SECTIONS {
 
 
 def build_loader(output, compiler=None, library=None):
+    from build_sb0 import resolve_zpm
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     script = output.with_suffix(".ld")
     script.write_text(LOADER_LINKER, encoding="utf-8")
     command = [compiler or os.environ.get("SIG", "sig"), "build-exe",
-               str(ROOT / "tools/test_sb0_loader.sig"), "-target", "aarch64-sb0",
+               "-target", "aarch64-sb0",
                "-OReleaseSmall", "-fno-stack-check", "-fno-stack-protector", "-fno-unwind-tables",
-               "-fno-compiler-rt", "-fstrip", "--script", str(script), "-femit-bin=" + str(output)]
+               "-fno-compiler-rt", "-fstrip", "--script", str(script), "--dep", "sb0_stream",
+               "-Mroot=" + str(ROOT / "tools/test_sb0_loader.sig"),
+               "-Msb0_stream=" + str(resolve_zpm() / "src/platform/sb0_stream.sig"),
+               "-femit-bin=" + str(output)]
     library = library or os.environ.get("SIG_LIB_DIR")
     if library:
         command += ["--Sig-lib-dir", str(library)]
@@ -72,8 +77,27 @@ def packet(tag, body=b""):
 class Guest:
     def __init__(self, command, proof):
         self.proof = proof
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, bufsize=0)
+        # QEMU's Windows stdio backend applies terminal handling to protocol
+        # bytes (including CR in a frame length). Keep the real PL011 device,
+        # but carry its serial bytes through a binary socket on every host.
+        command = list(command)
+        serial = command.index("-serial")
+        if command[serial + 1] != "stdio":
+            raise ValueError("Expected the fixture's PL011 serial device")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(10)
+            command[serial + 1] = "chardev:ramsql_uart"
+            command += ["-chardev", "socket,id=ramsql_uart,host=127.0.0.1,port=" + str(listener.getsockname()[1])]
+            self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE, bufsize=0)
+            try:
+                self.serial, _ = listener.accept()
+            except BaseException:
+                self.process.kill()
+                self.process.communicate(timeout=3)
+                raise
         self.queue = queue.Queue()
         self.buffer = bytearray()
         self.transcript = bytearray()
@@ -84,12 +108,16 @@ class Guest:
         self.error_reader.start()
 
     def read_output(self):
-        while True:
-            data = self.process.stdout.read(4096)
-            if not data:
-                self.queue.put(None)
-                return
-            self.queue.put(data)
+        try:
+            while True:
+                data = self.serial.recv(4096)
+                if not data:
+                    break
+                self.queue.put(data)
+        except OSError:
+            pass
+        finally:
+            self.queue.put(None)
 
     def read_errors(self):
         self.errors.extend(self.process.stderr.read())
@@ -128,8 +156,7 @@ class Guest:
         # Drain the real 16-byte PL011 FIFO between small writes. All frames
         # are consequently fragmented at arbitrary header/body boundaries.
         for offset in range(0, len(data), 8):
-            self.process.stdin.write(data[offset:offset + 8])
-            self.process.stdin.flush()
+            self.serial.sendall(data[offset:offset + 8])
             time.sleep(0.01)
 
     def response(self):
@@ -184,7 +211,7 @@ class Guest:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=3)
-        self.process.stdin.close()
+        self.serial.close()
         self.reader.join(timeout=2)
         self.error_reader.join(timeout=2)
         self.process.stdout.close()
@@ -442,6 +469,7 @@ def main():
     report = {"passed": True, "target": "aarch64-sb0", "format": args.format,
               "image_sha256": hashlib.sha256(image).hexdigest(), "assertions": proof.assertions, "tests": proof.tests,
               "transport": "uart" if args.format == "sb0k" else "channel", "durable_storage": False, "tcp": False, "scram": False}
+    report["qemu_serial_backend"] = "binary socket; real PL011 UART"
     if args.format == "sb0x":
         report["runtime_environment"] = "public single-process SB0 ABI conformance fixture"
         report["full_sb0s_distribution_integration"] = False

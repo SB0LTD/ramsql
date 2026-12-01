@@ -1,0 +1,13 @@
+compile: tests/test_postgres.sig -> /tmp/zpm-wave8-debug-20261130/bin/contract-postgres (246 modules)
+compile: tests/test_pg_stream.sig -> /tmp/zpm-wave8-debug-20261130/bin/contract-pg_stream (246 modules)
+compile: executable verified at /tmp/zpm-wave8-debug-20261130/bin/contract-pg_stream
+compile: executable verified at /tmp/zpm-wave8-debug-20261130/bin/contract-postgres
+compile: tests/test_sql_temp.sig -> /tmp/zpm-wave8-debug-20261130/bin/contract-sql-temp (246 modules)
+compile: executable verified at /tmp/zpm-wave8-debug-20261130/bin/contract-sql-temp
+
+Build summary: 615 total, 3 succeeded, 0 cached, 0 failed, 612 skipped in 6062 ms
+{"suite":"postgres","pass":true,"assertions":17128,"packets":1295,"fuzz_inputs":4096,"session_bytes":1062712}
+bounded PostgreSQL result stream contracts passed: 7198 assertions
+bounded result scan contracts passed: 854 assertions
+{"suite":"postgres-stream","pass":true,"assertions":924}
+temp contract: 721 assertions, 1 records replayed

@@ -1,0 +1,38 @@
+{
+  "postgres": "PostgreSQL 16.15 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+  "binary_sha256": "aa2f650e0aca79f4058418a359276cb475839ecee91fb3af65d3be1c156121c4",
+  "archives_include_large_object_defaults": false,
+  "passed": true,
+  "checks": {
+    "ramsql_metadata_crash_recovery": {
+      "passed": true
+    },
+    "ramsql_payload_crash_recovery": {
+      "passed": true
+    },
+    "ramsql_compact_checkpoint_recovery": {
+      "passed": true
+    },
+    "ramsql_truncate_crash_recovery": {
+      "passed": true
+    },
+    "ramsql_acl_crash_recovery": {
+      "passed": true
+    },
+    "ramsql_default_acl_crash_recovery": {
+      "passed": true
+    },
+    "native_to_ramsql_plain": {
+      "passed": true
+    },
+    "ramsql_to_native_plain": {
+      "passed": true
+    },
+    "native_to_ramsql_custom": {
+      "passed": true
+    },
+    "ramsql_to_native_custom": {
+      "passed": true
+    }
+  }
+}
