@@ -1114,10 +1114,14 @@ def test_random_and_sleep(server):
               "uuid_extract_version(uuidv7()), random() >= 0", [["t", "4", "7", "t"]])
         pg.ok("CREATE EXTENSION IF NOT EXISTS pgcrypto")
         pg.ok("SELECT length(encode(gen_random_bytes(16), 'hex')), gen_salt('bf') LIKE '$2a$06$%'", [["32", "t"]])
-        started = time.monotonic()
-        pg.ok("SELECT pg_sleep(0.2)", [[""]])
-        elapsed = time.monotonic() - started
-        check(0.19 <= elapsed < 3, f"pg_sleep(0.2) took {elapsed:.3f} s")
+        for delay, query in [(0.02, "SELECT pg_sleep(0.02)"),
+                             (0.2, "SELECT pg_sleep(0.2)"),
+                             (0.05, "SELECT pg_sleep_for('50 ms')")] * 3:
+            started = time.monotonic()
+            pg.ok(query, [[""]])
+            elapsed = time.monotonic() - started
+            check(delay - 0.001 <= elapsed < 3,
+                  f"{query} took {elapsed:.6f} s; requested {delay} s")
         pg.ok("SET statement_timeout = 100")
         started = time.monotonic()
         expect_error(pg.query("SELECT pg_sleep(10)"), "57014")

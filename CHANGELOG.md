@@ -6,7 +6,15 @@ later binary.
 
 ## Unreleased
 
-- Pin pure-Sig ZPM `ceebd136` to discover macOS main/worker stack bounds and
+- Relative `pg_sleep` and `pg_sleep_for` use ZPM's elapsed-time clock, so wall
+  clock corrections cannot shorten a requested delay. Absolute `pg_sleep_until`
+  retains its wall-time deadline. Deterministic tests cover clock jumps, early
+  wakes, positive sub-microsecond requests, huge delays and cancellation. The
+  wire suite repeats relative sleeps with a stricter 1 ms lower-bound tolerance.
+- JSON's complete 8,051-assertion canonicalization fixture uses production
+  workers on every host, retaining stack guards and removing the old 256 KiB
+  fixture and Linux main-thread workaround. Linux Debug/ReleaseSafe pass.
+- Pin pure-Sig ZPM `8df98c76` to discover macOS main/worker stack bounds and
   keep recursion guards thread-local. Linux worker depth excludes
   adjacent mappings merged by procfs, preserving the existing safety floor. Deep queries return SQLSTATE 54001 before
   native stack exhaustion; the regression covers recovery, worker isolation and

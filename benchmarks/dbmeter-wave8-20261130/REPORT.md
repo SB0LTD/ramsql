@@ -8,8 +8,8 @@ passed for `5d415591` / ZPM `e9cd2290`, including all native jobs, six hosted
 artifacts with 19 programs each, native SB0, four exact PG16/18 lanes, COPY,
 benchmark and attestation. The 29-asset prerelease was published. A subsequent
 ZPM platform safety contract exposed missing macOS recursion guards; the release
-notes disclose it. The candidate pins the allocator-free fix `ceebd136` (archive
-SHA256 `37bbd50989bb212feb44d961abb87312a90a2449790d017c76fe57fe985da8fc`)
+notes disclose it. The candidate pins the allocator-free fix `8df98c76` (archive
+SHA256 `f94031fc9afdfd59a6a088e7fa1b9463b195a25ba9f006deddbc2ffcfd99c621`)
 and requires fresh complete qualification. Windows/Linux Debug and ReleaseSafe
 safety contracts pass locally, including actual Linux 4 MiB stacks. These are
 correctness checks, not new benchmark measurements. The 14/16 decision below

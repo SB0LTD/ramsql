@@ -1,8 +1,28 @@
 # RAMSQL gap-closing plan
 
+## Clock and production-worker follow-up — 1 December 2026
+
+The complete source/native/PG16/PG18 run 46542578545 passes. The exact-artifact
+matrix 46542578486 passes native SB0, COPY, five hosted runtime images, four
+stock tooling lanes and the durable benchmark, but rejects Windows x64's early
+pg_sleep completion. ZPM's remaining platform failure is the JSON fixture's
+256 KiB pthread being correctly rejected by the new stack guard.
+
+The current immutable pin uses the existing monotonic clock for relative sleeps
+and the actual production worker for all 8,051 JSON assertions. All guards,
+cancellation checks and original assertions stay enabled. Deterministic old-code
+negative controls fail 13 SQL assertions and the Store boundary regression;
+the fix passes Linux Debug/ReleaseSafe, including actual 4 MiB main stacks.
+Repeated wire sleeps now allow only 1 ms of lower-bound tolerance (previously
+10 ms). The actual Windows ReleaseFast server passes 219 assertions with one
+worker and 219 with four, including timeout/cancel/recovery. Fresh complete
+ZPM/RamSQL CI, both stock majors and release attestation
+must pass before merge. The latest published review prerelease's notes disclose
+the sleep/depth findings. Sig 0.6.7 publication still follows consolidation.
+
 ## Consolidated wave — qualification checkpoint, 1 December 2026
 
-The candidate pins ZPM `ceebd136`, combining planner/analytics/PK work with
+The candidate pins ZPM `8df98c76`, combining planner/analytics/PK work with
 bounded direct-projection result streaming, matching-major tooling profiles and
 strict WAL corruption refusal. Source CI
 [46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147) passes
@@ -18,7 +38,7 @@ is published. This qualifies the preceding `5d415591`/ZPM `e9cd2290` candidate.
 
 Broader ZPM [46500784351](https://github.com/SB0LTD/zpm/actions/runs/46500784351)
 then exposed a real macOS recursion crash in one of 15 mandatory shards.
-ZPM `ceebd136` adds allocator-free pthread stack discovery and thread-local
+ZPM `8df98c76` adds allocator-free pthread stack discovery and thread-local
 guards; Windows and actual Linux 4 MiB Debug/ReleaseSafe each pass 358 safety
 assertions/63 replayed records. Mandatory macOS tests and all 15 shards must
 pass, and RamSQL must repeat its complete source/release/PG16/18 matrix on this

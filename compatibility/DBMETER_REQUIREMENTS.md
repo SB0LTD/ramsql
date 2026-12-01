@@ -1,6 +1,22 @@
 # dbMeter requirement qualification
 
-The 1 December candidate pins pure-Sig ZPM `ceebd136` by immutable archive and
+The latest native/source candidate completed
+[46542578545](https://github.com/SB0LTD/ramsql/actions/runs/46542578545): all four
+native OS suites and all four actual PG16/PG18 memory/durable lanes pass.
+Each durable major records 50 stock, 10 large-object archive and 13 file checks,
+including plain/custom round trips both directions. Exact-artifact release
+[46542578486](https://github.com/SB0LTD/ramsql/actions/runs/46542578486) stops on a
+Windows sleep completing after 188 ms instead of 200 ms; publication is blocked.
+The current ZPM pin adds monotonic relative sleeps and production-worker JSON
+qualification. Deterministic negative controls fail the old sleep implementation;
+Linux Debug/ReleaseSafe pass 1,011 SQL-function, 3,285 Store and 8,051 JSON
+assertions. The wire lower-bound check is tightened, not relaxed. Fresh complete
+platform/product/release CI must qualify this newer runtime before merge.
+The actual Windows ReleaseFast server also passes 219 repeated-sleep, timeout,
+cancel and recovery assertions with one worker and another 219 with four workers.
+These are local correctness checks, not CI throughput measurements.
+
+The 1 December candidate pins pure-Sig ZPM `8df98c76` by immutable archive and
 verified SHA256. It fixes macOS main/worker stack discovery and thread-local
 recursion guards after complete sharded qualification exposed an RB-01 crash.
 Windows and actual Linux 4 MiB Debug/ReleaseSafe safety executables each pass
