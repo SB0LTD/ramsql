@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="dbmeter" tests="6" failures="0" errors="0" time="0.843">
+  <testcase classname="dbmeter.check" name="fetch_all_s100" time="0.137"/>
+  <testcase classname="dbmeter.check" name="fetch_all_s512" time="0.025"/>
+  <testcase classname="dbmeter.check" name="fetch_all_s1000" time="0.016"/>
+  <testcase classname="dbmeter.check" name="fetch_all_s10000" time="0.052"/>
+  <testcase classname="dbmeter.check" name="fetch_all_s100000" time="0.130"/>
+  <testcase classname="dbmeter.check" name="fetch_all_s1000000" time="0.483"/>
+</testsuite>

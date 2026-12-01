@@ -299,6 +299,69 @@ def test_parameterized_primary_key(server):
         writer.ok("DROP TABLE prepared_rows")
 
 
+def test_read_error_reports(server):
+    """An error is worded for its own request, never with an earlier one's text.
+
+    With read workers, a worker's read context describes the statements it
+    fails, one after another and for every connection its reactor serves,
+    and not every request starts a statement there: a Bind runs none, and a
+    prepared key lookup runs from a retained plan with no prepare. Here a
+    statement is refused with a description (54000, the columns limit), and
+    the next request is the key lookup's Bind with more result formats than
+    a portal holds: the same error, which the protocol words with its fixed
+    text. Before ZPM cleared the context's report at a frame's start the
+    client was told the refused statement's text again. The second pair is
+    a data error described on the read worker, then the fused key lookup
+    refused for its result formats.
+    """
+    statement = b"report_lookup\0"
+
+    def lookup(value, result_formats=()):
+        layout = struct.pack(f"!{len(result_formats) + 1}H", len(result_formats), *result_formats)
+        bind = packet(b"B", b"\0" + statement + struct.pack("!HHH", 1, 0, 1) + U32.pack(len(value)) + value + layout)
+        return bind + packet(b"E", b"\0" + U32.pack(0)) + packet(b"S")
+
+    def found(pg):
+        pg.sock.sendall(lookup(b"7"))
+        messages = pg.ready()
+        check(not errors(messages) and rows(messages) == [["seven"]], f"prepared key lookup: {messages!r}")
+
+    with connection(server) as pg:
+        pg.ok("CREATE TABLE report_rows (id INT PRIMARY KEY, label TEXT)")
+        pg.ok("INSERT INTO report_rows VALUES (7,'seven')")
+        pg.sock.sendall(packet(b"P", statement + b"SELECT label FROM report_rows WHERE id=$1\0" + struct.pack("!HI", 1, 23)) + packet(b"S"))
+        check([tag for tag, _ in pg.ready()] == [b"1", b"Z"])
+        # The first execution binds the lookup; the plan is retained after it.
+        for _ in range(3):
+            found(pg)
+
+        # More GROUP BY entries than any build's columns limit (at most 255).
+        wide = "SELECT count(*) FROM report_rows GROUP BY " + ", ".join(f"id + {n}" for n in range(300))
+        refused = errors(pg.query(wide))
+        check(len(refused) == 1 and refused[0]["C"] == "54000" and "columns limit" in refused[0]["M"],
+              f"statement over the columns limit: {refused!r}")
+        pg.sock.sendall(lookup(b"7", result_formats=(0,) * 257))
+        messages = pg.ready()
+        failed = errors(messages)
+        check([tag for tag, _ in messages] == [b"E", b"Z"], f"Bind with 257 result formats: {messages!r}")
+        check(len(failed) == 1 and failed[0]["C"] == "54000" and
+              failed[0]["M"] == 'too many columns or arguments for this server (capacity "columns")',
+              f"Bind with 257 result formats was told {failed!r} after {refused[0]['M']!r}")
+        found(pg)
+
+        data = errors(pg.query("SELECT (id + 40000)::int2 FROM report_rows"))
+        check(len(data) == 1 and data[0]["C"] == "22003" and data[0]["M"] == "smallint out of range",
+              f"data error on a read: {data!r}")
+        pg.sock.sendall(lookup(b"7", result_formats=(0, 0, 0)))
+        messages = pg.ready()
+        failed = errors(messages)
+        check([tag for tag, _ in messages] == [b"2", b"E", b"Z"], f"key lookup with three result formats: {messages!r}")
+        check(len(failed) == 1 and failed[0]["C"] == "08P01" and failed[0]["M"] != data[0]["M"],
+              f"key lookup with three result formats was told {failed!r}")
+        found(pg)
+        pg.ok("DROP TABLE report_rows")
+
+
 def test_catalog_read_routing(server):
     with connection(server) as pg:
         pg.ok("CREATE TABLE wire_catalog (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY)")
@@ -681,10 +744,15 @@ def test_idle_expiry(binary):
         live_probe(server)
 
 
-# Correlated aggregates do substantial CPU work with bounded intermediate storage.
-SLOW_CONTROL_QUERY = ("SELECT a.id FROM running_work a WHERE "
-                      "(SELECT COUNT(*) FROM running_work b WHERE b.id < "
-                      "(SELECT COUNT(*) FROM running_work c WHERE c.id < a.id)) < 0")
+# Substantial CPU work with bounded intermediate storage that returns no
+# rows, slow by construction: a join with no equality key is a nested loop,
+# and the predicate reads a row of every table, so it is judged for each of
+# the 256^3 combinations (about a second) and never holds. Do not use
+# correlated subqueries here: the engine runs a correlated block once per
+# distinct outer value, which turned the former statement (nested
+# correlated COUNTs) into a few milliseconds of work.
+SLOW_CONTROL_QUERY = ("SELECT a.id FROM running_work a, running_work b, running_work c "
+                      "WHERE a.value + b.value + c.value < 0")
 
 
 def seed_control_query(pg):
@@ -777,6 +845,65 @@ def test_running_query_controls(binary):
             expect_error(pg.query("SELECT 1"), "25P02")
             pg.ok("ROLLBACK")
             pg.ok("SELECT value FROM budgeted WHERE id = 0", [["0"]])
+
+
+def test_statement_endings(binary):
+    """A statement ended by its timer or by a cancel request says which, the same on every lane.
+
+    The slow statement runs three ways: in autocommit (on a read worker when
+    the server has them), inside a block that has written (the exclusive
+    lane), and inside a block that has only read (a lazy block: a read
+    worker at the block's snapshot). On each, statement_timeout ends it
+    with 57014 "canceling statement due to statement timeout" and a
+    CancelRequest with 57014 "canceling statement due to user request", as
+    PostgreSQL words them. The read lane used to answer a timeout with the
+    cancel request's text. With one worker every lane is the exclusive one.
+    """
+    slow = SLOW_CONTROL_QUERY
+    told = {"timeout": "canceling statement due to statement timeout", "cancel": "canceling statement due to user request"}
+    lanes = (
+        ("autocommit", (), b"I"),
+        ("block that has written", ("BEGIN", "INSERT INTO ending_marks VALUES (1)"), b"E"),
+        ("block that has only read", ("BEGIN", "SELECT COUNT(*) FROM running_work"), b"E"),
+    )
+    with Server(binary, max_clients=4) as server:
+        pg = PG(server.raw())
+        try:
+            startup = pg.startup()
+            keys = [struct.unpack("!II", body) for tag, body in startup if tag == b"K"]
+            check(len(keys) == 1, "missing cancellation key")
+            seed_control_query(pg)
+            pg.ok("CREATE TABLE ending_marks (id INT PRIMARY KEY)")
+            seen = {}
+            for lane, opening, status in lanes:
+                for cause in ("timeout", "cancel"):
+                    if cause == "timeout":
+                        pg.ok("SET statement_timeout = 50")
+                    for step in opening:
+                        pg.ok(step, status=b"T")
+                    pg.sock.sendall(query_packet(slow))
+                    if cause == "cancel":
+                        # The statement is running (it takes a second or more).
+                        time.sleep(0.1)
+                        with server.raw() as sock:
+                            sock.sendall(struct.pack("!IIII", 16, 80877102, *keys[0]))
+                            expect_closed(PG(sock))
+                    messages = pg.ready()
+                    found = errors(messages)
+                    check(len(found) == 1, f"{lane}, {cause}: {messages!r}")
+                    seen[lane, cause] = (found[0]["C"], found[0]["M"])
+                    check(seen[lane, cause] == ("57014", told[cause]), f"{lane}, {cause}: told {seen[lane, cause]!r}")
+                    check(messages[-1] == (b"Z", status), f"{lane}, {cause}: transaction status {messages[-1]!r}")
+                    if opening:
+                        pg.ok("ROLLBACK")
+                    if cause == "timeout":
+                        pg.ok("SET statement_timeout = 0")
+                    pg.ok("SELECT COUNT(*) FROM running_work", [["256"]])
+            for cause in ("timeout", "cancel"):
+                check(len({seen[lane, cause] for lane, _, _ in lanes}) == 1, f"{cause}: the lanes differ: {seen!r}")
+            pg.ok("SELECT COUNT(*) FROM ending_marks", [["0"]])
+        finally:
+            pg.close()
 
 
 def test_read_cache(binary, read_cache_bytes=8388608):
@@ -914,8 +1041,8 @@ def test_activity_and_signals(binary):
                                [str(b_pid), "ramsql", "ramsql", "activity-b", "127.0.0.1/32", str(b_port), "t", "idle", "client backend"]],
                               key=lambda row: int(row[0]))
             a.ok(listing, expected)
-            # Statements of a transaction block run on the exclusive lane,
-            # which records them (parallel reads do not; OPERATIONS.md).
+            # Statements of a transaction block are recorded on either lane
+            # (autocommit parallel reads are not; OPERATIONS.md).
             b.ok("BEGIN", status=b"T")
             b.ok("SELECT 41 + 1", [["42"]], status=b"T")
             a.ok(f"SELECT query, state, xact_start IS NOT NULL FROM pg_stat_activity WHERE pid = {b_pid}",
@@ -987,10 +1114,14 @@ def test_random_and_sleep(server):
               "uuid_extract_version(uuidv7()), random() >= 0", [["t", "4", "7", "t"]])
         pg.ok("CREATE EXTENSION IF NOT EXISTS pgcrypto")
         pg.ok("SELECT length(encode(gen_random_bytes(16), 'hex')), gen_salt('bf') LIKE '$2a$06$%'", [["32", "t"]])
-        started = time.monotonic()
-        pg.ok("SELECT pg_sleep(0.2)", [[""]])
-        elapsed = time.monotonic() - started
-        check(0.19 <= elapsed < 3, f"pg_sleep(0.2) took {elapsed:.3f} s")
+        for delay, query in [(0.02, "SELECT pg_sleep(0.02)"),
+                             (0.2, "SELECT pg_sleep(0.2)"),
+                             (0.05, "SELECT pg_sleep_for('50 ms')")] * 3:
+            started = time.monotonic()
+            pg.ok(query, [[""]])
+            elapsed = time.monotonic() - started
+            check(delay - 0.001 <= elapsed < 3,
+                  f"{query} took {elapsed:.6f} s; requested {delay} s")
         pg.ok("SET statement_timeout = 100")
         started = time.monotonic()
         expect_error(pg.query("SELECT pg_sleep(10)"), "57014")
@@ -1079,7 +1210,8 @@ def main():
     binary = args.binary.resolve(strict=True)
     started = time.monotonic()
     with Server(binary) as server:
-        for test in (test_crud_shared, test_parameterized_primary_key, test_catalog_read_routing, test_detached_relation_locks,
+        for test in (test_crud_shared, test_parameterized_primary_key, test_read_error_reports, test_catalog_read_routing,
+                     test_detached_relation_locks,
                      test_fragmented_and_coalesced, test_ssl_negotiation,
                      test_half_close_and_partial_reads,
                      test_protocol_errors, test_fatal_frames, test_truncated_disconnect,
@@ -1098,6 +1230,8 @@ def main():
     test_temporal_read_routing(binary)
     cases += 1
     test_running_query_controls(binary)
+    cases += 1
+    test_statement_endings(binary)
     cases += 1
     test_activity_and_signals(binary)
     cases += 1

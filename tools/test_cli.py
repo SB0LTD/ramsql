@@ -44,6 +44,15 @@ def main():
     assert described.returncode == 0 and not described.stderr, described
     caps = json.loads(described.stdout)
     assert caps['version'] == source_version() and caps['production_ready'] is False
+    assert caps['postgres_compat_major'] == 18
+    for major in ('16', '18'):
+        for command in ('--capabilities', '--machine-capacity'):
+            profile = run([command, '--workers', '1', '--postgres-compat', major])
+            assert profile.returncode == 0 and not profile.stderr, profile
+            assert json.loads(profile.stdout)['postgres_compat_major'] == int(major)
+    for major in ('15', '17', '19', '18.7', ''):
+        rejected = run(['--capabilities', '--postgres-compat', major])
+        assert rejected.returncode == 2 and not rejected.stdout and b'InvalidServerOptions' in rejected.stderr, rejected
     assert caps['rows_per_table'] == 1024 and caps['versions_per_table'] == 3072
     assert caps['backing_bytes'] > 0 and caps['columns'] > 0 and caps['result_rows'] > 0
     assert caps['tls'] is False and caps['bind'] == '127.0.0.1'
@@ -219,7 +228,7 @@ def main():
         unknown = run(arguments, "")
         assert unknown.returncode == 2, (arguments, unknown.returncode, unknown.stderr)
 
-    for invalid in (["--port"], ["--port", "65536"], ["--protocol", "oracle"], ["--max-clients", "0"], ["--max-clients", str(caps["compiled_clients"] + 1)], ["--idle-ms", "0"], ["--rows"], ["--rows", "0"], ["--rows", "18446744073709551615"], ["--versions"], ["--versions", "1"], ["--max-query-work"], ["--max-query-work", "-1"], ["--max-query-work", "18446744073709551616"], ["--demo", "--port", "0"]):
+    for invalid in (["--port"], ["--port", "65536"], ["--protocol", "oracle"], ["--max-clients", "0"], ["--max-clients", str(caps["compiled_clients"] + 1)], ["--idle-ms", "0"], ["--reactor-spin-us"], ["--reactor-spin-us", "100001"], ["--reactor-spin-us", "-1"], ["--rows"], ["--rows", "0"], ["--rows", "18446744073709551615"], ["--versions"], ["--versions", "1"], ["--max-query-work"], ["--max-query-work", "-1"], ["--max-query-work", "18446744073709551616"], ["--demo", "--port", "0"]):
         bad = run(invalid)
         assert bad.returncode == 2, (invalid, bad.returncode, bad.stderr)
     demo = run(["--demo"])

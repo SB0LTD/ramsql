@@ -1,0 +1,34 @@
+{
+  "pass": true,
+  "postgres_reference": null,
+  "ramsql": [
+    {
+      "workers": 1,
+      "observed": {
+        "fractional": "1250ms",
+        "startup_reset": "2s",
+        "held_lock": "25P03",
+        "final_value": "11",
+        "parked_statement": "25P03",
+        "failed_block": "25P03",
+        "extended_sync": "25P03",
+        "partial_command": "25P03",
+        "copy_input": "25P03"
+      }
+    },
+    {
+      "workers": 4,
+      "observed": {
+        "fractional": "1250ms",
+        "startup_reset": "2s",
+        "held_lock": "25P03",
+        "final_value": "11",
+        "parked_statement": "25P03",
+        "failed_block": "25P03",
+        "extended_sync": "25P03",
+        "partial_command": "25P03",
+        "copy_input": "25P03"
+      }
+    }
+  ]
+}

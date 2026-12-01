@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -505,6 +506,7 @@ def main():
     parser.add_argument("--postgres-bin", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args()
+    os.environ["RAMSQL_POSTGRES_COMPAT"] = args.reference
     args.work_dir.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="large-object-archives-", dir=args.work_dir.resolve()))
     image = REFERENCES[args.reference]
@@ -522,10 +524,7 @@ def main():
         try:
             check()
         except NewerServerRefused as refusal:
-            # The older reference's pg_dump refused RAMSQL as it refuses a
-            # PostgreSQL server of the same major; the matching reference
-            # qualifies the round trip.
-            results[name] = {"passed": True, "newer_server_refused": str(refusal)}
+            results[name] = {"passed": False, "error": "Matching tooling profile failed: " + str(refusal)}
         except (AssertionError, OSError, RuntimeError, psycopg.Error, subprocess.SubprocessError) as error:
             results[name] = {"passed": False, "error": str(error)}
         else:

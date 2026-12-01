@@ -1,0 +1,46 @@
+{
+  "binary_sha256": "53389b53d00b73102e5cb38d90080954d98fbdf3c6c0b63cd4dd02a8ca139fb8",
+  "passed": true,
+  "cases": [
+    {
+      "major": 16,
+      "workers": 1,
+      "version": "16.0",
+      "passed": true,
+      "text": true,
+      "binary": true,
+      "prepared": true,
+      "read_only_typeinfo": true
+    },
+    {
+      "major": 16,
+      "workers": 4,
+      "version": "16.0",
+      "passed": true,
+      "text": true,
+      "binary": true,
+      "prepared": true,
+      "read_only_typeinfo": true
+    },
+    {
+      "major": 18,
+      "workers": 1,
+      "version": "18.7",
+      "passed": true,
+      "text": true,
+      "binary": true,
+      "prepared": true,
+      "read_only_typeinfo": true
+    },
+    {
+      "major": 18,
+      "workers": 4,
+      "version": "18.7",
+      "passed": true,
+      "text": true,
+      "binary": true,
+      "prepared": true,
+      "read_only_typeinfo": true
+    }
+  ]
+}

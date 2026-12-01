@@ -1,0 +1,1 @@
+{"suite": "persistence_crash", "pass": true, "cases": 90, "assertions": 3150, "crash_cycles": 5, "artifacts": "C:\\Just-Things\\Projects\\sb0\\.work\\dbmeter-wave8-20261130\\persistence-failclosed"}
