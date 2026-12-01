@@ -6,6 +6,18 @@ later binary.
 
 ## Unreleased
 
+- Move parallel reader ownership to isolated per-reactor indicators in pure
+  Sig ZPM, retaining writer exclusion, cooperative handoff and WAL ordering.
+  Scan helper admission observes private execution flags instead of shared
+  per-query increments. Preserve the owner through close/error paths. Native
+  Windows/Linux Debug/ReleaseSafe contracts pass; throughput awaits CI.
+- Pin the published Sig 0.6.7 hosted SDKs, public runtime and native compiler
+  source. Preserve its raw manifest and require exact published checksums.
+  Complete downstream and original dbMeter qualification remains pending.
+- Use Python's high-resolution monotonic `perf_counter` for sleep duration
+  assertions, retaining the 1 ms tolerance. Windows Python 3.11's 15.6 ms
+  `monotonic` clock falsely reports some correct 20 ms sleeps as 15–16 ms;
+  simultaneous measurements of 60 real requests confirm the difference.
 - Relative `pg_sleep` and `pg_sleep_for` use ZPM's elapsed-time clock, so wall
   clock corrections cannot shorten a requested delay. Absolute `pg_sleep_until`
   retains its wall-time deadline. Deterministic tests cover clock jumps, early
@@ -119,8 +131,9 @@ later binary.
   uses them to keep a prepared PK request at exactly one receive and one
   send.
 - `tools/transport_floor.sig` is a zero-engine server that measures the
-  transport floor of the PK cases. The 8-client cases cannot reach 2x
-  PostgreSQL by server work on hosted 4-vCPU runners (OPERATIONS.md).
+  transport floor of the PK cases. Some measured hosted 4-vCPU cohorts
+  remain below 2x even without the engine (OPERATIONS.md); this does not
+  establish a universal throughput ceiling on other cohorts or transports.
 - On Linux the store uses transparent huge pages (`MADV_HUGEPAGE`, aligned
   to 2 MiB; `--no-huge-pages` turns it off). Eight-client PK lookups use
   10-17% less server user time, at +1% resident memory.

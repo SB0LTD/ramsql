@@ -1,5 +1,46 @@
 # dbMeter requirement qualification
 
+## Shipped consolidation
+
+ZPM #391 and RamSQL #137 are merged to main. Complete ZPM platform/native CI
+46643149461/46643149951 and RamSQL source/release CI 46644271103/46644271110 pass.
+The [published 29-asset review image](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46644271110.1)
+passes all six hosted runtime lanes (19 programs each), native SB0 and stock
+PG16/PG18 memory/durable round trips both directions. Metadata hashes verify;
+the published and merged source trees match. This closes the stack/sleep/JSON
+qualification failures recorded below.
+
+The original dbMeter result remains 14/16 on its recorded Sig 0.6.6 source pins.
+Sig 0.6.7 has published from merged master; its actual downstream SDK use and
+the resulting product image still require fresh qualification and the unchanged
+reviewer campaign. No older score qualifies a later SDK or image.
+
+The next candidate replaces shared per-query reader/execution RMWs with ZPM
+reader slots and cold-path worker-activity observations. Native Windows/Linux
+Debug/ReleaseSafe concurrency contracts pass, including writer intent and
+cooperative reader handoff; production writer/WAL exclusion is preserved.
+It is not yet a measured speed improvement. Existing spin campaign
+[46399170121](https://github.com/SB0LTD/ramsql/actions/runs/46399170121) shows
+eight-client server kernel CPU about 10–15 us/query versus 1–3 us user CPU,
+so engine improvements alone cannot be assumed to close the end-to-end gap.
+Use one combined actual-SDK/source qualification and original benchmark
+campaign after this coherent change, without retesting spin-window variants.
+
+Local Windows qualification also uses high-resolution `perf_counter` for sleep
+duration assertions. The 1 ms tolerance is unchanged: 60 real 20 ms sleeps
+measured at least 21.3 ms by QPC, while Python 3.11's coarse GetTickCount64 clock
+falsely reported 12 below the bound. Actual published SDK hashes for Windows,
+Linux x64 and Linux ARM verify, and all 562 Windows stdlib sources match the
+pinned Sig 0.6.7 source. Full actual-SDK CI remains required.
+
+The verified Sig 0.6.7 Windows SDK builds the complete server and passes its
+22-case wire suite (6,934 assertions), simple/extended writer exclusion and
+cancellation, 640 prepared binary reads, 800 durable updates/restart and 192
+join/CTE reads. The PK path contract passes 4,224 assertions, retaining exactly
+one receive/send per exchange with both zero and 200 us spin bounds. Native
+worker/gate contracts pass on this actual SDK too. These are correctness checks,
+not local comparative benchmarks; the unchanged CI speed gates remain open.
+
 The latest native/source candidate completed
 [46542578545](https://github.com/SB0LTD/ramsql/actions/runs/46542578545): all four
 native OS suites and all four actual PG16/PG18 memory/durable lanes pass.

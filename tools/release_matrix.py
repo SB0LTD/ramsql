@@ -12,22 +12,22 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-SIG_TAG = "sig-0.6.6-zig0.17.0.a31d24c"
+SIG_TAG = "sig-0.6.7-zig0.17.0.659265f"
 SIG_ASSET = SIG_TAG + "-x86_64-linux.tar.xz"
-SIG_SHA256 = "f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc"
+SIG_SHA256 = "c1d88c2263ddcec99c62ca6a762ad1d8e41d9c34177682ee2e575e84c809d214"
 COMPILER_HOSTS = {
     "Linux/X64": ("x86_64-linux.tar.xz", SIG_SHA256),
-    "Linux/ARM64": ("aarch64-linux.tar.xz", "07d302adaf5fb684994d8275cca34332419ecf71117132151a2c299c0ca7a60f"),
-    "macOS/ARM64": ("aarch64-macos.tar.xz", "7a170b4d6823ba9560a2438f5da6b51a751ede228f1bab1478d8db374f626b66"),
-    "Windows/X64": ("x86_64-windows.zip", "e86f7dd53fba4ecf51dae3aeb3dd69fc7408b869112792dba9587c7d89bba7ae"),
+    "Linux/ARM64": ("aarch64-linux.tar.xz", "d4b1e58d143a5b9a8d404a2ca6f06393066677f7ede9388bae2d9f743429c6b7"),
+    "macOS/ARM64": ("aarch64-macos.tar.xz", "71697c64d80b141cb612adea41b5bfa5a95aed0372b29f89c37e436ec6ab0d84"),
+    "Windows/X64": ("x86_64-windows.zip", "83c73c62defcc71724e1987f5aeb119a5c6905e5e55f497238b3afe7d059b079"),
 }
 # Full source pin for the native compiler candidate. Database and loader QEMU
 # probes must pass before it can produce a release bundle; never use a branch.
-NATIVE_SIG_REVISION = "b1d883417d200abeaf667339003cfdd72d49f07d"
+NATIVE_SIG_REVISION = "659265f17de3dcc833682f767b338dd7f5c520f0"
 NATIVE_SIG_BOOTSTRAP = {
-    "tag": "sig-0.6.6-zig0.17.0.a31d24c",
-    "asset": "sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz",
-    "sha256": "f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc",
+    "tag": SIG_TAG,
+    "asset": SIG_ASSET,
+    "sha256": SIG_SHA256,
 }
 
 # SLS .github/workflows/release.yaml publishes these six hosted architectures

@@ -24,9 +24,9 @@
       "routine_images_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46014842554",
       "view_return_rules_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46033230142",
       "view_return_rules_contract_evidence": "https://github.com/SB0LTD/zpm/actions/runs/46036894578",
-      "consolidated_wave_source_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46498718147",
-      "consolidated_wave_inventory_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46498716975",
-      "consolidated_wave_scope": "Source 5d415591 / ZPM e9cd2290 on verified Sig 0.6.6 passes complete source and release matrices, including all four PG16/18 memory/durable lanes (50 stock, 10 large-object archive and 13 file/permission checks per durable major, actual plain/custom round trips both directions), six exact hosted artifacts with 19 integration programs, COPY, SB0X/SB0K and bundle attestation. Subsequent broader ZPM qualification found missing macOS stack guards. Candidate 8df98c76 fixes discovery/TLS and requires fresh full qualification before merge. Sig 0.6.7 qualification remains pending; finite probes are not full parity."
+      "consolidated_wave_source_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271103",
+      "consolidated_wave_inventory_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271023",
+      "consolidated_wave_scope": "Merged ZPM 30b9db2d (runtime 8df98c76) and RamSQL d7e92940 (qualified head f0265637) pass full native, source, exact-artifact and stock PG16/PG18 matrices on verified Sig 0.6.6. Each durable major completes 50 stock, 10 large-object archive and 13 file checks, including plain/custom archives both directions; every hosted artifact executes 19 programs. Stack, relative-sleep and JSON findings are closed. Sig 0.6.7 actual-SDK qualification remains pending; broader SQL and production gates remain open."
     },
     {
       "id": "implemented_subset_durability",
@@ -84,7 +84,7 @@
       "evidence": "https://github.com/SB0LTD/ramsql/actions/runs/44655295188",
       "requirement": "Service lifecycle, deployment monitoring, general migrations and native SB0 hosted-feature parity.",
       "qualified": "Six hosted packages, native SB0X and SB0K boot qualification, PostgreSQL cancellation and documented checkpoint recovery.",
-      "latest_full_matrix_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46498718075"
+      "latest_full_matrix_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271110"
     },
     {
       "id": "storage_power_failure",
@@ -94,14 +94,35 @@
       "qualified": "Process termination around manifest publication and WAL handoff, and an injected selector rename failure."
     }
   ],
-  "latest_qualified_prerelease": "https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46498718075.1",
+  "latest_qualified_prerelease": "https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46644271110.1",
   "candidate_runtime_qualification": {
-    "status": "pending",
+    "status": "passed",
     "zpm_revision": "8df98c769e9af29d764fbcee906b203344e22683",
     "zpm_archive_sha256": "f94031fc9afdfd59a6a088e7fa1b9463b195a25ba9f006deddbc2ffcfd99c621",
     "reason": "Fix Mac/Linux stack bounds, monotonic relative sleeps and production-worker JSON qualification; published review notes disclose the prior findings.",
     "required": "All 15 ZPM shards and focused Mac Debug/ReleaseSafe safety/JSON, full native graph, full RamSQL source/release including repeated minimum sleep checks and stock PG16/18 round trips both directions.",
     "preceding_source_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46542578545",
-    "preceding_release_failure": "https://github.com/SB0LTD/ramsql/actions/runs/46542578486"
+    "preceding_release_failure": "https://github.com/SB0LTD/ramsql/actions/runs/46542578486",
+    "compiler_release": "sig-0.6.6-zig0.17.0.a31d24c",
+    "source_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271103",
+    "release_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271110",
+    "zpm_platform_evidence": "https://github.com/SB0LTD/zpm/actions/runs/46643149461",
+    "qualified": "Complete source/release/platform gates pass for 8df98c76 and product f0265637; merged trees match. Relative sleep, stack guards and full production-worker JSON are qualified. This does not close full parity, production, or the 14/16 performance gap."
+  },
+  "sig_0_6_7_qualification": {
+    "status": "pending",
+    "compiler_publication_status": "passed",
+    "compiler_release": "https://github.com/SB0LTD/sig/releases/tag/sig-0.6.7-zig0.17.0.659265f",
+    "source_revision": "659265f17de3dcc833682f767b338dd7f5c520f0",
+    "compiler_release_run": "https://github.com/SB0LTD/sig/actions/runs/46663841586",
+    "required": "Verify published four-SDK manifest/checksums, pin hosted/runtime/native compiler sources, repeat all product/platform/stock and original dbMeter qualification. Source-runtime checks do not substitute for actual SDK tests."
+  },
+  "reader_slot_candidate": {
+    "status": "pending",
+    "zpm_revision": "daed7239ef2e7d1608a58d2d7891376f287bec99",
+    "zpm_archive_sha256": "08d828511ef31e73d4cb6e34e157b771f56a072a027b8496e9405c73c351f58e",
+    "zpm_pr": "https://github.com/SB0LTD/zpm/pull/396",
+    "local_scope": "Sig 0.6.6 Windows/Linux Debug/ReleaseSafe workers (both Linux backends), plus actual released Sig 0.6.7 Windows ReleaseSafe workers and full ReleaseFast server: 6934 wire assertions, writer exclusion/cancel, 640 prepared reads, 800 durable updates/restart, 192 complex reads, and 4224 PK framing assertions. No local comparative performance claim.",
+    "required": "Complete actual-SDK platform and product CI, stock PG16/PG18 round trips both ways, then the two original eight-client lookup gates before a full new dbMeter campaign. No throughput improvement is claimed yet."
   }
 }

@@ -508,6 +508,8 @@ const Reply = struct { consumed: usize, written: usize, close: bool, blocked: bo
 // One execution context per reactor, reused only by its owning native thread.
 // Results remain client-owned; the complete codec call ends before reuse.
 const Reader=struct {
+    /// Stable owner index, shared by every connection assigned to this reactor.
+    slot:usize=0,
     metadata:owned_pages.Region=.{},
     scratch:owned_pages.Region=.{},
     context:?*Raw.ReadContext=null,
@@ -991,12 +993,13 @@ const Client = struct {
     /// a transaction slot gets it on its first serialized statement.
     fn dispatchLazyControl(self: *Client) !bool {
         if (!parallel or self.protocol != .postgres) return false;
+        const reader = self.reader orelse return false;
         const session = &self.session.postgres;
         const input = self.input[self.input_start..][0..self.input_len];
         const control = session.detachedControl(input) orelse return false;
         if (self.output.len - self.output_len < try session.requiredCapacity()) return false;
-        data_gate.lockRead();
-        defer data_gate.unlockRead();
+        data_gate.lockRead(reader.slot);
+        defer data_gate.unlockRead(reader.slot);
         const reply = (try session.handleDetachedControl(&self.connection, control, self.output[self.output_len..])) orelse return false;
         if (reply.consumed > self.input_len) return error.InvalidReply;
         self.consume(reply.consumed);
@@ -1037,7 +1040,7 @@ const Client = struct {
         if (prepared_only) {
             // Readiness dispatch never provisions scratch or parks behind a
             // writer. The owning reactor will retry during normal service.
-            if (reader.context == null or !data_gate.tryLockRead()) return false;
+            if (reader.context == null or !data_gate.tryLockRead(reader.slot)) return false;
         } else {
             if(reader.context==null and monotonicClock()<reader.retry_at) return false;
             reader.provision() catch {reader.retry_at=monotonicClock()+1000000000;return false;};
@@ -1048,9 +1051,9 @@ const Client = struct {
             // BEGIN and COMMIT took the exclusive lane: each block switched
             // the gate writer -> reader -> writer, -9..14% at 16 clients.
             if (self.connection.transactionStatus() != 'I' and !self.connection.lazyReadable()) return false;
-            data_gate.lockRead();
+            data_gate.lockRead(reader.slot);
         }
-        defer data_gate.unlockRead();
+        defer data_gate.unlockRead(reader.slot);
         if (store.database.detachedReadsBlocked()) return false;
         if (self.connection.transactionStatus() != 'I') {
             // Re-checked under the gate: a writer may have materialized the
@@ -1283,9 +1286,10 @@ const Client = struct {
         if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
-        _ = executing.fetchAdd(1, .monotonic);
+        const owner = self.reader;
+        if (owner) |reader| execution_activity.enter(reader.slot);
         const dispatched = self.dispatchRead(true);
-        _ = executing.fetchSub(1, .monotonic);
+        if (owner) |reader| execution_activity.leave(reader.slot);
         if (try dispatched) {
             reactor_stats.fast += 1;
             if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
@@ -1311,9 +1315,12 @@ const Client = struct {
             if (self.socket == tcp.invalid_socket) return false;
             const before = self.input_len;
             const previous_output = self.output_len;
-            _ = executing.fetchAdd(1, .monotonic);
+            // Dispatch may close/reset this client. Retain the reactor owner
+            // so its activity is always cleared, including error/close paths.
+            const owner = self.reader;
+            if (owner) |reader| execution_activity.enter(reader.slot);
             const dispatched = self.dispatch();
-            _ = executing.fetchSub(1, .monotonic);
+            if (owner) |reader| execution_activity.leave(reader.slot);
             dispatched catch {
                 self.close();
                 return false;
@@ -1582,7 +1589,7 @@ var selected_read_refs:usize=0;
 var parallel = false;
 /// Statements being dispatched now, on any reactor. Scan lanes are granted
 /// only while these plus busy helpers leave CPUs of the worker budget idle.
-var executing: std.atomic.Value(u32) = .init(0);
+var execution_activity: threads.WorkerActivity(max_reactors) = .{};
 /// Helper threads for intra-query scan lanes: workers - 1 of them, with a
 /// CPU budget of `--workers`. A lone large scan or aggregate uses the idle
 /// workers' CPUs; a saturated server runs every scan on its own reactor.
@@ -1596,7 +1603,7 @@ fn threadBytes(workers: usize) u64 {
     return if (workers > 1) (workers + laneHelpers(workers)) * worker_budget_each else 0;
 }
 var store_mutex: threads.Mutex = .{};
-var data_gate:threads.RwLock=.{};
+var data_gate:threads.ReaderSlotGate(max_reactors)=.{};
 // Writers take store_mutex BEFORE the data gate, so a long statement that
 // yields the gate to readers (RB-12) still keeps every other writer out.
 fn lockStore() void { if (parallel) {store_mutex.lock();data_gate.lockWrite();writer_active.store(true,.release);next_reader_yield=monotonicClock()+reader_yield_interval_ns;flushLazyBlocks();} }
@@ -2532,10 +2539,13 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
     reactor_count = options.workers;
     reactor_stats_enabled = options.reactor_stats;
     reactor_stop.store(false, .release); reactor_failed.store(false, .release);
+    data_gate = .init(reactor_count);
+    execution_activity = .init(reactor_count);
     // Helpers start before any reactor provisions a reader context; this
     // defer runs after every reactor (and so every scan) has been joined.
     // Without helpers every scan simply stays on its reactor.
-    lanes.start(laneHelpers(reactor_count), reactor_count, &executing) catch {};
+    lanes.startObserved(laneHelpers(reactor_count), reactor_count,
+        .{ .ptr = &execution_activity, .count = &@TypeOf(execution_activity).countOpaque }) catch {};
     defer lanes.stop();
     var started: usize = 0;
     defer {
@@ -2544,7 +2554,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         for (reactors[0..started]) |*reactor| reactor.thread.join() catch @panic("cannot release live reactor ownership");
     }
     for (reactors[0..reactor_count], 0..) |*reactor, index| {
-        reactor.* = .{ .index = index, .idle_ms = options.idle_ms, .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000, .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000 };
+        reactor.* = .{ .index = index, .reader = .{ .slot = index }, .idle_ms = options.idle_ms, .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000, .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000 };
     }
     for (reactors[0..reactor_count]) |*reactor| {
         try reactor.thread.start(&Reactor.entry, reactor);
@@ -2918,6 +2928,7 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
     const fixed = try machine_capacity.startupCharges(&.{
         @sizeOf(Store), @sizeOf(Persistence), plan.transaction_bytes, @sizeOf(@TypeOf(overflow_cancels.*)),
         @sizeOf(@TypeOf(reactors)), @sizeOf(@TypeOf(memory_slots)),
+        @sizeOf(@TypeOf(data_gate)), @sizeOf(@TypeOf(execution_activity)),
     }, 0);
     const live_regions = try std.math.add(u64, client_total, worker_total);
     return std.math.add(u64, try std.math.add(u64, startup.rounded, fixed.rounded), live_regions);
