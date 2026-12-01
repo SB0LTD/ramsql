@@ -6,6 +6,10 @@ later binary.
 
 ## Unreleased
 
+- Reuse checked PostgreSQL statement-slot hints and write fixed-width response
+  fields directly into their reserved buffer space in ZPM. Detached reads use
+  the common idle timer update. Measure the impact with the original dbMeter
+  cases after qualification.
 - Move parallel reader ownership to isolated per-reactor indicators in pure
   Sig ZPM, retaining writer exclusion, cooperative handoff and WAL ordering.
   Scan helper admission observes private execution flags instead of shared

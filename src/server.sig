@@ -1133,12 +1133,8 @@ const Client = struct {
         self.noteProtocolProgress(reply);
         if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
         self.output_len+=reply.written;self.closing=reply.close;
-        // A read inside a transaction block (PERF-05) restarts the block's
-        // idle-in-transaction timer exactly as the serialized lane does.
-        if (reply.consumed != 0 or reply.written != 0) {
-            self.idle_transaction_deadline = null;
-            self.idle_transaction_after_flush_ms = if (reply.close) 0 else session.idleTransactionTimeout(&self.connection);
-        }
+        // noteProtocolProgress already records the idle timer just as the
+        // serialized lane does. flush arms it when ReadyForQuery drains.
         return true;
     }
 
