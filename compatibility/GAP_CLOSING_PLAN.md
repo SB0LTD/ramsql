@@ -2,7 +2,7 @@
 
 ## Consolidated wave — qualification checkpoint, 1 December 2026
 
-The candidate pins ZPM `3907f70d`, combining planner/analytics/PK work with
+The candidate pins ZPM `ceebd136`, combining planner/analytics/PK work with
 bounded direct-projection result streaming, matching-major tooling profiles and
 strict WAL corruption refusal. Source CI
 [46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147) passes
@@ -18,7 +18,7 @@ is published. This qualifies the preceding `5d415591`/ZPM `e9cd2290` candidate.
 
 Broader ZPM [46500784351](https://github.com/SB0LTD/zpm/actions/runs/46500784351)
 then exposed a real macOS recursion crash in one of 15 mandatory shards.
-ZPM `3907f70d` adds allocator-free pthread stack discovery and thread-local
+ZPM `ceebd136` adds allocator-free pthread stack discovery and thread-local
 guards; Windows and actual Linux 4 MiB Debug/ReleaseSafe each pass 358 safety
 assertions/63 replayed records. Mandatory macOS tests and all 15 shards must
 pass, and RamSQL must repeat its complete source/release/PG16/18 matrix on this

@@ -1,11 +1,17 @@
 # dbMeter requirement qualification
 
-The 1 December candidate pins pure-Sig ZPM `3907f70d` by immutable archive and
+The 1 December candidate pins pure-Sig ZPM `ceebd136` by immutable archive and
 verified SHA256. It fixes macOS main/worker stack discovery and thread-local
 recursion guards after complete sharded qualification exposed an RB-01 crash.
 Windows and actual Linux 4 MiB Debug/ReleaseSafe safety executables each pass
 358 assertions and replay 63 records. Mandatory macOS Debug/ReleaseSafe stack
 tests, all 15 platform shards and fresh full product CI must qualify this fix.
+The Linux follow-up conservatively reports worker depth below its initial
+frame: procfs may merge the stack with adjacent readable mappings. The
+existing safety floor and upper-bound assertion are preserved; Linux 4 MiB
+Debug/ReleaseSafe reruns each pass 358 assertions/63 records. The initial
+native CI failure remains recorded. The older PG16 source lane also records
+a reference-only COMMIT timing failure; the new full lane must pass unchanged.
 It combines the team's
 planner, narrow analytics, PK/read path, capacity and locking work with bounded
 PostgreSQL result streaming, strict complete-frame WAL recovery and explicit

@@ -6,8 +6,9 @@ later binary.
 
 ## Unreleased
 
-- Pin pure-Sig ZPM `3907f70d` to discover macOS main/worker stack bounds and
-  keep recursion guards thread-local. Deep queries return SQLSTATE 54001 before
+- Pin pure-Sig ZPM `ceebd136` to discover macOS main/worker stack bounds and
+  keep recursion guards thread-local. Linux worker depth excludes
+  adjacent mappings merged by procfs, preserving the existing safety floor. Deep queries return SQLSTATE 54001 before
   native stack exhaustion; the regression covers recovery, worker isolation and
   tiny caller-provided stacks. Fresh full-matrix qualification is required.
 - Larger statements by default: `-Dsubqueries` 256 (was 32), `-Dctes` 64

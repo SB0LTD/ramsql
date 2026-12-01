@@ -26,7 +26,7 @@
       "view_return_rules_contract_evidence": "https://github.com/SB0LTD/zpm/actions/runs/46036894578",
       "consolidated_wave_source_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46498718147",
       "consolidated_wave_inventory_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46498716975",
-      "consolidated_wave_scope": "Source 5d415591 / ZPM e9cd2290 on verified Sig 0.6.6 passes complete source and release matrices, including all four PG16/18 memory/durable lanes (50 stock, 10 large-object archive and 13 file/permission checks per durable major, actual plain/custom round trips both directions), six exact hosted artifacts with 19 integration programs, COPY, SB0X/SB0K and bundle attestation. Subsequent broader ZPM qualification found missing macOS stack guards. Candidate 3907f70d fixes discovery/TLS and requires fresh full qualification before merge. Sig 0.6.7 qualification remains pending; finite probes are not full parity."
+      "consolidated_wave_scope": "Source 5d415591 / ZPM e9cd2290 on verified Sig 0.6.6 passes complete source and release matrices, including all four PG16/18 memory/durable lanes (50 stock, 10 large-object archive and 13 file/permission checks per durable major, actual plain/custom round trips both directions), six exact hosted artifacts with 19 integration programs, COPY, SB0X/SB0K and bundle attestation. Subsequent broader ZPM qualification found missing macOS stack guards. Candidate ceebd136 fixes discovery/TLS and requires fresh full qualification before merge. Sig 0.6.7 qualification remains pending; finite probes are not full parity."
     },
     {
       "id": "implemented_subset_durability",
@@ -97,8 +97,8 @@
   "latest_qualified_prerelease": "https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46498718075.1",
   "candidate_runtime_qualification": {
     "status": "pending",
-    "zpm_revision": "3907f70d920c4a65c86dc7259f22bf6173219eb3",
-    "zpm_archive_sha256": "c26fccc5a70e2f87662e8457f43dce4103256f84c4f0cdc3de89b4beb51414c2",
+    "zpm_revision": "ceebd136520e3f1673cbbd7cbbd274b4d90f7bfa",
+    "zpm_archive_sha256": "37bbd50989bb212feb44d961abb87312a90a2449790d017c76fe57fe985da8fc",
     "reason": "Fix macOS recursion guard discovery and TLS; previous prerelease notes disclose the issue.",
     "required": "All 15 ZPM platform shards, macOS/Linux 4 MiB Debug/ReleaseSafe safety, native graph, full RamSQL source/release and actual PG16/18 round trips both directions."
   }
