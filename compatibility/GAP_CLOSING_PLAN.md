@@ -1,6 +1,6 @@
 # RAMSQL gap-closing plan
 
-## Pending reader ownership candidate
+## Reader ownership and Sig 0.6.7 qualification
 
 Pure-Sig ZPM [#396](https://github.com/SB0LTD/zpm/pull/396) removes shared
 reader/execution counter RMWs from each parallel lookup through private,
@@ -12,11 +12,28 @@ metadata. No query or table capacity is reduced.
 Actual Sig 0.6.7 Windows worker and full-server builds pass local exclusion,
 cancel, prepared binary, durable restart, complex read and single-receive/send
 contracts. Windows/Linux Debug/ReleaseSafe workers pass with the prior SDK too.
-The sleep fixture uses a high-resolution monotonic clock without relaxing its
-1 ms tolerance. ZPM platform/native and full product/stock PG16/PG18 CI still
-must pass. Measure just the two original eight-client PK misses next; reserve
-the next complete dbMeter campaign for a passing candidate. The 2x, p99,
-trial-separation and frozen-input requirements remain unchanged.
+The sleep fixture uses a high-resolution monotonic clock with a 1 ms tolerance.
+The [complete release matrix](https://github.com/SB0LTD/ramsql/actions/runs/46678715585)
+passed, including both directions of stock PG16/PG18 dump and restore, six
+hosted images and both SB0 targets. The [published prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46678715585.1)
+and merged RamSQL `28cab6b9` use the same source tree. ZPM merged as `b818cb27`.
+The user's merge request followed the release and stock tooling gates. The
+duplicate macOS source check and final ZPM platform shard were still pending.
+
+The [focused original dbMeter run](https://github.com/benor1470/dbMeter/actions/runs/46701864374)
+used the published Linux binary and disabled the application read cache. Both
+cases passed correctness, p99 and trial separation. Throughput fell short of
+2x. Each case ran on a four-vCPU AMD EPYC 9V74 runner.
+
+| Eight-client PK case | RamSQL q/s | PostgreSQL q/s | IRDB q/s | Ratio | RamSQL / PostgreSQL p99 |
+|---|---:|---:|---:|---:|---:|
+| 100K rows | 150,642 | 79,707 | 3,828 | 1.89x | 122 / 153 µs |
+| 1M rows | 149,027 | 80,145 | 1,288 | 1.86x | 126 / 153 µs |
+
+The next candidate removes repeated prepared statement slot scans, writes
+common PostgreSQL fields directly into their final output offsets and removes
+a duplicate idle timer update. The original dbMeter PR remains open. Reserve
+the next full campaign for a candidate that clears the two focused cases.
 
 ## Shipped consolidation and SDK follow-up — 1 December 2026
 

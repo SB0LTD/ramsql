@@ -118,11 +118,20 @@
     "required": "Verify published four-SDK manifest/checksums, pin hosted/runtime/native compiler sources, repeat all product/platform/stock and original dbMeter qualification. Source-runtime checks do not substitute for actual SDK tests."
   },
   "reader_slot_candidate": {
-    "status": "pending",
+    "status": "merged",
     "zpm_revision": "daed7239ef2e7d1608a58d2d7891376f287bec99",
     "zpm_archive_sha256": "08d828511ef31e73d4cb6e34e157b771f56a072a027b8496e9405c73c351f58e",
     "zpm_pr": "https://github.com/SB0LTD/zpm/pull/396",
     "local_scope": "Sig 0.6.6 Windows/Linux Debug/ReleaseSafe workers (both Linux backends), plus actual released Sig 0.6.7 Windows ReleaseSafe workers and full ReleaseFast server: 6934 wire assertions, writer exclusion/cancel, 640 prepared reads, 800 durable updates/restart, 192 complex reads, and 4224 PK framing assertions. No local comparative performance claim.",
-    "required": "Complete actual-SDK platform and product CI, stock PG16/PG18 round trips both ways, then the two original eight-client lookup gates before a full new dbMeter campaign. No throughput improvement is claimed yet."
+    "release_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46678715585",
+    "published_release": "https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46678715585.1",
+    "focused_dbmeter_evidence": "https://github.com/benor1470/dbMeter/actions/runs/46701864374",
+    "result": "ZPM b818cb27 and RamSQL 28cab6b9 merged after the exact release and stock PG16/PG18 round trips passed. Both focused cases passed correctness, p99 and trial separation. Throughput reached 1.89x at 100K and 1.86x at 1M, leaving both 2x gates open."
+  },
+  "prepared_wire_candidate": {
+    "status": "pending",
+    "zpm_pr": "https://github.com/SB0LTD/zpm/pull/397",
+    "zpm_revision": "3494d75c0d507741333040807293ff178ff127b1",
+    "required": "Pass platform and release qualification and measure the original two eight-client lookup cases before another full campaign."
   }
 }
