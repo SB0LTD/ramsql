@@ -1,5 +1,47 @@
 # RAMSQL gap-closing plan
 
+## Pending reader ownership candidate
+
+Pure-Sig ZPM [#396](https://github.com/SB0LTD/zpm/pull/396) removes shared
+reader/execution counter RMWs from each parallel lookup through private,
+128-byte-separated reactor indicators. Writers still close admission and drain
+all readers; cooperative handoff and WAL ordering are retained. The server
+preserves its activity owner across close/error paths and budgets the fixed
+metadata. No query or table capacity is reduced.
+
+Actual Sig 0.6.7 Windows worker and full-server builds pass local exclusion,
+cancel, prepared binary, durable restart, complex read and single-receive/send
+contracts. Windows/Linux Debug/ReleaseSafe workers pass with the prior SDK too.
+The sleep fixture uses a high-resolution monotonic clock without relaxing its
+1 ms tolerance. ZPM platform/native and full product/stock PG16/PG18 CI still
+must pass. Measure just the two original eight-client PK misses next; reserve
+the next complete dbMeter campaign for a passing candidate. The 2x, p99,
+trial-separation and frozen-input requirements remain unchanged.
+
+## Shipped consolidation and SDK follow-up — 1 December 2026
+
+ZPM #391 (including #372/#392–#395) and RamSQL #137 are merged to main as
+`30b9db2d` and `d7e92940`. RamSQL #139/#140 are closed as incorporated, with
+their head ancestry verified. All 15 ZPM platform shards, both native parameter
+oracles, the complete native graph, macOS safety/JSON and final coverage pass
+in [46643149461](https://github.com/SB0LTD/zpm/actions/runs/46643149461) and
+[46643149951](https://github.com/SB0LTD/zpm/actions/runs/46643149951).
+
+RamSQL [source 46644271103](https://github.com/SB0LTD/ramsql/actions/runs/46644271103)
+and [release 46644271110](https://github.com/SB0LTD/ramsql/actions/runs/46644271110)
+pass the complete native/hosted/SB0/PG16/PG18 matrix. The
+[29-asset prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46644271110.1)
+is published; all six hosted images execute 19 programs. The source/merge/release
+trees match, and the published metadata checksums verify. The corrected Windows
+sleep and production-worker JSON tests pass; no tolerance or guard was relaxed.
+
+Sig 0.6.7 release [46663841586](https://github.com/SB0LTD/sig/actions/runs/46663841586)
+passed and published after consolidation from merged master `659265f1`. Next, verify its
+official manifest/assets, pin hosted SDKs, public runtime and native compiler
+source, repeat exact-artifact/stock tooling qualification and run the unchanged
+dbMeter campaign. Current 14/16 performance results belong to their recorded
+Sig 0.6.6 pins; no transfer to 0.6.7 or overall advantage claim is allowed.
+
 ## Clock and production-worker follow-up — 1 December 2026
 
 The complete source/native/PG16/PG18 run 46542578545 passes. The exact-artifact

@@ -121,6 +121,16 @@ is still open.
   counters (one JSON line on stderr when it becomes idle);
   `tools/test_pk_path.py` uses them to keep a prepared primary-key request at
   exactly one receive and one send.
+- **Reader ownership (pending qualification).** Each parallel reactor uses
+  its own 128-byte-separated ZPM reader indicator. Lookups no longer increment
+  a shared reader count or a shared execution counter. Writer intent blocks
+  new readers, and writers drain every active reader before changing storage;
+  WAL publication and version ownership keep their existing exclusion rules.
+  Scan helper admission counts private activity indicators on its cold path.
+  A connection close cannot leave its reactor marked busy. The native stress
+  contracts pass on Windows/Linux Debug and ReleaseSafe (both Linux backends).
+  End-to-end performance is unqualified until the original CI cases run with
+  this exact binary and the released Sig 0.6.7 SDK.
 - **Response path.** A response is encoded once into the client's response
   buffer and handed to the kernel in one send, in the same serve turn that
   read its request. The buffer is sized for a full result, so a reply of

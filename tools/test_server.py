@@ -1117,26 +1117,29 @@ def test_random_and_sleep(server):
         for delay, query in [(0.02, "SELECT pg_sleep(0.02)"),
                              (0.2, "SELECT pg_sleep(0.2)"),
                              (0.05, "SELECT pg_sleep_for('50 ms')")] * 3:
-            started = time.monotonic()
+            # Python <=3.12 on Windows can use GetTickCount64 (15.6 ms
+            # resolution) for monotonic(), coarser than our 1 ms tolerance.
+            # perf_counter is monotonic QPC there. Keep the actual bound.
+            started = time.perf_counter()
             pg.ok(query, [[""]])
-            elapsed = time.monotonic() - started
+            elapsed = time.perf_counter() - started
             check(delay - 0.001 <= elapsed < 3,
                   f"{query} took {elapsed:.6f} s; requested {delay} s")
         pg.ok("SET statement_timeout = 100")
-        started = time.monotonic()
+        started = time.perf_counter()
         expect_error(pg.query("SELECT pg_sleep(10)"), "57014")
-        elapsed = time.monotonic() - started
+        elapsed = time.perf_counter() - started
         check(elapsed < 1, f"statement_timeout stopped pg_sleep after {elapsed:.3f} s")
         pg.ok("SET statement_timeout = 0")
         # A CancelRequest interrupts a sleeping statement within a step.
         pg.sock.sendall(query_packet("SELECT pg_sleep(10)"))
         time.sleep(0.1)
-        started = time.monotonic()
+        started = time.perf_counter()
         with server.raw() as cancel:
             cancel.sendall(struct.pack("!IIII", 16, 80877102, *key))
             expect_closed(PG(cancel))
         expect_error(pg.ready(), "57014")
-        elapsed = time.monotonic() - started
+        elapsed = time.perf_counter() - started
         check(elapsed < 1, f"CancelRequest stopped pg_sleep after {elapsed:.3f} s")
         pg.ok("SELECT 1", [["1"]])
     finally:

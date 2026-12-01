@@ -451,7 +451,7 @@ See [reproduction commands](benchmarks/production-20261026/README.md) and
 
 ## Build, test and review
 
-Use the complete [Sig 0.6.6 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.6-zig0.17.0.a31d24c).
+Use the complete [Sig 0.6.7 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.7-zig0.17.0.659265f).
 `sig build` resolves ZPM through its immutable archive and SHA-256 pin.
 Prepare the pinned public runtime/build support from
 [`toolchains/sig-runtime.json`](toolchains/sig-runtime.json) first. This verifies
@@ -460,7 +460,7 @@ compiler/toolchain untouched. Only the selected library and build-support trees
 are extracted; compiler repository test fixtures are not package dependencies.
 
 ```sh
-python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.6/lib \
+python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.7/lib \
   --output .sig-cache/prepared-sdk
 export SIG_LIB_DIR="$PWD/.sig-cache/prepared-sdk/lib"
 ```
@@ -491,16 +491,19 @@ SB0X (EL0 process channel) and SB0K (EL1 UART) use trusted, memory-only transpor
 **no hosted TCP, WAL or SCRAM**. QEMU ABI/transaction tests are distinct from
 testing a complete SB0S distribution.
 
-The development candidate uses Sig 0.6.6 and a pinned native compiler source
+The development candidate uses Sig 0.6.7 and its pinned native compiler source
 with upstream AArch64 fixes. Both native protocol suites pass locally (SB0X:
 20 tests/1,010 assertions; SB0K: 17/996). ZPM initializes the PL011 receive FIFO
 before readiness. QEMU tests carry serial bytes over a binary socket backend
 to preserve control bytes on Windows; the guest still executes its actual UART
 or delegated channel. The complete
-[matrix 46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075)
-published a [review prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46498718075.1).
-Its notes disclose a subsequently discovered macOS recursion-guard issue. The
-development dependency fixes that issue and requires fresh full-matrix CI.
+[matrix 46644271110](https://github.com/SB0LTD/ramsql/actions/runs/46644271110)
+published a [review prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46644271110.1)
+with the macOS/Linux recursion guards and monotonic relative-sleep fixes.
+All six hosted images pass 19 programs; native SB0 and stock PG16/PG18 gates
+also pass. Sig 0.6.7 is published; qualification of this newer candidate with
+its actual SDKs is pending. The prior image and benchmark results retain their
+recorded Sig 0.6.6 provenance.
 
 Publication waits for hosted tests, exact packaged binary execution on all six
 hosted targets, PostgreSQL 16/18 qualification, native SB0X/SB0K execution and

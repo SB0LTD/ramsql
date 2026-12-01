@@ -81,9 +81,9 @@ class ReleaseContracts(unittest.TestCase):
                 self.assertEqual(entry['build_runner'],'ubuntu-latest')
 
     def test_hosted_sdk_pins_match_the_published_manifest_bytes(self):
-        manifest_path = matrix.ROOT / "toolchains/sig-0.6.6-release-manifest.json"
+        manifest_path = matrix.ROOT / "toolchains/sig-0.6.7-release-manifest.json"
         data = manifest_path.read_bytes()
-        self.assertEqual(hashlib.sha256(data).hexdigest(), "8a67a417b65e0553136652195512200ba1abbaa1e878c68781a1dc9f0a6a5ffa")
+        self.assertEqual(hashlib.sha256(data).hexdigest(), "a300d7a24dd2a50102b15c383873ce87b847073bf0946d2c33ba45a0518a3ced")
         manifest = json.loads(data)
         self.assertEqual(manifest["schema"], "sb0.sig.release.v1")
         self.assertEqual("sig-" + manifest["version"], matrix.SIG_TAG)
@@ -98,12 +98,12 @@ class ReleaseContracts(unittest.TestCase):
 
     def test_native_source_and_bootstrap_are_separate_from_hosted_sdk(self):
         metadata = matrix.metadata()
-        revision = "b1d883417d200abeaf667339003cfdd72d49f07d"
+        revision = "659265f17de3dcc833682f767b338dd7f5c520f0"
         self.assertEqual(metadata["native_sig_revision"], revision)
         bootstrap = metadata["native_sig_bootstrap"]
-        self.assertEqual(bootstrap["tag"], "sig-0.6.6-zig0.17.0.a31d24c")
+        self.assertEqual(bootstrap["tag"], "sig-0.6.7-zig0.17.0.659265f")
         self.assertEqual(bootstrap["asset"], bootstrap["tag"] + "-x86_64-linux.tar.xz")
-        self.assertEqual(bootstrap["sha256"], "f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc")
+        self.assertEqual(bootstrap["sha256"], "c1d88c2263ddcec99c62ca6a762ad1d8e41d9c34177682ee2e575e84c809d214")
         self.assertEqual(package.native_bootstrap_toolchain()["sha256"], bootstrap["sha256"])
 
     def test_public_sig_runtime_is_an_independent_immutable_source_pin(self):
