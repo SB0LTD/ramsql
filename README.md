@@ -234,9 +234,10 @@ includes a stack, query scratch and one client response per selected worker.
 
 On Linux, `--reactor-cpu-locality` is an opt-in policy for plaintext PostgreSQL.
 Set the process CPU affinity to one available CPU per worker. Idle connections
-can follow the CPU receiving their TCP traffic. General SQL briefly returns a
-connection to its initial worker, so sustained scans and joins use the initial
-spread across workers. Cached primary-key exchanges keep the receive-CPU path.
+can follow the CPU receiving their TCP traffic. Repeated costly reads briefly
+return a connection to its initial worker, so sustained scans and joins use
+the initial spread across workers. Cached primary-key exchanges keep the
+receive-CPU path.
 A connection keeps its backend identity and prepared statements when it moves.
 An incompatible CPU mask is rejected at startup.
 

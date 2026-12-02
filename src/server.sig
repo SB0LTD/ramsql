@@ -592,6 +592,7 @@ const Reader=struct {
 const Client = struct {
     reactor_owner: std.atomic.Value(u32),
     locality_preference: usize,
+    locality_expensive_at: i64,
     locality_general_until: i64,
     // Only the acceptor initializes state 1. Only the assigned reactor owns
     // state 2. Publish 0 only after disconnect and all page releases finish.
@@ -883,8 +884,6 @@ const Client = struct {
             try self.settleCommit();
         }
         if (reply.consumed > self.input_len or reply.written > output.len) return error.InvalidReply;
-        if (locality_available and self.protocol == .postgres and reply.consumed != 0 and
-            (input[0] == 'Q' or input[0] == 'E')) self.noteGeneralSql();
         self.noteProtocolProgress(reply);
         if (reply.blocked) {
             // Only a parked COPY row consumes input (through that row).
@@ -1135,7 +1134,10 @@ const Client = struct {
         else if (fused_reply) |completed| completed else if (prepared_primary_key)
             try session.handleDetachedExecuteSync(&self.connection, input, output)
         else handled: {
-            defer if (locality_available and source != null) self.noteGeneralSql();
+            const started: ?i64 = if (comptime locality_available)
+                if (source != null and placement.enabled) threadCpuClock() else null
+            else null;
+            defer if (started) |when| self.noteGeneralRead(when);
             // Describe, Execute and Sync of one portal share the plan bound
             // above: Describe copies its row description (round 3).
             if (candidate == .describe and comptime @hasDecl(PG, "handleDetachedDescribeExecuteSync"))
@@ -1151,11 +1153,16 @@ const Client = struct {
         return true;
     }
 
-    fn noteGeneralSql(self: *Client) void {
-        if (self.reader == null or !placement.enabled) return;
-        // A brief hold keeps scan and join bursts spread without changing the
-        // receive path or extending the hold on a cached key exchange.
-        self.locality_general_until = monotonicClock() + 250_000_000;
+    fn noteGeneralRead(self: *Client, started: i64) void {
+        const completed = threadCpuClock() orelse return;
+        if (completed - started < 200_000) return;
+        // Require repeated CPU-intensive reads before moving home. Time
+        // waiting for the OS to schedule the worker is excluded.
+        const now = monotonicClock();
+        const locality_window_ns = 250_000_000;
+        if (self.locality_expensive_at != 0 and now - self.locality_expensive_at <= locality_window_ns)
+            self.locality_general_until = now + locality_window_ns;
+        self.locality_expensive_at = now;
     }
 
     fn noteProtocolProgress(self: *Client, reply: anytype) void {
@@ -2168,6 +2175,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     const owner = if (parallel) slot % reactor_count else 0;
     client.reactor_owner.store(@intCast(owner), .monotonic);
     client.locality_preference = max_reactors;
+    client.locality_expensive_at = 0;
     client.locality_general_until = 0;
     client.reader=if(parallel) &reactors[owner].reader else null;client.read_deadline=null;
     client.idle_transaction_deadline = null;
@@ -2317,6 +2325,13 @@ fn waitServer(listener: tcp.Socket, sockets: []const tcp.Socket, read: []bool, w
 }
 
 const locality_available = @import("builtin").os.tag == .linux and @hasDecl(threads, "affinity") and @hasDecl(tcp, "incomingCpu");
+
+fn threadCpuClock() ?i64 {
+    var stamp: std.os.linux.timespec = undefined;
+    if (std.os.linux.clock_gettime(.THREAD_CPUTIME_ID, &stamp) != 0) return null;
+    return @as(i64, stamp.sec) * std.time.ns_per_s + @as(i64, stamp.nsec);
+}
+
 const Placement = if (locality_available) struct {
     const Self = @This();
     cpus: [max_reactors]usize = undefined,
