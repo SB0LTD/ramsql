@@ -74,6 +74,8 @@ pub const Options = struct {
     /// Print each reactor's socket/request counters (one JSON line on
     /// stderr) whenever it becomes idle (diagnostics and contracts).
     reactor_stats: bool = false,
+    /// Linux placement within an existing one-CPU-per-worker mask.
+    reactor_cpu_locality: bool = false,
     /// Linux: back large fully charged regions (the store) with transparent
     /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
     huge_pages: bool = true,
@@ -312,6 +314,8 @@ const ReactorStats = struct {
     /// resident beyond an admission charge, charged as a surplus grant.
     pages_released: u64 = 0,
     surplus_charges: u64 = 0,
+    locality_samples: u64 = 0,
+    locality_handoffs: u64 = 0,
 };
 /// Statements the reactor's read context parsed and bound, and requests it
 /// served from a retained PK plan, since its last report.
@@ -335,9 +339,9 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     const plans = readerCounts(reader);
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
     var buffer: [768]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d}}}}}\n", .{
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d}}}}}\n", .{
         index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
-        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges,
+        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -441,7 +445,7 @@ fn activitySignal(_: *anyopaque, pid: i32, request: Raw.ActivitySignal) bool {
             if (parallel) target.cancel_request.store(key, .release);
         },
     }
-    if (parallel) reactors[slot % reactor_count].signal.notify();
+    if (parallel) reactors[target.reactor_owner.load(.acquire)].signal.notify();
     return true;
 }
 
@@ -586,6 +590,8 @@ const Reader=struct {
 };
 
 const Client = struct {
+    reactor_owner: std.atomic.Value(u32),
+    locality_preference: usize,
     // Only the acceptor initializes state 1. Only the assigned reactor owns
     // state 2. Publish 0 only after disconnect and all page releases finish.
     state: std.atomic.Value(u32) = .init(0),
@@ -1133,12 +1139,8 @@ const Client = struct {
         self.noteProtocolProgress(reply);
         if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
         self.output_len+=reply.written;self.closing=reply.close;
-        // A read inside a transaction block (PERF-05) restarts the block's
-        // idle-in-transaction timer exactly as the serialized lane does.
-        if (reply.consumed != 0 or reply.written != 0) {
-            self.idle_transaction_deadline = null;
-            self.idle_transaction_after_flush_ms = if (reply.close) 0 else session.idleTransactionTimeout(&self.connection);
-        }
+        // noteProtocolProgress already records the idle timer just as the
+        // serialized lane does. flush arms it when ReadyForQuery drains.
         return true;
     }
 
@@ -2149,7 +2151,10 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.result_rows_high = 0;
     client.output_high = 0;
     client.result_values_high = 0;
-    client.reader=if(parallel) &reactors[slot % reactor_count].reader else null;client.read_deadline=null;
+    const owner = if (parallel) slot % reactor_count else 0;
+    client.reactor_owner.store(@intCast(owner), .monotonic);
+    client.locality_preference = max_reactors;
+    client.reader=if(parallel) &reactors[owner].reader else null;client.read_deadline=null;
     client.idle_transaction_deadline = null;
     client.idle_transaction_after_flush_ms = 0;
     client.output = &.{};
@@ -2226,19 +2231,19 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
         .mysql => |*session| try session.begin(client.output),
         .mssql => |*session| try session.begin(client.output),
     };
-    if (!defer_ready) publishClient(client, slot);
+    if (!defer_ready) publishClient(client);
 }
 
-fn publishClient(client: *Client, slot: usize) void {
+fn publishClient(client: *Client) void {
     if (client.protocol == .postgres) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
     client.state.store(2, .release);
-    if (parallel) reactors[slot % reactor_count].signal.notify();
+    if (parallel) reactors[client.reactor_owner.load(.acquire)].signal.notify();
 }
 
 // Perform only transport negotiation and inspect the first untyped PG frame.
 // SQL and authentication run on the assigned reactor. An executing reactor
 // cannot delay a separate encrypted cancel connection owned by the acceptor.
-fn driveTlsAdmission(client: *Client, slot: usize, deadline: *?i64) !void {
+fn driveTlsAdmission(client: *Client, deadline: *?i64) !void {
     const transport = client.transport.?;
     if (!client.closing) {
         try client.pullTls(transport);
@@ -2247,7 +2252,7 @@ fn driveTlsAdmission(client: *Client, slot: usize, deadline: *?i64) !void {
                 .incomplete => if (transport.peer_closed) return error.EndOfStream,
                 .startup => {
                     deadline.* = null;
-                    publishClient(client, slot);
+                    publishClient(client);
                     return;
                 },
                 .cancel => |key| {
@@ -2276,6 +2281,8 @@ fn validateWorkers(options: Options) !void {
     if (options.database_cluster and options.workers != 1) return error.InvalidServerOptions;
     if (options.read_cache_bytes != 0 and options.workers < 2) return error.InvalidServerOptions;
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
+    if (options.reactor_cpu_locality and (!locality_available or options.workers < 2 or options.tls_certificate_file != null))
+        return error.ReactorLocalityUnsupported;
 }
 
 fn validateClientLimit(options: Options) !void {
@@ -2294,12 +2301,47 @@ fn waitServer(listener: tcp.Socket, sockets: []const tcp.Socket, read: []bool, w
     return tcp.waitMaskedWithScratch(listener, sockets, read, write, timeout_ms, &scratch);
 }
 
+const locality_available = @import("builtin").os.tag == .linux and @hasDecl(threads, "affinity") and @hasDecl(tcp, "incomingCpu");
+const Placement = if (locality_available) struct {
+    const Self = @This();
+    cpus: [max_reactors]usize = undefined,
+
+    fn init(self: *Self, worker_count: usize) !void {
+        const cpus = threads.affinity.current(&self.cpus) orelse return error.ReactorLocalityUnsupported;
+        if (cpus.len != worker_count) return error.ReactorLocalityNeedsOneCpuPerWorker;
+    }
+
+    fn migrate(self: *const Self, reactor: *Reactor, client: *Client, now: i64) bool {
+        if (client.protocol != .postgres or !client.session.postgres.startup or !client.settled() or
+            client.connection.transactionStatus() != 'I' or client.sessionDeadline() != null or
+            client.cancel_request.load(.acquire) != 0 or client.terminateRequested() or
+            now - client.touched > 64000000) return false;
+        const cpu = tcp.incomingCpu(client.socket) orelse return false;
+        reactor_stats.locality_samples += 1;
+        const target = std.mem.indexOfScalar(usize, self.cpus[0..reactor_count], cpu) orelse return false;
+        const previous = client.locality_preference;
+        client.locality_preference = target;
+        if (previous != target or target == reactor.index) return false;
+        // No buffered protocol turn or outstanding I/O survives a handoff.
+        // Keep the socket, cancellation key, transaction and prepared state.
+        // The destination owns every subsequent access after publication.
+        reactor_stats.locality_handoffs += 1;
+        client.reader = &reactors[target].reader;
+        client.reactor_owner.store(@intCast(target), .release);
+        reactors[target].signal.notify();
+        return true;
+    }
+} else void;
+var placement: Placement = if (locality_available) .{} else {};
+
 const Reactor = struct {
     thread: threads.Thread = .{},
     signal: threads.Signal = .{},
     reader:Reader=.{},
     index: usize = 0,
     idle_ms: u32 = 30000,
+    locality_enabled: bool = false,
+    locality_sample_at: i64 = 0,
     /// Spin-before-sleep: the configured bound, the adaptive window and
     /// the last socket progress. `received` reports a receive the spin
     /// already performed for the single-socket probe.
@@ -2411,6 +2453,9 @@ const Reactor = struct {
 
     fn run(self: *Reactor) !void {
         defer self.reader.close();
+        if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
+        const first_slot = if (self.locality_enabled) 0 else self.index;
+        const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
             const epoch = self.signal.epoch.load(.acquire);
             var sockets: [capacity]tcp.Socket = undefined;
@@ -2442,9 +2487,10 @@ const Reactor = struct {
                 var woken: [capacity]usize = undefined;
                 var woken_count: usize = 0;
                 var check_waiters = false;
-                var slot = self.index;
-                while (slot < clients.len) : (slot += reactor_count) {
+                var slot = first_slot;
+                while (slot < clients.len) : (slot += stride) {
                     const client = &clients[slot];
+                    if (!self.owns(client)) continue;
                     if (!client.activeAfterService()) continue;
                     check_waiters = check_waiters or client.blocked or client.cancel_request.load(.acquire) != 0;
                 }
@@ -2453,9 +2499,10 @@ const Reactor = struct {
                 // under the shared store lock before processing socket traffic.
                 if (check_waiters and store_mutex.tryLock()) {
                     store.now_ns = now;
-                    slot = self.index;
-                    while (slot < clients.len) : (slot += reactor_count) {
+                    slot = first_slot;
+                    while (slot < clients.len) : (slot += stride) {
                         const client = &clients[slot];
+                        if (!self.owns(client)) continue;
                         if (client.state.load(.acquire) != 2) continue;
                         if (client.cancel_request.load(.acquire) != 0)
                             pollWorkerInterrupts(client, client.connection.id);
@@ -2473,9 +2520,12 @@ const Reactor = struct {
                     client.blocked = false;
                     if (client.serve()) buffered = true;
                 }
-                slot = self.index;
-                while (slot < clients.len) : (slot += reactor_count) {
+                const observe_locality = self.locality_enabled and now >= self.locality_sample_at;
+                if (observe_locality) self.locality_sample_at = now + 16000000;
+                slot = first_slot;
+                while (slot < clients.len) : (slot += stride) {
                     const client = &clients[slot];
+                    if (!self.owns(client)) continue;
                     if (!client.activeAfterService()) continue;
                     client.pollResultStream(now);
                     client.expireSessionTimeout(now);
@@ -2488,6 +2538,7 @@ const Reactor = struct {
                     }
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
+                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, now)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
@@ -2533,6 +2584,13 @@ const Reactor = struct {
             if (progress) self.last_io = pass_clock;
         }
     }
+    fn owns(self: *const Reactor, client: *const Client) bool {
+        if (!self.locality_enabled) return true;
+        // Acquire the state publication before reading this generation's
+        // owner. Only that reactor can close or move an active slot.
+        const state = client.state.load(.acquire);
+        return (state == 2 or state == 3) and client.reactor_owner.load(.acquire) == self.index;
+    }
 };
 
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
@@ -2554,7 +2612,12 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         for (reactors[0..started]) |*reactor| reactor.thread.join() catch @panic("cannot release live reactor ownership");
     }
     for (reactors[0..reactor_count], 0..) |*reactor, index| {
-        reactor.* = .{ .index = index, .reader = .{ .slot = index }, .idle_ms = options.idle_ms, .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000, .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000 };
+        reactor.* = .{
+            .index = index, .reader = .{ .slot = index }, .idle_ms = options.idle_ms,
+            .locality_enabled = options.reactor_cpu_locality,
+            .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000,
+            .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000,
+        };
     }
     for (reactors[0..reactor_count]) |*reactor| {
         try reactor.thread.start(&Reactor.entry, reactor);
@@ -2596,7 +2659,7 @@ fn runTlsAcceptor(listener: tcp.Socket, max_clients: usize) !void {
                 deadline.* = null;
                 continue;
             }
-            driveTlsAdmission(client, slot, deadline) catch {
+            driveTlsAdmission(client, deadline) catch {
                 client.close();
                 deadline.* = null;
                 continue;
@@ -3457,6 +3520,7 @@ pub fn run(requested: Options) !void {
         const startup = try storageCharges(options, &plan, worker_bytes);
         if (try expandedClientCharge(options, &plan, startup) > observed.new_region_bytes) return error.BudgetExceeded;
     }
+    if (comptime locality_available) if (options.reactor_cpu_locality) try placement.init(options.workers);
     parallel = options.workers > 1;
     cluster_options = options;
     defer clearAuthentication();
@@ -3471,6 +3535,7 @@ pub fn run(requested: Options) !void {
     for (clients) |*client| {
         client.socket = tcp.invalid_socket;
         client.state = .init(0); client.cancel_key = .init(0); client.cancel_request = .init(0);
+        client.reactor_owner = .init(0);
     }
     admission_timeout_ns = @as(i64,@min(options.idle_ms,1000)) * 1000000;
     var backing:owned_pages.Region=.{};

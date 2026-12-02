@@ -238,6 +238,12 @@ memory grant. The pool can grow to the configured connection ceiling. The estima
 includes a stack, query scratch and one client response per selected worker.
 `--workers N` fixes the count for controlled deployments or benchmarks.
 
+On Linux, `--reactor-cpu-locality` is an opt-in policy for plaintext PostgreSQL.
+Set the process CPU affinity to one available CPU per worker. Eligible idle
+connections follow the CPU receiving their TCP traffic while retaining their
+backend identity and prepared statements. An incompatible CPU mask is rejected
+at startup.
+
 ```sh
 ./ramsql --memory --insecure-local --max-clients 32 --workers 4
 ```
