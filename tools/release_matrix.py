@@ -65,8 +65,9 @@ def compiler_host(host: str) -> dict:
 def source_version(root: Path = ROOT) -> str:
     manifest = re.search(r'\.version\s*=\s*"([^"]+)"', (root / "build.sig.zon").read_text(encoding="utf-8"))
     facade = re.search(r'pub const version\s*=\s*"([^"]+)"', (root / "src/root.sig").read_text(encoding="utf-8"))
-    if not manifest or not facade or manifest[1] != facade[1]:
-        raise ValueError("build.sig.zon and src/root.sig versions must agree")
+    package = re.search(r'\.version\s*=\s*"([^"]+)"', (root / "zpm.pkg.zon").read_text(encoding="utf-8"))
+    if not manifest or not facade or not package or manifest[1] != facade[1] or manifest[1] != package[1]:
+        raise ValueError("build.sig.zon, src/root.sig and zpm.pkg.zon versions must agree")
     version = manifest[1]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?", version):
         raise ValueError("release version must be a path-safe semantic version")

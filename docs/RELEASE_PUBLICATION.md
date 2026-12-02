@@ -54,4 +54,5 @@ for the complete exact-artifact qualification and publication.
 gh workflow run ci.yml --ref <branch>
 gh workflow run ci.yml --ref <branch> -f stock_tooling_only=true
 gh workflow run release.yml --ref <branch> -f publish=false
+gh workflow run release.yml --ref main -f tag=v0.4.0-supremacy.1 -f publish=true -f release_title=Supremacy
 ```

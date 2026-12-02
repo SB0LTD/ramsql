@@ -7,23 +7,17 @@ multiple dialects. Its engine, shared transactions, persistence and wire codecs
 are real implementations. There is no SQLite backend, database subprocess,
 query-result mock, heap allocator or garbage collector in the runtime.
 
-**0.3.0-beta.3 is for controlled beta testing, benchmarking and review. It is not
-a production PostgreSQL drop-in replacement.** PostgreSQL is the default protocol
-and semantic reference. MySQL and SQL Server/TDS are experimental adapters over
-the shared SQL subset. Supporting all common SQL dialects is the
-[roadmap](ROADMAP.md), not a current capability claim.
+**Supremacy (`0.4.0-supremacy.1`) is a prerelease for controlled testing,
+benchmarking and review.** PostgreSQL is the default protocol and semantic
+reference. MySQL and SQL Server/TDS are experimental adapters over the shared
+SQL subset. See the [compatibility inventory](compatibility/GAP_CLOSING_PLAN.md)
+and [roadmap](ROADMAP.md) for the remaining production work.
 
 ## Quick start
 
-[Qualified CI preview, 27 November 2026](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46034039560.1):
-29 assets from the complete hosted/SB0 matrix, including stock PG16/18 archive
-round trips. It adds real view/materialized-view return-rule definitions and
-retains the documented compatibility and production qualification gaps.
-
-Download a hosted archive from [Releases](https://github.com/SB0LTD/ramsql/releases)
-and inspect its bundled provenance and `--capabilities` output. Each CI
-prerelease identifies its exact source and qualified runtime features.
-Inspect the machine budget before opening a listener.
+Select the Supremacy prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
+Verify the archive against `SHA256SUMS.txt` and review the bundled manifest and
+qualification reports. Inspect the machine budget before opening a listener.
 ```sh
 ./ramsql --machine-capacity
 ./ramsql --machine-capacity --memory-budget 8589934592 --os-headroom 1073741824
@@ -243,6 +237,17 @@ Set the process CPU affinity to one available CPU per worker. Eligible idle
 connections follow the CPU receiving their TCP traffic while retaining their
 backend identity and prepared statements. An incompatible CPU mask is rejected
 at startup.
+
+The optional [ZPM loopback probe](https://github.com/SB0LTD/zpm#linux-loopback-socket-redirection)
+adds scoped Linux socket redirection for same-host plaintext PostgreSQL. Run the
+RamSQL listener and clients inside the same dedicated cgroup v2 and attach the
+probe to the PostgreSQL port before either endpoint opens its sockets.
+
+With this deployment and the application read cache off, both original dbMeter
+eight-client primary-key cases passed the repeated 2× gate. The published RamSQL
+binary reached 2.64× the faster reference at 100,000 rows and 2.93× at
+1,000,000 rows. These results cover the two same-host lookup cases.
+[Benchmark evidence](https://github.com/benor1470/dbMeter/actions/runs/46919210144).
 
 ```sh
 ./ramsql --memory --insecure-local --max-clients 32 --workers 4

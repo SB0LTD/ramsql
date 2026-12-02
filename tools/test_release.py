@@ -67,6 +67,19 @@ class ReleaseContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             matrix.metadata("v999.0.0")
 
+    def test_package_metadata_must_match_the_binary_version(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "src").mkdir()
+            (root / "build.sig.zon").write_text('.{ .version = "1.2.3" }', encoding="utf-8")
+            (root / "src/root.sig").write_text('pub const version = "1.2.3";', encoding="utf-8")
+            package_metadata = root / "zpm.pkg.zon"
+            package_metadata.write_text('.{ .version = "1.2.3" }', encoding="utf-8")
+            self.assertEqual(matrix.source_version(root), "1.2.3")
+            package_metadata.write_text('.{ .version = "1.2.4" }', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "versions must agree"):
+                matrix.source_version(root)
+
     def test_linux_builds_use_matched_native_no_libc_toolchains(self):
         entries=matrix.metadata()['hosted_matrix']['include']
         for entry in entries:
