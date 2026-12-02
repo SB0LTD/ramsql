@@ -197,6 +197,59 @@ def worker_scratch_reuse(binary):
             for pg in clients:pg.close()
 
 
+def reactor_cpu_handoffs(binary):
+    """Drive one prepared session from several receive CPUs without reconnecting."""
+    if sys.platform != 'linux':
+        return 0
+    import psycopg
+    original_mask = os.sched_getaffinity(0)
+    cpus = sorted(original_mask)[:4]
+    if len(cpus) < 2:
+        return 0
+
+    def pinned_ticks(process):
+        ticks = {cpu: 0 for cpu in cpus}
+        for task in Path(f'/proc/{process.pid}/task').iterdir():
+            mask = os.sched_getaffinity(int(task.name))
+            if len(mask) != 1 or not mask <= ticks.keys():
+                continue
+            fields = (task / 'stat').read_text().rsplit(')', 1)[1].split()
+            ticks[next(iter(mask))] += int(fields[11]) + int(fields[12])
+        return ticks
+
+    arguments = ('--workers', str(len(cpus)), '--reactor-cpu-locality', '--reactor-stats')
+    os.sched_setaffinity(0, cpus)
+    try:
+        with Server(binary, max_clients=12, extra_arguments=arguments) as server:
+            with psycopg.connect(host='127.0.0.1', port=server.port, user='postgres', dbname='ramsql',
+                                 autocommit=True, prepare_threshold=0, connect_timeout=5) as client:
+                backend = client.execute('SELECT pg_backend_pid()').fetchone()
+                client.execute('CREATE TABLE locality_keys(id INT PRIMARY KEY, value INT)')
+                client.execute('INSERT INTO locality_keys VALUES (1,37), (2,48)')
+                sql = 'SELECT value FROM locality_keys WHERE id=%s'
+                for cpu in reversed(cpus):
+                    os.sched_setaffinity(0, {cpu})
+                    for _ in range(1800):
+                        assert client.execute(sql, (1,), prepare=True).fetchone() == (37,)
+                    before = pinned_ticks(server.process)
+                    for _ in range(4000):
+                        assert client.execute(sql, (2,), prepare=True).fetchone() == (48,)
+                    after = pinned_ticks(server.process)
+                    used = {core: after[core] - before[core] for core in cpus}
+                    assert used[cpu] > max(used[core] for core in cpus if core != cpu), (cpu, used)
+                    assert client.execute('SELECT pg_backend_pid()').fetchone() == backend
+            deadline = time.monotonic() + 2
+            while True:
+                reports = [json.loads(line)['reactor_stats'] for line in server.errors if line.startswith('{"reactor_stats"')]
+                handoffs = sum(report['locality_handoffs'] for report in reports)
+                if handoffs >= len(cpus) - 1:
+                    return handoffs
+                assert time.monotonic() < deadline, reports
+                time.sleep(.02)
+    finally:
+        os.sched_setaffinity(0, original_mask)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=ROOT/'sig-out/bin'/('ramsql.exe' if os.name=='nt' else 'ramsql'))
@@ -246,12 +299,14 @@ def main():
     parallel_read_and_writer_gate(binary)
     parallel_read_and_writer_gate(binary,extended=True)
     concurrent_prepared_reads(binary)
+    handoffs=reactor_cpu_handoffs(binary)
     concurrent_join_and_aggregate_reads(binary)
     scratch=worker_scratch_reuse(binary)
     print(json.dumps(dict(suite='workers',passed=True,reactors=4,shared_counter_updates=800,durable_restart=True,running_cancel=True,
                          concurrent_reads=True,writer_exclusion=True,uncommitted_visibility=True,three_way_join_and_cte_queries=192,
                          worker_scratch_reuse=True,reader_session_isolation=True,scratch_reuse=scratch,
-                         extended_read_overlap=True,extended_writer_exclusion=True,extended_cancel_timeout=True,named_prepared_binary_queries=640)))
+                         extended_read_overlap=True,extended_writer_exclusion=True,extended_cancel_timeout=True,
+                         named_prepared_binary_queries=640,reactor_cpu_handoffs=handoffs)))
 
 
 if __name__=='__main__':main()
