@@ -233,10 +233,11 @@ includes a stack, query scratch and one client response per selected worker.
 `--workers N` fixes the count for controlled deployments or benchmarks.
 
 On Linux, `--reactor-cpu-locality` is an opt-in policy for plaintext PostgreSQL.
-Set the process CPU affinity to one available CPU per worker. Eligible idle
-connections follow the CPU receiving their TCP traffic while retaining their
-backend identity and prepared statements. An incompatible CPU mask is rejected
-at startup.
+Set the process CPU affinity to one available CPU per worker. Idle connections
+serving fast primary-key reads can follow the CPU receiving their TCP traffic.
+Other SQL uses the initial spread of connections across workers. A connection
+keeps its backend identity and prepared statements when it moves. An
+incompatible CPU mask is rejected at startup.
 
 The optional [ZPM loopback probe](https://github.com/SB0LTD/zpm#linux-loopback-socket-redirection)
 adds scoped Linux socket redirection for same-host plaintext PostgreSQL. Run the

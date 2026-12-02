@@ -592,6 +592,7 @@ const Reader=struct {
 const Client = struct {
     reactor_owner: std.atomic.Value(u32),
     locality_preference: usize,
+    locality_key_read: bool,
     // Only the acceptor initializes state 1. Only the assigned reactor owns
     // state 2. Publish 0 only after disconnect and all page releases finish.
     state: std.atomic.Value(u32) = .init(0),
@@ -882,6 +883,7 @@ const Client = struct {
             try self.settleCommit();
         }
         if (reply.consumed > self.input_len or reply.written > output.len) return error.InvalidReply;
+        if (locality_available and reply.consumed != 0) self.locality_key_read = false;
         self.noteProtocolProgress(reply);
         if (reply.blocked) {
             // Only a parked COPY row consumes input (through that row).
@@ -1136,6 +1138,10 @@ const Client = struct {
         else
             try session.handle(&self.connection, input, output);
         if(reply.consumed>self.input_len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
+        if (locality_available and reply.consumed != 0) {
+            if (fused_reply != null or prepared_primary_key) self.locality_key_read = true
+            else if (candidate != .metadata) self.locality_key_read = false;
+        }
         self.noteProtocolProgress(reply);
         if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
         self.output_len+=reply.written;self.closing=reply.close;
@@ -2154,6 +2160,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     const owner = if (parallel) slot % reactor_count else 0;
     client.reactor_owner.store(@intCast(owner), .monotonic);
     client.locality_preference = max_reactors;
+    client.locality_key_read = false;
     client.reader=if(parallel) &reactors[owner].reader else null;client.read_deadline=null;
     client.idle_transaction_deadline = null;
     client.idle_transaction_after_flush_ms = 0;
@@ -2311,17 +2318,26 @@ const Placement = if (locality_available) struct {
         if (cpus.len != worker_count) return error.ReactorLocalityNeedsOneCpuPerWorker;
     }
 
-    fn migrate(self: *const Self, reactor: *Reactor, client: *Client, now: i64) bool {
+    fn migrate(self: *const Self, reactor: *Reactor, client: *Client, slot: usize, now: i64) bool {
         if (client.protocol != .postgres or !client.session.postgres.startup or !client.settled() or
             client.connection.transactionStatus() != 'I' or client.sessionDeadline() != null or
             client.cancel_request.load(.acquire) != 0 or client.terminateRequested() or
             now - client.touched > 64000000) return false;
-        const cpu = tcp.incomingCpu(client.socket) orelse return false;
-        reactor_stats.locality_samples += 1;
-        const target = std.mem.indexOfScalar(usize, self.cpus[0..reactor_count], cpu) orelse return false;
-        const previous = client.locality_preference;
-        client.locality_preference = target;
-        if (previous != target or target == reactor.index) return false;
+        // Short key reads can save a handoff by sharing the receive CPU. For
+        // general SQL, keep the initial spread across the execution workers.
+        const target = if (client.locality_key_read) local: {
+            const cpu = tcp.incomingCpu(client.socket) orelse return false;
+            reactor_stats.locality_samples += 1;
+            const preferred = std.mem.indexOfScalar(usize, self.cpus[0..reactor_count], cpu) orelse return false;
+            const previous = client.locality_preference;
+            client.locality_preference = preferred;
+            if (previous != preferred) return false;
+            break :local preferred;
+        } else home: {
+            client.locality_preference = max_reactors;
+            break :home slot % reactor_count;
+        };
+        if (target == reactor.index) return false;
         // No buffered protocol turn or outstanding I/O survives a handoff.
         // Keep the socket, cancellation key, transaction and prepared state.
         // The destination owns every subsequent access after publication.
@@ -2538,7 +2554,7 @@ const Reactor = struct {
                     }
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
-                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, now)) continue;
+                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, slot, now)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
