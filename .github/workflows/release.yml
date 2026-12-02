@@ -5,11 +5,7 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main, master]
-    paths:
-      - '.github/workflows/**'
-      - 'tools/**'
-      - 'src/**'
-      - 'build.sig*'
+    types: [labeled]
   workflow_dispatch:
     inputs:
       tag:
@@ -39,6 +35,7 @@ concurrency:
 
 jobs:
   metadata:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-qualification'
     name: Validate version, matrix and release policy
     runs-on: ubuntu-latest
     outputs:
@@ -99,13 +96,13 @@ jobs:
         if: steps.publication.outputs.prerelease != 'true'
         run: python tools/release_gate.py
 
-  # Reuse the same native contract, independent client, authentication and crash
-  # tests that gate main. The caller and reusable workflow use the same SHA.
+  # Run the complete native source suite on the same SHA as the release build.
   native-tests:
     name: Native operating system validation
     needs: metadata
     uses: ./.github/workflows/ci.yml
     with:
+      full: true
       skip_differential: true
 
   postgres-qualification:
