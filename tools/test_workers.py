@@ -229,10 +229,14 @@ def reactor_cpu_handoffs(binary):
                 sql = 'SELECT value FROM locality_keys WHERE id=%s'
                 for cpu in reversed(cpus):
                     os.sched_setaffinity(0, {cpu})
-                    for _ in range(1800):
+                    # Bracket more than two receive-CPU sampling intervals
+                    # regardless of the driver's or the runner's throughput.
+                    settle_until = time.monotonic() + .065
+                    while time.monotonic() < settle_until:
                         assert client.execute(sql, (1,), prepare=True).fetchone() == (37,)
                     before = pinned_ticks(server.process)
-                    for _ in range(4000):
+                    check_until = time.monotonic() + .120
+                    while time.monotonic() < check_until:
                         assert client.execute(sql, (2,), prepare=True).fetchone() == (48,)
                     after = pinned_ticks(server.process)
                     used = {core: after[core] - before[core] for core in cpus}
