@@ -1020,7 +1020,9 @@ const Client = struct {
         return true;
     }
 
-    fn dispatchRead(self:*Client, prepared_only: bool) !bool {
+    // The readiness loop has a separate compiled entry point. Its fused
+    // exchange never enters the ordinary prepare, plan or placement paths.
+    fn dispatchRead(self:*Client, comptime prepared_only: bool) !bool {
         if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
         const input=self.input[self.input_start..][0..self.input_len];
@@ -1037,7 +1039,7 @@ const Client = struct {
             // to serve(), which can combine their replies in one socket write.
             if (exchange.consumed != input.len) return false;
         }
-        const candidate = if (key_exchange != null) PG.DetachedCandidate.metadata else
+        const candidate = if (prepared_only or key_exchange != null) PG.DetachedCandidate.metadata else
             session.detachedCandidate(input) orelse return false;
         const source:?[]const u8=switch(candidate){.metadata=>null,.describe,.execute=>|text|text};
         if(source) |text| {
@@ -1092,7 +1094,7 @@ const Client = struct {
         self.startPeerChecks();
         // The retained key projection contains only direct columns. Even a
         // cache miss here hands off an ordinary Bind, which evaluates no SQL.
-        const statement_us = if (key_exchange == null) wallClock() else null;
+        const statement_us = if (!prepared_only and key_exchange == null) wallClock() else null;
         context.session=self.connection.detachedReadSession(&self.connection.execution,statement_us);
         context.dialect=.postgres;
         // A lazy REPEATABLE READ block reads at its first statement's csn.
@@ -1129,8 +1131,8 @@ const Client = struct {
             try session.handleDetachedKeyExchange(&self.connection, exchange, output)
         else
             null;
-        if (prepared_only and fused_reply == null) return false;
-        const reply = if (fused_reply) |completed| completed else if (prepared_primary_key)
+        const reply = if (prepared_only) fused_reply orelse return false
+        else if (fused_reply) |completed| completed else if (prepared_primary_key)
             try session.handleDetachedExecuteSync(&self.connection, input, output)
         else handled: {
             defer if (locality_available and source != null) self.noteGeneralSql();
