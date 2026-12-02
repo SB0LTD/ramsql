@@ -1,16 +1,19 @@
-# RAMSQL 0.3.0-beta.3
+# Supremacy — RAMSQL 0.4.0-supremacy.1
 
-A scoped prerelease for controlled beta testing, benchmarking and review.
-PostgreSQL remains the default. The real shared SQL/MVCC/store/WAL/SCRAM paths
-are implemented in allocator-free Sig; MySQL/TDS adapters remain experimental
-over that subset. This is not production PostgreSQL or complete SQL dialect parity.
+Supremacy is a prerelease for controlled testing, benchmarking and review.
+PostgreSQL is the default. The allocator-free Sig runtime includes shared SQL,
+MVCC, WAL and SCRAM. MySQL and SQL Server/TDS remain experimental.
 
-The [qualified 27 November CI preview](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46034039560.1)
-publishes 29 assets after the full hosted/SB0 matrix. Stock PG16/18 archive round
-trips pass both directions, including real view/materialized-view return-rule
-SELECT actions. The strict PostgreSQL smoke inventory is 106/106. Debug and
-ReleaseSafe routine contracts pass on a 4 MiB stack in CI; broader SQL and
-production qualification and the complete 2x benchmark gate remain open.
+Linux receive-CPU routing preserves prepared statements and backend identity
+through a reactor handoff. The separate ZPM loopback probe provides optional
+same-host TCP redirection for eligible plaintext connections.
+
+The qualified beta.3 predecessor with scoped duplex redirection and the read
+cache off reached 2.64× and 2.93× the fastest reference in dbMeter’s original
+eight-client primary-key cases at 100,000 and 1,000,000 rows. All original
+correctness checks and three 60-second trials per engine passed. The full
+original suite is a separate qualification.
+[Lookup evidence](https://github.com/benor1470/dbMeter/actions/runs/46919210144).
 
 ## What to try
 
@@ -19,33 +22,20 @@ Download your native archive, verify `SHA256SUMS.txt`, read `CAPACITY.md` and ru
 packaged `create_verifier.py` for authenticated WAL/restart/backup tests.
 Use disposable copies of data and your actual client/schema/workload.
 
-This release adds inspectable capacity/security/protocol budgets, configurable
-column/result/lock/parser profiles, a live-tested SCRAM setup helper and complete
-reviewer/operator documentation. The custom profile suite verifies 12 columns,
-600 returned rows and 200-byte text. Hosted row/version storage is runtime-sized;
-it is independent of fixed result/workspace/value/connection bounds.
-
-Since alpha.4, committed summaries, ordered probes and compact/vector/scalar
-integer scans materially improve the read path. The retained development IRDB
-1.10.821 evidence passes all 21 read comparisons at 10k/100k/1M rows and all ten
-wide-profile cases. The original long million-row churn comparison timed out in
-IRDB and remains unscored; a shorter trace completed. These are historical native
-single-worker measurements, not a claim about every beta binary or workload.
-The release bundle separately includes exact-image PostgreSQL qualification and
-durable benchmark results, including losses.
+Use `ramsql --machine-capacity` to inspect the current host and storage plan.
+Hosted row and version storage are sized at runtime within the machine budget.
+The bundle records exact-image PostgreSQL qualification and durable benchmarks.
 
 ## Scope and limitations
 
-- Stock defaults remain 512 stored/returned rows, 8 columns, 128-byte text and
-  16 clients. Stored rows can be raised at runtime; other budgets need an
-  appropriate compiled profile. All are documented; none is advertised as unlimited.
-- Loopback only; no TLS/channel binding or role authorization. MySQL/TDS use
-  empty-password trust only under explicit insecure-local mode.
-- READ COMMITTED only, one reactor, incomplete catalogs/dialects and fixed
-  protocol/query/result budgets; no arbitrary streaming or disk spill.
-- No checkpoint/WAL compaction, online backup, replication or general migration
-  guarantee. Synchronous flush/process-crash tests do not prove every device's
-  physical power-loss behavior.
+- Use the published binary’s `--capabilities` report for its compiled profile
+  and runtime budgets. PostgreSQL catalog, dialect and operational gaps remain
+  tracked in the compatibility inventory.
+- PostgreSQL accepts loopback TCP with optional TLS and SCRAM. The same-host
+  redirect configuration measured above uses plaintext and a dedicated cgroup.
+- Hosted PostgreSQL supports multiple read workers, bounded projection
+  streaming and opt-in checkpoint publication with WAL rotation. General
+  migration, replication and power-loss qualification remain open.
 - Six hosted x86_64/AArch64 Linux/macOS/Windows targets have TCP/WAL/SCRAM.
   Native SB0X/SB0K targets use trusted memory-only process-channel/UART transport;
   no hosted TCP, durable files or SCRAM is claimed for them.
@@ -83,8 +73,8 @@ into individual review items, implementation tasks and closing evidence.
   window functions, broader COPY/dialect behavior and real application/tool compatibility.
 - Compact page/value storage, streamed results, resumable execution, additional
   isolation/lock modes and scalable worker scheduling. Fixed profiles remain a limit.
-- TLS/channel binding, roles/authorization, authenticated MySQL/TDS listeners.
-- Checkpoints/WAL compaction, online backup, upgrade/migration policy, monitoring,
+- Broader TLS/channel binding and authorization qualification, plus authenticated MySQL/TDS listeners.
+- Checkpoint/WAL coverage, online backup, upgrade/migration policy, monitoring,
   complete lifecycle cancellation and documented recovery under full storage failures.
 - Matched efficiency evidence on equivalent semantics, operating systems and
   storage; complete supported-platform CI and real hardware power-loss testing.
@@ -103,8 +93,9 @@ New records contain versioned typed changes, not SQL or native struct images.
 Legacy SQL records use only the frozen alpha grammar. Older alpha binaries cannot
 read kind 3; a general release upgrade/downgrade matrix is still missing.
 Restore needs compatible format/schema semantics and enough
-capacity for historical peak states and transactions. The WAL is never truncated
-for compaction in this version. A whole-WAL offline backup preserves its history.
+capacity for historical peak states and transactions. Standalone WAL mode and
+live checkpoint generations have distinct recovery procedures. See
+[Operations](../OPERATIONS.md#live-checkpoint-generations) for rotation and restore.
 
 Process-kill and injected short-write/sync-failure tests are distinct from physical
 power-loss testing. OS flush guarantees also depend on the filesystem and device.

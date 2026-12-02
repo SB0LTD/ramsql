@@ -1,0 +1,52 @@
+name: Rotating qualification
+
+on:
+  schedule:
+    - cron: '13 1 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      native_os: ${{ steps.lane.outputs.native_os }}
+      reference: ${{ steps.lane.outputs.reference }}
+      mode: ${{ steps.lane.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select the next lane in the shuffled cycle
+        id: lane
+        run: |
+          lane=$(python3 tools/ci_sample.py --run-number "$GITHUB_RUN_NUMBER" \
+            native/ubuntu-latest native/ubuntu-24.04-arm native/macos-latest native/windows-latest \
+            postgres/16/memory postgres/16/durable-scram postgres/18/memory postgres/18/durable-scram)
+          echo "Scheduled lane: $lane" >> "$GITHUB_STEP_SUMMARY"
+          IFS=/ read -r family target mode <<< "$lane"
+          case "$family" in
+            native) echo "native_os=$target" >> "$GITHUB_OUTPUT" ;;
+            postgres)
+              echo "reference=$target" >> "$GITHUB_OUTPUT"
+              echo "mode=$mode" >> "$GITHUB_OUTPUT"
+              ;;
+            *) exit 1 ;;
+          esac
+
+  native:
+    needs: select
+    if: needs.select.outputs.native_os != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+      native_os: ${{ needs.select.outputs.native_os }}
+      skip_differential: true
+
+  postgres:
+    needs: select
+    if: needs.select.outputs.reference != ''
+    uses: ./.github/workflows/postgres.yml
+    with:
+      reference: ${{ needs.select.outputs.reference }}
+      mode: ${{ needs.select.outputs.mode }}

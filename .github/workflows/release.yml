@@ -5,11 +5,7 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main, master]
-    paths:
-      - '.github/workflows/**'
-      - 'tools/**'
-      - 'src/**'
-      - 'build.sig*'
+    types: [labeled]
   workflow_dispatch:
     inputs:
       tag:
@@ -21,6 +17,10 @@ on:
         required: true
         default: false
         type: boolean
+      release_title:
+        description: Optional display title for a versioned release
+        type: string
+        required: false
       optimize:
         description: 'Hosted binary build mode. ReleaseFast (default) is the production build; ReleaseSafe is an opt-in build that keeps runtime safety checks (bounds, overflow, unreachable) at about 20-34% engine and 6-21% end-to-end throughput cost'
         required: false
@@ -39,6 +39,7 @@ concurrency:
 
 jobs:
   metadata:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-qualification'
     name: Validate version, matrix and release policy
     runs-on: ubuntu-latest
     outputs:
@@ -99,13 +100,13 @@ jobs:
         if: steps.publication.outputs.prerelease != 'true'
         run: python tools/release_gate.py
 
-  # Reuse the same native contract, independent client, authentication and crash
-  # tests that gate main. The caller and reusable workflow use the same SHA.
+  # Run the complete native source suite on the same SHA as the release build.
   native-tests:
     name: Native operating system validation
     needs: metadata
     uses: ./.github/workflows/ci.yml
     with:
+      full: true
       skip_differential: true
 
   postgres-qualification:
@@ -629,6 +630,7 @@ jobs:
       SOURCE_REVISION: ${{ needs.metadata.outputs.revision }}
       IS_PRERELEASE: ${{ needs.metadata.outputs.prerelease }}
       IS_CANDIDATE: ${{ needs.metadata.outputs.candidate }}
+      REQUESTED_RELEASE_TITLE: ${{ inputs.release_title }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -663,13 +665,16 @@ jobs:
           fi
           args=()
           notes=compatibility/RELEASE.md
+          title="RAMSQL $RELEASE_TAG"
           if [[ "$IS_PRERELEASE" == "true" ]]; then args+=(--prerelease --latest=false); fi
           if [[ "$IS_CANDIDATE" == "true" ]]; then
             notes="$RUNNER_TEMP/candidate-notes.md"
             printf 'Qualified CI candidate. Source: `%s`.\n\nMatrix and evidence: https://github.com/%s/actions/runs/%s\n\nArtifact versions retain the source version; the unique release tag identifies this run. This prerelease does not replace the normal release or claim production readiness.\n\n' \
               "$SOURCE_REVISION" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > "$notes"
             cat compatibility/RELEASE.md >> "$notes"
+          elif [[ -n "$REQUESTED_RELEASE_TITLE" ]]; then
+            title="$REQUESTED_RELEASE_TITLE"
           fi
           gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-            --target "$SOURCE_REVISION" --verify-tag --title "RAMSQL $RELEASE_TAG" \
+            --target "$SOURCE_REVISION" --verify-tag --title "$title" \
             --notes-file "$notes" "${args[@]}"

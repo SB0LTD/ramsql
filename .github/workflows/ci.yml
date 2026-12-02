@@ -13,6 +13,14 @@ on:
         default: false
   workflow_call:
     inputs:
+      full:
+        description: Run full native checks even when called from a PR or push
+        type: boolean
+        default: true
+      native_os:
+        description: Optional single hosted runner for the full native suite
+        type: string
+        default: ''
       skip_differential:
         type: boolean
         default: false
@@ -20,9 +28,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: >-
+    ramsql-source-${{ inputs.full != true && (github.event_name == 'pull_request' || github.event_name == 'push')
+    && github.ref || github.run_id }}
+  cancel-in-progress: ${{ inputs.full != true && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+
+env:
+  QUICK: ${{ inputs.full != true && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+
 jobs:
   postgres:
-    if: inputs.skip_differential != true || inputs.stock_tooling_only == true
+    if: (inputs.full == true || github.event_name == 'workflow_dispatch') && (inputs.skip_differential != true || inputs.stock_tooling_only == true)
     uses: ./.github/workflows/postgres.yml
     with:
       stock_tooling_only: ${{ inputs.stock_tooling_only == true }}
@@ -35,19 +52,14 @@ jobs:
     # durability checks but hit 75 minutes compiling the remaining tools
     # (46465790931). Those contracts alone took 57 minutes; keep all checks and
     # leave bounded headroom for the tool and wide-profile builds on cold hosts.
-    timeout-minutes: ${{ matrix.timeout_minutes }}
+    timeout-minutes: ${{ (inputs.full == true || github.event_name == 'workflow_dispatch') && 105 || 25 }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            timeout_minutes: 105
-          - os: ubuntu-24.04-arm
-            timeout_minutes: 105
-          - os: macos-latest
-            timeout_minutes: 105
-          - os: windows-latest
-            timeout_minutes: 105
+        os: >-
+          ${{ fromJSON(inputs.native_os && format('["{0}"]', inputs.native_os) ||
+          ((inputs.full == true || github.event_name == 'workflow_dispatch') &&
+          '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]' || '["ubuntu-latest"]')) }}
     defaults:
       run:
         shell: pwsh
@@ -96,6 +108,8 @@ jobs:
 
       - name: Test release matrix and deterministic packaging
         run: |
+          python tools/test_ci_sample.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/test_release.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/test_prepare_sig_runtime.py
@@ -115,6 +129,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test allocator-free database and library
+        if: env.QUICK != 'true'
         run: |
           # The contracts build without debug information. Each one is a
           # separate ReleaseSafe compile of whole SQL engine instances (one
@@ -143,6 +158,7 @@ jobs:
         run: python tools/test_server.py
 
       - name: Test PostgreSQL idle transaction expiry and lock release
+        if: env.QUICK != 'true'
         run: |
           $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
           [int[]]$workers = @(1, 4)
@@ -160,7 +176,21 @@ jobs:
       - name: Test SCRAM authentication with independent clients
         run: python tools/test_auth.py
 
+      - name: Test shared-store writes and durable restart
+        if: env.QUICK == 'true'
+        run: python tools/test_workers.py --smoke
+
+      - name: Run one sampled read-path regression suite
+        if: env.QUICK == 'true'
+        run: |
+          $suite = python tools/ci_sample.py --key "$env:GITHUB_SHA" test_lazy_blocks.py test_statement_reuse.py test_pk_path.py test_response_path.py test_abandoned.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "Sampled suite: $suite" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          python "tools/$suite"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Test retained read plans, lazy transactions and abandoned peers
+        if: env.QUICK != 'true'
         run: |
           foreach ($script in @('test_lazy_blocks.py', 'test_statement_reuse.py', 'test_pk_path.py', 'test_response_path.py', 'test_abandoned.py')) {
             python "tools/$script"
@@ -168,6 +198,7 @@ jobs:
           }
 
       - name: Test bounded PostgreSQL results, snapshots and stalled readers
+        if: env.QUICK != 'true'
         run: |
           $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
           [int[]]$workers = @(1, 4)
@@ -175,14 +206,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload bounded PostgreSQL result qualification
-        if: always()
+        if: always() && env.QUICK != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: result-streaming-${{ matrix.os }}
           path: sig-out/result-streaming.json
 
       - name: Test PostgreSQL TLS with stock clients and multiple workers
-        if: runner.os == 'Linux'
+        if: env.QUICK != 'true' && runner.os == 'Linux'
         shell: bash
         run: |
           if ! command -v psql >/dev/null; then
@@ -195,24 +226,28 @@ jobs:
           done
 
       - name: Upload PostgreSQL TLS qualification reports
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && env.QUICK != 'true' && runner.os == 'Linux' }}
         uses: actions/upload-artifact@v4
         with:
           name: postgres-tls-${{ matrix.os }}
           path: ${{ runner.temp }}/ramsql-tls-*.json
 
       - name: Test packaged credential onboarding with libpq
+        if: env.QUICK != 'true'
         run: python tools/test_beta.py
 
       - name: Require reviewer runtime capacity, join, loading and admission regressions
+        if: env.QUICK != 'true'
         run: python tools/test_reviewer_runtime.py
 
       - name: Require native worker shared-store and protocol safety
+        if: env.QUICK != 'true'
         run: python tools/test_workers.py
 
       # Debug frames are several times larger than optimized ones; a Debug
       # reactor once overflowed its 4 MiB stack on the first query.
       - name: Require native workers to serve queries in a Debug build
+        if: env.QUICK != 'true'
         run: |
           $arguments = @('build', '-j2', '--prefix', '.sig-cache/debug-workers')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
@@ -223,12 +258,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Require bounded three-table aggregates over real SQL-loaded data
+        if: env.QUICK != 'true'
         run: python tools/test_streamed_joins.py
 
       - name: Test durable commits, process crashes, corruption and offline restore
+        if: env.QUICK != 'true'
         run: python tools/test_persistence.py
 
       - name: Kill RAMSQL at checkpoint publication and WAL handoff boundaries
+        if: env.QUICK != 'true'
         run: |
           $suffix = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
           $arguments = @('--fixture', "sig-out/bin/contract-checkpoint-startup$suffix", '--concurrent')
@@ -236,12 +274,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test durable PostgreSQL database routing, isolation and restart
+        if: env.QUICK != 'true'
         run: python tools/test_database_cluster.py
 
       - name: Require larger runtime storage, durable reopen and restore
+        if: env.QUICK != 'true'
         run: python tools/test_capacity.py
 
       - name: Build and run native performance smoke benchmark
+        if: env.QUICK != 'true'
         run: |
           $arguments = @('build', 'benchmark', '-Doptimize=ReleaseFast', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
@@ -249,6 +290,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate production trace replay and corrupt input rejection
+        if: env.QUICK != 'true'
         run: |
           $arguments = @('build', 'ramsql-production-bench', '-Doptimize=ReleaseSafe', '-Dwork-rows=2048', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
@@ -259,6 +301,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate native read-phase profiler correctness
+        if: env.QUICK != 'true'
         run: |
           $arguments = @('build', 'profile-reads', '-Doptimize=ReleaseFast', '-j2')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
@@ -266,6 +309,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Require configurable columns, returned rows and text through libpq
+        if: env.QUICK != 'true'
         run: |
           $arguments = @('build', '-Doptimize=ReleaseSafe', '-Dcolumns=16', '-Dresult-rows=1024', '-Dwork-rows=1024', '-Drows=1024', '-Dtext-bytes=256', '-Dclients=4', '-Dtables=4', '-j2', '--prefix', '.sig-cache/beta-wide')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }

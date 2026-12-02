@@ -6,6 +6,24 @@ later binary.
 
 ## Unreleased
 
+## 0.4.0-supremacy.1 — Supremacy
+
+- Add the Linux receive-CPU reactor policy for eligible plaintext PostgreSQL
+  sessions. Prepared statements and backend identity survive an ownership
+  change. The optional ZPM loopback probe provides scoped same-host TCP
+  redirection.
+- Qualify both original eight-client primary-key lookup cases on the published
+  beta.3 predecessor with scoped duplex redirection and the read cache off.
+  RAMSQL reached 2.64× and 2.93× the fastest reference at 100,000 and
+  1,000,000 rows. [dbMeter evidence](https://github.com/benor1470/dbMeter/actions/runs/46919210144).
+- Use the pinned Sig 0.6.7 SDK. Routine changes run focused native checks and
+  sample one additional suite. Full hosted and SB0 release qualification
+  remains required to publish the versioned prerelease.
+
+### Earlier development entries
+
+These entries retain the context and evidence available when each change landed.
+
 - Reuse checked PostgreSQL statement-slot hints and write fixed-width response
   fields directly into their reserved buffer space in ZPM. Detached reads use
   the common idle timer update. Measure the impact with the original dbMeter

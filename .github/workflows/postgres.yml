@@ -14,6 +14,14 @@ on:
         description: Build and exercise only the stock dump and restore boundary
         type: boolean
         default: false
+      reference:
+        description: Optional single PostgreSQL major for scheduled qualification
+        type: string
+        default: ''
+      mode:
+        description: Optional single memory or durable-scram lane
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -26,8 +34,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        reference: ['16', '18']
-        mode: ${{ fromJSON(inputs.stock_tooling_only && '["stock-tooling"]' || '["memory","durable-scram"]') }}
+        reference: ${{ fromJSON(inputs.reference && format('["{0}"]', inputs.reference) || '["16","18"]') }}
+        mode: >-
+          ${{ fromJSON(inputs.stock_tooling_only && '["stock-tooling"]' ||
+          (inputs.mode && format('["{0}"]', inputs.mode) || '["memory","durable-scram"]')) }}
     env:
       SOURCE_REVISION: ${{ inputs.revision || github.sha }}
       TZ: UTC
