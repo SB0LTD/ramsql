@@ -985,6 +985,32 @@ def test_integral_version_banks(binary):
             second.ok("SELECT COUNT(*) FROM labels", [["2"]])
 
 
+def test_mixed_version_banks(binary):
+    inspected = subprocess.run([str(binary), "--capabilities"], check=True, capture_output=True, timeout=15)
+    caps = json.loads(inspected.stdout)
+    slots = caps["tables"]
+    text_bytes = caps["text_bytes"]
+    words = (1 + 3 * 4 + 8 + text_bytes + 7) // 8
+    options = (
+        "--mixed-version-banks", "--table-integral-words", ",".join([str(words)] + ["0"] * (slots - 1)),
+        "--table-rows", ",".join(["4"] * slots), "--table-versions", ",".join(["8"] * slots),
+        "--value-heap-bytes", str(max(65536, text_bytes * 4)),
+        "--value-scratch-bytes", str(max(8192, text_bytes * 2)),
+        "--max-value-bytes", str(text_bytes + 128),
+    )
+    planned = subprocess.run([str(binary), "--capabilities", *options], check=True, capture_output=True, timeout=15)
+    check(json.loads(planned.stdout)["mixed_version_banks"], "mixed bank plan was not selected")
+    body = "x" * (text_bytes + 17)
+    with Server(binary, extra_arguments=options) as server, connection(server) as pg:
+        pg.ok("CREATE TABLE mixed (id INT PRIMARY KEY, grp INT, value INT, body TEXT)")
+        pg.ok(f"INSERT INTO mixed VALUES (1,10,20,'{body}'), (2,NULL,21,NULL)")
+        pg.ok("SELECT body,grp FROM mixed ORDER BY id", [[body, "10"], [None, None]])
+        pg.ok("BEGIN", status=b"T")
+        pg.ok("UPDATE mixed SET body='changed' WHERE id=1", status=b"T")
+        pg.ok("ROLLBACK")
+        pg.ok("SELECT body FROM mixed WHERE id=1", [[body]])
+
+
 def startup_key(messages):
     keys = [struct.unpack("!II", body) for tag, body in messages if tag == b"K"]
     check(len(keys) == 1, "missing BackendKeyData")
@@ -1243,6 +1269,7 @@ def main():
         cases += 1
     if args.integral_version_banks:
         test_integral_version_banks(binary)
+        test_mixed_version_banks(binary)
         cases += 1
     test_out_of_line_values(binary)
     cases += 1

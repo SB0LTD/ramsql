@@ -368,7 +368,9 @@ secondary listeners and prepared transactions have separate admission limits.
 
 Hosted release binaries include integral bank support. For a source build, use
 `-Dintegral-version-banks=true`. Set each typed slot's word width with
-`--table-integral-words`. Add `--typed-bank-memory-profile` to omit the
+`--table-integral-words`. The experimental `--mixed-version-banks` option
+allows common scalar types and variable-length values such as TEXT and BYTEA
+in a compact typed row. Add `--typed-bank-memory-profile` to omit the
 committed column projection and secondary hash regions from those typed slots.
 Queries use exact committed summaries or ordinary MVCC execution. Materialized
 joins, sorts and other general execution can exhaust the supplied workspace.
