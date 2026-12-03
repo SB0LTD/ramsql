@@ -243,6 +243,13 @@ connections follow the CPU receiving their TCP traffic while retaining their
 backend identity and prepared statements. An incompatible CPU mask is rejected
 at startup.
 
+The experimental `--direct-key-delivery` option serves complete plaintext
+PostgreSQL autocommit exchanges for an already-bound primary-key lookup
+directly from the receive turn. The current role, table identity and
+committed snapshot still validate the plan under the database read grant.
+The lane supports direct integer, boolean and inline text projections.
+Other requests use the normal PostgreSQL dispatcher.
+
 The optional [ZPM loopback probe](https://github.com/SB0LTD/zpm#linux-loopback-socket-redirection)
 adds scoped Linux socket redirection for same-host plaintext PostgreSQL. Run the
 RamSQL listener and clients inside the same dedicated cgroup v2 and attach the

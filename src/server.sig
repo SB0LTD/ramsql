@@ -76,6 +76,7 @@ pub const Options = struct {
     reactor_stats: bool = false,
     /// Linux placement within an existing one-CPU-per-worker mask.
     reactor_cpu_locality: bool = false,
+    direct_key_delivery: bool = false,
     /// Linux: back large fully charged regions (the store) with transparent
     /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
     huge_pages: bool = true,
@@ -1145,6 +1146,24 @@ const Client = struct {
         return true;
     }
 
+    fn dispatchReadyKey(self: *Client) !bool {
+        if (comptime !@hasDecl(PG, "handleReadyKeyExchange")) return false;
+        if (self.protocol != .postgres) return false;
+        const input = self.input[self.input_start..][0..self.input_len];
+        const exchange = self.session.postgres.detachedKeyExchange(input) orelse return false;
+        if (exchange.consumed != input.len) return false;
+        const reader = self.reader orelse return false;
+        if (!data_gate.tryLockRead(reader.slot)) return false;
+        defer data_gate.unlockRead(reader.slot);
+        const reply = (try self.session.postgres.handleReadyKeyExchange(&self.connection, exchange, self.output)) orelse return false;
+        if (reply.consumed != self.input_len or reply.written > self.output.len) return error.InvalidReply;
+        self.consume(reply.consumed);
+        self.output_len = reply.written;
+        self.idle_transaction_deadline = null;
+        self.idle_transaction_after_flush_ms = 0;
+        return true;
+    }
+
     fn noteProtocolProgress(self: *Client, reply: anytype) void {
         if (self.protocol != .postgres or (reply.consumed == 0 and reply.written == 0 and !reply.blocked)) return;
         // Detached metadata/reads enter the same command cycle as the regular
@@ -1291,13 +1310,18 @@ const Client = struct {
             return;
         const owner = self.reader;
         if (owner) |reader| execution_activity.enter(reader.slot);
-        const dispatched = self.dispatchRead(true);
+        const dispatched = self.dispatchReadyOrDetached();
         if (owner) |reader| execution_activity.leave(reader.slot);
         if (try dispatched) {
             reactor_stats.fast += 1;
             if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
             try self.flush();
         }
+    }
+
+    fn dispatchReadyOrDetached(self: *Client) !bool {
+        if (cluster_options.direct_key_delivery and try self.dispatchReadyKey()) return true;
+        return self.dispatchRead(true);
     }
 
     /// Dispatches at most 32 buffered packets, then flushes. Returns true
