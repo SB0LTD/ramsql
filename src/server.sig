@@ -1019,7 +1019,8 @@ const Client = struct {
     }
 
     fn dispatchRead(self:*Client, prepared_only: bool) !bool {
-        if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
+        if ((!parallel and !inline_postgres) or self.protocol != .postgres or
+            !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
         const input=self.input[self.input_start..][0..self.input_len];
         // Autocommit or a lazy block (its fused read takes the block's
@@ -1029,6 +1030,9 @@ const Client = struct {
             session.detachedKeyExchange(input)
         else
             null;
+        // The inline reactor replaces the socket loop, while ordinary
+        // statements still use its established serialized SQL semantics.
+        if (inline_postgres and (key_exchange == null or self.connection.transactionStatus() != 'I')) return false;
         if (prepared_only) {
             const exchange = key_exchange orelse return false;
             // A single complete exchange can reply immediately. Leave batches
@@ -1123,11 +1127,26 @@ const Client = struct {
         self.connection.read_context=context;self.connection.running_statement=true;
         defer {self.connection.read_context=null;self.connection.running_statement=false;self.read_deadline=null;}
         const output=self.output[self.output_len..];
-        const fused_reply = if (key_exchange) |exchange|
+        var fused_reply = if (key_exchange) |exchange|
             try session.handleDetachedKeyExchange(&self.connection, exchange, output)
         else
             null;
-        if (prepared_only and fused_reply == null) return false;
+        if (inline_postgres and !prepared_only and fused_reply == null) {
+            const exchange = key_exchange orelse return false;
+            // The serialized Bind path does not populate detached plans.
+            // Train this cache only after the fused lookup reports a miss.
+            // A failed bind of a PK plan leaves the whole exchange to SQL.
+            const parameter: sql.DataType = switch (exchange.key.oid) {
+                20 => .integer,
+                21 => .smallint,
+                23 => .integer32,
+                else => return false,
+            };
+            if (!(context.preparePrimaryKey(&store.database, exchange.key.source, snapshot, parameter) catch false))
+                return false;
+            fused_reply = try session.handleDetachedKeyExchange(&self.connection, exchange, output);
+        }
+        if ((prepared_only or inline_postgres) and fused_reply == null) return false;
         const reply = if (fused_reply) |completed| completed else if (prepared_primary_key)
             try session.handleDetachedExecuteSync(&self.connection, input, output)
         else if (candidate == .describe and comptime @hasDecl(PG, "handleDetachedDescribeExecuteSync"))
@@ -1590,6 +1609,7 @@ var selected_max_value_bytes: usize = 0;
 var selected_work_rows:usize=profile.work_rows;
 var selected_read_refs:usize=0;
 var parallel = false;
+var inline_postgres = false;
 /// Statements being dispatched now, on any reactor. Scan lanes are granted
 /// only while these plus busy helpers leave CPUs of the worker budget idle.
 var execution_activity: threads.WorkerActivity(max_reactors) = .{};
@@ -1650,6 +1670,7 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
     next_reader_yield = now + reader_yield_interval_ns;
     _ = data_gate.yieldWrite();
 }
+
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
 var memory_slots:[capacity*3+max_reactors*3+4]resource_budget.Slot=undefined;
@@ -2155,7 +2176,8 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     const owner = if (parallel) slot % reactor_count else 0;
     client.reactor_owner.store(@intCast(owner), .monotonic);
     client.locality_preference = max_reactors;
-    client.reader=if(parallel) &reactors[owner].reader else null;client.read_deadline=null;
+    client.reader = if (parallel or inline_postgres) &reactors[owner].reader else null;
+    client.read_deadline = null;
     client.idle_transaction_deadline = null;
     client.idle_transaction_after_flush_ms = 0;
     client.output = &.{};
@@ -2238,7 +2260,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
 fn publishClient(client: *Client) void {
     if (client.protocol == .postgres) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
     client.state.store(2, .release);
-    if (parallel) reactors[client.reactor_owner.load(.acquire)].signal.notify();
+    if (parallel or inline_postgres) reactors[client.reactor_owner.load(.acquire)].signal.notify();
 }
 
 // Perform only transport negotiation and inspect the first untyped PG frame.
@@ -2284,6 +2306,11 @@ fn validateWorkers(options: Options) !void {
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
     if (options.reactor_cpu_locality and (!locality_available or options.workers < 2 or options.tls_certificate_file != null))
         return error.ReactorLocalityUnsupported;
+}
+
+fn inlinePostgres(options: Options) bool {
+    return options.workers == 1 and options.protocol == .postgres and options.mysql_port == null and
+        options.mssql_port == null and options.tls_certificate_file == null and !options.database_cluster;
 }
 
 fn validateClientLimit(options: Options) !void {
@@ -2363,6 +2390,8 @@ const Reactor = struct {
     set_epoch: u32 = 0,
     set_built: i64 = 0,
     settled: bool = false,
+    inline_listener: tcp.Socket = tcp.invalid_socket,
+    inline_clients: usize = 0,
 
     const min_spin_window_ns: i64 = 8000;
     /// Upper bound between full passes (timers, cancels, notifications,
@@ -2383,9 +2412,15 @@ const Reactor = struct {
     /// which bounds admission, cancellation and timer latency as before.
     /// Requests, ordering and results are unchanged: a probe is the same
     /// readiness test with a zero timeout, or the receive itself.
-    fn wait(self: *Reactor, owners: []const usize, sockets: []const tcp.Socket, readable: []bool, writable: []bool, timeout_ms: u32) !void {
+    fn wait(self: *Reactor, comptime local_admission: bool, owners: []const usize, sockets: []const tcp.Socket, readable: []bool, writable: []bool, timeout_ms: u32) !void {
         self.received = false;
         const start = sig.os.clockMonotonicNs();
+        if (local_admission) {
+            const listener = if (overflowRoom(start)) self.inline_listener else tcp.invalid_socket;
+            if (try waitServer(listener, sockets, readable, writable, timeout_ms))
+                self.set_built = start - full_pass_interval_ns;
+            return;
+        }
         if (timeout_ms != 0 and self.spin_window_ns != 0 and start - self.last_io < self.spin_window_ns) {
             const until = @min(self.last_io + self.spin_window_ns, start + @as(i64, timeout_ms) * 1000000);
             // One plaintext socket that only reads: its receive attempt is
@@ -2445,14 +2480,14 @@ const Reactor = struct {
 
     fn entry(context: ?*anyopaque) void {
         const self: *Reactor = @ptrCast(@alignCast(context.?));
-        self.run() catch {
+        self.run(false) catch {
             reactor_failed.store(true, .release);
             reactor_stop.store(true, .release);
             for (&reactors) |*reactor| reactor.signal.notify();
         };
     }
 
-    fn run(self: *Reactor) !void {
+    fn run(self: *Reactor, comptime local_admission: bool) !void {
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
         const first_slot = if (self.locality_enabled) 0 else self.index;
@@ -2483,6 +2518,10 @@ const Reactor = struct {
                 @memcpy(owners[0..active], self.set_owners[0..active]);
                 poll_timeout_ms = self.set_timeout_ms;
             } else {
+                if (local_admission) {
+                    try acceptConnections(self.inline_listener, .postgres, self.inline_clients, capacity, null);
+                    pollOverflowCancels(now);
+                }
                 // Shared store state, timers and cancellation are read only while
                 // holding the same mutex used for execution and disconnection.
                 var woken: [capacity]usize = undefined;
@@ -2547,7 +2586,16 @@ const Reactor = struct {
                     owners[active] = slot;
                     active += 1;
                 }
-                if (active == 0) { self.settled = false; reportReactorStats(self.index, &self.reader); self.reader.close();self.signal.wait(epoch, 100); continue; }
+                if (active == 0) {
+                    self.settled = false;
+                    reportReactorStats(self.index, &self.reader);
+                    self.reader.close();
+                    if (local_admission) {
+                        const listener = if (overflowRoom(now)) self.inline_listener else tcp.invalid_socket;
+                        _ = try waitServer(listener, &.{}, &.{}, &.{}, overflowTimeout(now, 100));
+                    } else self.signal.wait(epoch, 100);
+                    continue;
+                }
                 self.reader.releaseIdleValues(activityClock());
                 @memcpy(self.set_sockets[0..active], sockets[0..active]);
                 @memcpy(self.set_readable[0..active], readable[0..active]);
@@ -2560,7 +2608,7 @@ const Reactor = struct {
             }
             // Finite poll bounds new admission, cancellation and shutdown
             // latency without introducing a second socket wakeup protocol.
-            try self.wait(owners[0..active], sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
+            try self.wait(local_admission, owners[0..active], sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
             // A reactor owns these slots through the wait. Newly admitted
             // clients have no readiness result until the next iteration.
             pass_clock = sig.os.clockMonotonicNs();
@@ -2593,6 +2641,17 @@ const Reactor = struct {
         return (state == 2 or state == 3) and client.reactor_owner.load(.acquire) == self.index;
     }
 };
+
+fn runInline(options: Options, listener: tcp.Socket) !void {
+    reactor_count = 1;
+    reactor_stats_enabled = options.reactor_stats;
+    reactor_stop.store(false, .release);
+    data_gate = .init(1);
+    execution_activity = .init(1);
+    const reactor = &reactors[0];
+    reactor.* = .{ .inline_listener = listener, .inline_clients = options.max_clients, .idle_ms = options.idle_ms };
+    try reactor.run(true);
+}
 
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
     reactor_count = options.workers;
@@ -3528,12 +3587,13 @@ pub fn run(requested: Options) !void {
         if (try expandedClientCharge(options, &plan, startup) > observed.new_region_bytes) return error.BudgetExceeded;
     }
     if (comptime locality_available) if (options.reactor_cpu_locality) try placement.init(options.workers);
+    inline_postgres = inlinePostgres(options);
     parallel = options.workers > 1;
     cluster_options = options;
     defer clearAuthentication();
     selected_work_rows=options.work_rows;selected_read_refs=plan.refs;
     var worker_grant:?resource_budget.Token=null;
-    if(parallel) worker_grant=try memory_ledger.acquire(threadBytes(options.workers));
+    if(options.workers > 1) worker_grant=try memory_ledger.acquire(threadBytes(options.workers));
     defer if(worker_grant) |grant| memory_ledger.release(grant) catch @panic("lost worker stack grant");
     var client_memory:owned_pages.Region=.{};
     try client_memory.reserve(&memory_ledger,options.max_clients * @sizeOf(Client));
@@ -3586,7 +3646,7 @@ pub fn run(requested: Options) !void {
     if (options.database_cluster) try openCluster() else if (!options.memory) try openData(options);
     // Writers share one gate only with several reactors: there, durable
     // commits flush outside it in batches (group commit).
-    if (parallel and !options.database_cluster and !options.memory) persistence.enableGroupCommit();
+    if (options.workers > 1 and !options.database_cluster and !options.memory) persistence.enableGroupCommit();
     if (catalog_credentials) |*credentials| {
         for (credentials.verifiers) |*entry| {
             if (store.database.authenticatedRole(entry.identity()) == null) return error.AuthenticationFailed;
@@ -3637,6 +3697,7 @@ pub fn run(requested: Options) !void {
     defer for (clients) |*client| if (client.socket != tcp.invalid_socket) {
         client.close();
     };
+    if (inline_postgres) return runInline(options, listeners[0]);
     if (parallel) return runParallel(options, listeners[0..count], protocols[0..count]);
     // Probe once at startup, then accept only after readiness. Queues that
     // exceed the bounded accept batch stay readable on the next poll. The

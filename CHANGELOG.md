@@ -6,6 +6,12 @@ later binary.
 
 ## Unreleased
 
+## 0.4.2
+
+- Use the fused read path for cached autocommit primary-key lookups when one
+  PostgreSQL worker owns both admission and execution. Ordinary statements
+  use the existing serialized execution path and listener cancellation.
+
 ## 0.4.1
 
 - Use existing committed group totals for eligible filtered `COUNT`, integer

@@ -857,7 +857,8 @@ def test_statement_endings(binary):
     with 57014 "canceling statement due to statement timeout" and a
     CancelRequest with 57014 "canceling statement due to user request", as
     PostgreSQL words them. The read lane used to answer a timeout with the
-    cancel request's text. With one worker every lane is the exclusive one.
+    cancel request's text. Standalone PostgreSQL uses the prepared-read
+    reactor with one worker as well as with several.
     """
     slow = SLOW_CONTROL_QUERY
     told = {"timeout": "canceling statement due to statement timeout", "cancel": "canceling statement due to user request"}
