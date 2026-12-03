@@ -108,10 +108,10 @@ def parallel_read_and_writer_gate(binary,extended=False):
             for pg in clients:pg.close()
 
 
-def concurrent_prepared_reads(binary):
+def concurrent_prepared_reads(binary, transport=()):
     """Named statements with changing typed parameters and binary results."""
     import psycopg
-    with Server(binary,max_clients=16,extra_arguments=('--workers','4')) as server:
+    with Server(binary,max_clients=16,extra_arguments=('--workers','4',*transport)) as server:
         with psycopg.connect(host='127.0.0.1',port=server.port,user='postgres',dbname='ramsql',autocommit=True) as seed:
             seed.execute('CREATE TABLE prepared_reads(id INT PRIMARY KEY,g INT NOT NULL,value INT NOT NULL,label TEXT)')
             for start in range(0,512,64):
@@ -197,7 +197,7 @@ def worker_scratch_reuse(binary):
             for pg in clients:pg.close()
 
 
-def reactor_cpu_handoffs(binary):
+def reactor_cpu_handoffs(binary, transport=()):
     """Drive one prepared session from several receive CPUs without reconnecting."""
     if sys.platform != 'linux':
         return 0
@@ -217,7 +217,7 @@ def reactor_cpu_handoffs(binary):
             ticks[next(iter(mask))] += int(fields[11]) + int(fields[12])
         return ticks
 
-    arguments = ('--workers', str(len(cpus)), '--reactor-cpu-locality', '--reactor-stats')
+    arguments = ('--workers', str(len(cpus)), '--reactor-cpu-locality', '--reactor-stats', *transport)
     os.sched_setaffinity(0, cpus)
     try:
         with Server(binary, max_clients=12, extra_arguments=arguments) as server:
@@ -258,10 +258,19 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=ROOT/'sig-out/bin'/('ramsql.exe' if os.name=='nt' else 'ramsql'))
     parser.add_argument('--smoke',action='store_true',help='shared counter, durable restart and concurrent joins only (for Debug builds)')
+    parser.add_argument('--posted-receives',action='store_true',help='exercise prepared sockets and CPU handoffs on Linux receive rings')
     args=parser.parse_args();binary=args.binary.resolve(strict=True)
     import psycopg
     capabilities=json.loads(subprocess.check_output([str(binary),'--capabilities']))
     if sys.platform!='darwin':assert capabilities['libc_linked'] is False,'Windows/Linux runtime must not link allocator-backed CRT/pthreads'
+    if args.posted_receives:
+        assert sys.platform == 'linux'
+        transport = ('--tcp-receive-completion',)
+        concurrent_prepared_reads(binary, transport)
+        handoffs = reactor_cpu_handoffs(binary, transport)
+        assert handoffs > 0
+        print(json.dumps(dict(suite='posted-receives', passed=True, named_prepared_binary_queries=640, reactor_cpu_handoffs=handoffs)))
+        return
     # macOS links libc and starts its workers with pthreads (ZPM worker_thread).
     assert capabilities['native_workers_available'],'every release binary must provide native workers'
     parallel_caps=json.loads(subprocess.check_output([str(binary),'--capabilities','--workers','4']))

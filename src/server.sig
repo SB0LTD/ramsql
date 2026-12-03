@@ -22,6 +22,7 @@ const entropy = @import("entropy");
 const Persistence = @import("persistence.sig").Persistence(Raw, Store);
 const sql = @import("sql");
 const tcp = @import("tcp_server");
+const linux_reads_available = @import("builtin").os.tag == .linux and @hasDecl(tcp, "linux_receive_ring");
 const pg = @import("postgres");
 const mysql = @import("mysql");
 const tds = @import("tds");
@@ -71,6 +72,9 @@ pub const Options = struct {
     /// Upper bound of a reactor's spin-before-sleep window in microseconds
     /// (Reactor.wait); zero always blocks in the socket wait.
     reactor_spin_us: u32 = default_reactor_spin_us,
+    /// Experimental plaintext TCP completions for native parallel reactors.
+    tcp_receive_completion: bool = false,
+    tcp_receive_cooperative: bool = false,
     /// Print each reactor's socket/request counters (one JSON line on
     /// stderr) whenever it becomes idle (diagnostics and contracts).
     reactor_stats: bool = false,
@@ -590,9 +594,20 @@ const Reader=struct {
     }
 };
 
+const no_receive_buffer = std.math.maxInt(u16);
+const RingRead = if (linux_reads_available) struct {
+    owned: bool = false,
+    draining: bool = false,
+    ended: bool = false,
+    next_owner: ?usize = null,
+    head: u16 = no_receive_buffer,
+    tail: u16 = no_receive_buffer,
+} else void;
+
 const Client = struct {
     reactor_owner: std.atomic.Value(u32),
     locality_preference: usize,
+    ring_read: RingRead,
     // Only the acceptor initializes state 1. Only the assigned reactor owns
     // state 2. Publish 0 only after disconnect and all page releases finish.
     state: std.atomic.Value(u32) = .init(0),
@@ -715,6 +730,8 @@ const Client = struct {
     fn activeAfterService(self: *Client) bool {
         const state = self.state.load(.acquire);
         if (state != 3) return state == 2;
+        // Retire the receive and its queued buffers before slot reuse.
+        if (comptime linux_reads_available) if (self.ring_read.owned) return false;
         self.state.store(0, .release);
         // The acceptor may already be holding a replacement for this slot.
         // Keep every access to the retired Client before publishing state 0.
@@ -822,7 +839,7 @@ const Client = struct {
             }
         }
         if (!self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
-        if (!self.queuedSimpleQuery() and try self.dispatchRead(false)) return;
+        if (!self.queuedSimpleQuery() and try self.dispatchRead(false, null)) return;
         const flushes = lazy_flushes;
         lockStore();
         reactor_stats.exclusive += 1;
@@ -972,6 +989,7 @@ const Client = struct {
         const now = monotonicClock();
         if (now < self.peer_check_at) return false;
         self.peer_check_at = now + peer_check_interval_ns;
+        if (comptime linux_reads_available) if (self.ring_read.head != no_receive_buffer) return false;
         return tcp.peerClosed(self.socket) and !self.terminateQueued();
     }
 
@@ -1018,10 +1036,10 @@ const Client = struct {
         return true;
     }
 
-    fn dispatchRead(self:*Client, prepared_only: bool) !bool {
+    fn dispatchRead(self:*Client, comptime prepared_only: bool, borrowed: ?[]const u8) !bool {
         if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
-        const input=self.input[self.input_start..][0..self.input_len];
+        const input = borrowed orelse self.input[self.input_start..][0..self.input_len];
         // Autocommit or a lazy block (its fused read takes the block's
         // snapshot and records the table for ACCESS SHARE).
         const key_exchange = if (store.max_query_work == 0 and self.connection.settings.statement_timeout_ms == 0 and
@@ -1035,7 +1053,7 @@ const Client = struct {
             // to serve(), which can combine their replies in one socket write.
             if (exchange.consumed != input.len) return false;
         }
-        const candidate = if (key_exchange != null) PG.DetachedCandidate.metadata else
+        const candidate = if (prepared_only or key_exchange != null) PG.DetachedCandidate.metadata else
             session.detachedCandidate(input) orelse return false;
         const source:?[]const u8=switch(candidate){.metadata=>null,.describe,.execute=>|text|text};
         if(source) |text| {
@@ -1090,7 +1108,7 @@ const Client = struct {
         self.startPeerChecks();
         // The retained key projection contains only direct columns. Even a
         // cache miss here hands off an ordinary Bind, which evaluates no SQL.
-        const statement_us = if (key_exchange == null) wallClock() else null;
+        const statement_us = if (!prepared_only and key_exchange == null) wallClock() else null;
         context.session=self.connection.detachedReadSession(&self.connection.execution,statement_us);
         context.dialect=.postgres;
         // A lazy REPEATABLE READ block reads at its first statement's csn.
@@ -1127,8 +1145,8 @@ const Client = struct {
             try session.handleDetachedKeyExchange(&self.connection, exchange, output)
         else
             null;
-        if (prepared_only and fused_reply == null) return false;
-        const reply = if (fused_reply) |completed| completed else if (prepared_primary_key)
+        const reply = if (prepared_only) fused_reply orelse return false
+        else if (fused_reply) |completed| completed else if (prepared_primary_key)
             try session.handleDetachedExecuteSync(&self.connection, input, output)
         else if (candidate == .describe and comptime @hasDecl(PG, "handleDetachedDescribeExecuteSync"))
             // Describe, Execute and Sync of one portal share the plan bound
@@ -1136,9 +1154,11 @@ const Client = struct {
             try session.handleDetachedDescribeExecuteSync(&self.connection, input, output)
         else
             try session.handle(&self.connection, input, output);
-        if(reply.consumed>self.input_len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
+        if(reply.consumed>input.len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
         self.noteProtocolProgress(reply);
-        if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
+        if (borrowed != null) {
+            if (reply.consumed != input.len) return error.InvalidReply;
+        } else if (reply.consumed != 0) self.consume(reply.consumed) else if (self.input_len == self.input.len) return error.RequestTooLarge;
         self.output_len+=reply.written;self.closing=reply.close;
         // noteProtocolProgress already records the idle timer just as the
         // serialized lane does. flush arms it when ReadyForQuery drains.
@@ -1254,6 +1274,18 @@ const Client = struct {
         return false;
     }
 
+    fn compactInput(self: *Client) void {
+        if (self.input_start == 0) return;
+        std.mem.copyForwards(u8, self.input[0..self.input_len], self.input[self.input_start..][0..self.input_len]);
+        self.input_start = 0;
+    }
+
+    fn noteReceive(self: *Client) void {
+        self.touched = activityClock();
+        reactor_stats.recv_data += 1;
+        if (reactor_stats_enabled and self.request_at == 0) self.request_at = monotonicClock();
+    }
+
     fn receive(self: *Client) !void {
         if (!self.wantsRead()) return;
         if (self.transport) |transport| {
@@ -1261,16 +1293,11 @@ const Client = struct {
             return;
         }
         // Compact once per socket read, not once per pipelined packet.
-        if (self.input_start != 0) {
-            std.mem.copyForwards(u8, self.input[0..self.input_len], self.input[self.input_start..][0..self.input_len]);
-            self.input_start = 0;
-        }
+        self.compactInput();
         if (try tcp.recv(self.socket, self.input[self.input_len..])) |received| {
             if (received == 0) return error.EndOfStream;
             self.input_len += received;
-            self.touched = activityClock();
-            reactor_stats.recv_data += 1;
-            if (reactor_stats_enabled and self.request_at == 0) self.request_at = monotonicClock();
+            self.noteReceive();
         } else reactor_stats.recv_empty += 1;
     }
 
@@ -1286,18 +1313,24 @@ const Client = struct {
     /// The bounded protocol turn after a receive into a buffer that was
     /// `empty` before it (receiveReady, or a reactor spin probe).
     fn dispatchReceived(self: *Client, empty: bool) !void {
-        if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or
+        if (empty) _ = try self.dispatchReadyRead(null);
+    }
+
+    /// A complete PostgreSQL key exchange can read a borrowed kernel buffer.
+    /// The codec consumes the entire slice or leaves it for buffered service.
+    fn dispatchReadyRead(self: *Client, borrowed: ?[]const u8) !bool {
+        if ((if (borrowed) |bytes| bytes.len == 0 else self.input_len == 0) or self.transport != null or self.output_len != 0 or
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
-            return;
+            return false;
         const owner = self.reader;
         if (owner) |reader| execution_activity.enter(reader.slot);
-        const dispatched = self.dispatchRead(true);
+        const dispatched = self.dispatchRead(true, borrowed);
         if (owner) |reader| execution_activity.leave(reader.slot);
-        if (try dispatched) {
-            reactor_stats.fast += 1;
-            if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
-            try self.flush();
-        }
+        if (!try dispatched) return false;
+        reactor_stats.fast += 1;
+        if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
+        try self.flush();
+        return true;
     }
 
     /// Dispatches at most 32 buffered packets, then flushes. Returns true
@@ -2223,6 +2256,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     @memcpy(client.input[0..initial.len], initial);
     client.input_len = initial.len;
     client.input_start = 0;
+    if (comptime linux_reads_available) client.ring_read = .{};
     client.output_len = 0;
     client.output_sent = 0;
     client.closing = false;
@@ -2284,6 +2318,8 @@ fn validateWorkers(options: Options) !void {
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
     if (options.reactor_cpu_locality and (!locality_available or options.workers < 2 or options.tls_certificate_file != null))
         return error.ReactorLocalityUnsupported;
+    if (options.tcp_receive_completion and (!linux_reads_available or options.workers < 2 or options.tls_certificate_file != null))
+        return error.CompletionTransportUnsupported;
 }
 
 fn validateClientLimit(options: Options) !void {
@@ -2312,17 +2348,31 @@ const Placement = if (locality_available) struct {
         if (cpus.len != worker_count) return error.ReactorLocalityNeedsOneCpuPerWorker;
     }
 
-    fn migrate(self: *const Self, reactor: *Reactor, client: *Client, now: i64) bool {
-        if (client.protocol != .postgres or !client.session.postgres.startup or !client.settled() or
+    fn eligible(client: *const Client, now: i64) bool {
+        return !(client.protocol != .postgres or !client.session.postgres.startup or !client.settled() or
             client.connection.transactionStatus() != 'I' or client.sessionDeadline() != null or
             client.cancel_request.load(.acquire) != 0 or client.terminateRequested() or
-            now - client.touched > 64000000) return false;
+            now - client.touched > 64000000);
+    }
+
+    fn migrate(self: *const Self, reactor: *Reactor, client: *Client, now: i64) bool {
+        if (!eligible(client, now)) return false;
         const cpu = tcp.incomingCpu(client.socket) orelse return false;
         reactor_stats.locality_samples += 1;
         const target = std.mem.indexOfScalar(usize, self.cpus[0..reactor_count], cpu) orelse return false;
         const previous = client.locality_preference;
         client.locality_preference = target;
         if (previous != target or target == reactor.index) return false;
+        if (comptime linux_reads_available) if (client.ring_read.owned) {
+            client.ring_read.next_owner = target;
+            client.ring_read.draining = true;
+            return false;
+        };
+        move(client, target);
+        return true;
+    }
+
+    fn move(client: *Client, target: usize) void {
         // No buffered protocol turn or outstanding I/O survives a handoff.
         // Keep the socket, cancellation key, transaction and prepared state.
         // The destination owns every subsequent access after publication.
@@ -2330,10 +2380,180 @@ const Placement = if (locality_available) struct {
         client.reader = &reactors[target].reader;
         client.reactor_owner.store(@intCast(target), .release);
         reactors[target].signal.notify();
-        return true;
     }
 } else void;
 var placement: Placement = if (locality_available) .{} else {};
+const LinuxReads = if (linux_reads_available) struct {
+    const Self = @This();
+    const buffer_count = 128;
+    const Ring = tcp.linux_receive_ring.Ring(capacity, buffer_count, 4096);
+    const Cqe = std.os.linux.io_uring_cqe;
+    const Node = struct { data: Ring.Data, consumed: usize = 0, next: u16 = no_receive_buffer };
+    ring: Ring,
+    nodes: [buffer_count]Node = undefined,
+    held: usize = 0,
+
+    fn enqueue(self: *Self, client: *Client, data: Ring.Data) void {
+        const read = &client.ring_read;
+        self.nodes[data.id] = .{ .data = data };
+        self.held += 1;
+        if (read.tail == no_receive_buffer) read.head = data.id else self.nodes[read.tail].next = data.id;
+        read.tail = data.id;
+    }
+
+    fn releaseHead(self: *Self, read: *RingRead) void {
+        const node = self.nodes[read.head];
+        read.head = node.next;
+        if (read.head == no_receive_buffer) read.tail = no_receive_buffer;
+        self.ring.release(node.data);
+        self.held -= 1;
+    }
+
+    fn feed(self: *Self, client: *Client) void {
+        const read = &client.ring_read;
+        if (read.head == no_receive_buffer or !client.wantsRead()) return;
+        client.compactInput();
+        const start = client.input_len;
+        var end = start;
+        while (read.head != no_receive_buffer and end != client.input.len) {
+            const node = &self.nodes[read.head];
+            const remaining = node.data.bytes[node.consumed..];
+            const amount = @min(remaining.len, client.input.len - end);
+            @memcpy(client.input[end..][0..amount], remaining[0..amount]);
+            end += amount;
+            node.consumed += amount;
+            if (node.consumed == node.data.bytes.len) self.releaseHead(read);
+        }
+        client.input_len = end;
+    }
+
+    const Dispatch = struct {
+        reads: *Self,
+        reactor: *Reactor,
+        stamp: ?i64,
+        begun: bool = false,
+
+        pub fn deliver(dispatch: *Dispatch, event: Ring.Event) void {
+            const self = dispatch.reads;
+            const reactor = dispatch.reactor;
+            if (!dispatch.begun) {
+                pass_clock = dispatch.stamp orelse sig.os.clockMonotonicNs();
+                reactor.last_io = pass_clock;
+                dispatch.begun = true;
+            }
+            const client = &clients[event.slot];
+            const read = &client.ring_read;
+            if (!read.owned) @panic("unowned TCP receive completion");
+            switch (event.outcome) {
+                .data => |data| {
+                    if (client.state.load(.acquire) != 2 or client.closing) {
+                        self.ring.release(data);
+                        reactor.settled = false;
+                        return;
+                    }
+                    client.noteReceive();
+                    const handled = if (!read.draining and read.head == no_receive_buffer and client.settled())
+                        client.dispatchReadyRead(data.bytes) catch {
+                            self.ring.release(data);
+                            client.close();
+                            reactor.settled = false;
+                            return;
+                        }
+                    else false;
+                    if (handled) self.ring.release(data) else {
+                        // Leave fragmented frames, long statements, and
+                        // backpressured replies to the standard reactor pass.
+                        self.enqueue(client, data);
+                    }
+                    if (!client.settled() or read.head != no_receive_buffer) {
+                        read.draining = true;
+                        reactor.settled = false;
+                    }
+                },
+                .eof, .failed => {
+                    // The legacy reader observes EOF after older queued
+                    // bytes have been passed through the SQL codec.
+                    read.ended = true;
+                    reactor.settled = false;
+                },
+                .rearm, .canceled => reactor.settled = false,
+                .wake => unreachable,
+            }
+        }
+    };
+
+    fn poll(self: *Self, reactor: *Reactor, stamp: ?i64) !bool {
+        var dispatch: Dispatch = .{ .reads = self, .reactor = reactor, .stamp = stamp };
+        return try self.ring.consume(32, &dispatch) != 0;
+    }
+
+    fn retire(self: *Self, client: *Client, slot: usize) !void {
+        const read = &client.ring_read;
+        while (read.head != no_receive_buffer) self.releaseHead(read);
+        if (!self.ring.reusable(slot)) {
+            _ = try self.ring.cancel(slot);
+        } else {
+            read.owned = false;
+            _ = client.activeAfterService();
+        }
+    }
+
+    fn prepare(self: *Self, client: *Client, slot: usize) !bool {
+        const read = &client.ring_read;
+        if (!read.owned) return true;
+        if (!self.ring.reusable(slot)) {
+            if (read.draining or !client.settled()) {
+                _ = try self.ring.cancel(slot);
+                return false;
+            }
+            return true;
+        }
+        self.feed(client);
+        if (read.head == no_receive_buffer) read.owned = false;
+        return true;
+    }
+
+    fn arm(self: *Self, client: *Client, slot: usize) !void {
+        const read = &client.ring_read;
+        if (read.owned or read.ended or self.held >= buffer_count * 3 / 4 or client.protocol != .postgres or
+            !client.session.postgres.startup or !client.settled()) return;
+        try self.ring.receive(slot, client.socket);
+        read.owned = true;
+        read.draining = false;
+    }
+
+    fn finish(self: *Self, reactor: *Reactor) void {
+        reactor_stop.store(true, .release);
+        var raw: [32]Cqe = undefined;
+        var events: [raw.len]Ring.Event = undefined;
+        while (true) {
+            var pending = false;
+            const stride = if (reactor.locality_enabled) 1 else reactor_count;
+            var slot = if (reactor.locality_enabled) 0 else reactor.index;
+            while (slot < clients.len) : (slot += stride) {
+                const client = &clients[slot];
+                if (!reactor.owns(client)) continue;
+                const state = client.state.load(.acquire);
+                if (state != 2 and state != 3) continue;
+                if (!client.ring_read.owned) continue;
+                if (!self.ring.reusable(slot)) {
+                    // Keep even an unsubmitted SQE's descriptor open until
+                    // cancellation has retired it. The acceptor may still
+                    // be finishing admission on another descriptor.
+                    _ = self.ring.cancel(slot) catch @panic("cannot cancel TCP receive");
+                    pending = true;
+                    continue;
+                }
+                if (state == 2) client.close();
+                self.retire(client, slot) catch @panic("cannot cancel TCP receive");
+            }
+            if (!pending) break;
+            const count = self.ring.drain(&raw, &events, true) catch @panic("cannot drain TCP receive ring");
+            for (events[0..count]) |event| if (event.outcome == .data) self.ring.release(event.outcome.data);
+        }
+        self.ring.deinit() catch @panic("cannot release TCP receive ring");
+    }
+} else void;
 
 const Reactor = struct {
     thread: threads.Thread = .{},
@@ -2343,6 +2563,8 @@ const Reactor = struct {
     idle_ms: u32 = 30000,
     locality_enabled: bool = false,
     locality_sample_at: i64 = 0,
+    completion_enabled: bool = false,
+    cooperative_receives: bool = false,
     /// Spin-before-sleep: the configured bound, the adaptive window and
     /// the last socket progress. `received` reports a receive the spin
     /// already performed for the single-socket probe.
@@ -2455,19 +2677,85 @@ const Reactor = struct {
     fn run(self: *Reactor) !void {
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
+        if (comptime linux_reads_available) if (self.completion_enabled) return self.runMultishot();
+        return self.runTransport(null);
+    }
+
+    noinline fn runMultishot(self: *Reactor) !void {
+        // Charge the pool separately so it does not reduce the worker's SQL
+        // stack. The kernel holds these pages only until the ring is drained.
+        const Buffers = LinuxReads.Ring.Buffers;
+        var pool: owned_pages.Region = .{};
+        lockMemory();
+        const reserved = pool.reserve(&memory_ledger, @sizeOf(Buffers));
+        unlockMemory();
+        try reserved;
+        defer {
+            lockMemory();
+            defer unlockMemory();
+            pool.close() catch @panic("cannot release TCP receive buffer pool");
+        }
+        const buffers = try pool.memory.view(Buffers, 0, 1);
+        const mode: LinuxReads.Ring.Mode = if (self.cooperative_receives) .cooperative else .interrupting;
+        var read_link: LinuxReads = .{ .ring = try LinuxReads.Ring.initMode(&buffers[0], mode) };
+        defer read_link.finish(self);
+        return self.runTransport(&read_link);
+    }
+
+    fn waitMultishot(self: *Reactor, reads: *LinuxReads, sockets: []const tcp.Socket, readable: []bool, writable: []bool, timeout_ms: u32) !bool {
+        // Submit newly armed sockets once. When every socket stays settled,
+        // subsequent requests arrive in the mapped queue with no rearm.
+        const completed = try reads.poll(self, pass_clock);
+        if (completed and self.settled) return false;
+        if (!completed and self.settled and timeout_ms != 0 and self.spin_limit_ns != 0) {
+            const until = self.last_io + self.spin_limit_ns;
+            var spins: u32 = 0;
+            while (!reads.ring.ready()) : (spins += 1) {
+                // Amortize the clock read while observing the ring between
+                // pause hints. Yield periodically on shared logical CPUs.
+                if (spins % 16 == 0 and sig.os.clockMonotonicNs() >= until) break;
+                if (spins % 64 == 63) yieldProcessor() else std.atomic.spinLoopHint();
+            }
+            if (try reads.poll(self, null)) return false;
+        }
+        // Serve ordinary sockets and pending writes even while the ring
+        // continuously supplies requests from other clients.
+        const sleep_ms = if (completed) 0 else timeout_ms;
+        if (sockets.len == 0 and sleep_ms != 0 and try reads.ring.waitForReady(sleep_ms)) {
+            _ = try reads.poll(self, null);
+            return false;
+        }
+        if (sleep_ms != 0) reactor_stats.waits += 1;
+        _ = try waitServer(reads.ring.io.fd, sockets, readable, writable, sleep_ms);
+        _ = try reads.poll(self, null);
+        return true;
+    }
+
+    fn runTransport(self: *Reactor, linux_port: ?*LinuxReads) !void {
         const first_slot = if (self.locality_enabled) 0 else self.index;
         const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
             const epoch = self.signal.epoch.load(.acquire);
+            const now = sig.os.clockMonotonicNs();
+            pass_clock = now;
+            const reuse_wait = self.settled and epoch == self.set_epoch and now - self.set_built < full_pass_interval_ns;
+            if (comptime linux_reads_available) if (linux_port) |reads| {
+                if (reuse_wait) {
+                    // All clients are already armed. Poll the shared queue
+                    // directly between scheduled passes for session control.
+                    var empty: [0]bool = .{};
+                    _ = try self.waitMultishot(reads, &.{}, &empty, &empty, @min(self.set_timeout_ms, 1));
+                    continue;
+                }
+            };
             var sockets: [capacity]tcp.Socket = undefined;
             var readable: [capacity]bool = undefined;
             var writable: [capacity]bool = undefined;
             var owners: [capacity]usize = undefined;
             var active: usize = 0;
             var buffered = false;
+            var transport_pending = false;
             var poll_timeout_ms: u32 = 10;
-            const now = sig.os.clockMonotonicNs();
-            pass_clock = now;
             // Steady state: the last pass answered every request on the
             // fused read path and left each connection settled (no input,
             // output, lock wait, close or TLS state), nothing was admitted,
@@ -2475,7 +2763,7 @@ const Reactor = struct {
             // pass would rebuild the same wait set, so wait on it directly;
             // timers, cancels, notifications and idle timeouts keep their
             // millisecond checks.
-            if (self.settled and epoch == self.set_epoch and now - self.set_built < full_pass_interval_ns) {
+            if (reuse_wait) {
                 active = self.set_len;
                 @memcpy(sockets[0..active], self.set_sockets[0..active]);
                 @memcpy(readable[0..active], self.set_readable[0..active]);
@@ -2527,27 +2815,74 @@ const Reactor = struct {
                 while (slot < clients.len) : (slot += stride) {
                     const client = &clients[slot];
                     if (!self.owns(client)) continue;
+                    if (comptime linux_reads_available) if (linux_port) |reads| {
+                        if (client.state.load(.acquire) == 3 and client.ring_read.owned) {
+                            try reads.retire(client, slot);
+                            transport_pending = transport_pending or !reads.ring.reusable(slot);
+                            continue;
+                        }
+                    };
                     if (!client.activeAfterService()) continue;
+                    const was_armed = if (comptime linux_reads_available) linux_port != null and client.ring_read.owned else false;
                     client.pollResultStream(now);
                     client.expireSessionTimeout(now);
-                    if (!client.activeAfterService()) continue;
+                    if (!client.activeAfterService()) {
+                        transport_pending = transport_pending or was_armed;
+                        continue;
+                    }
                     if (client.blocked) client.touched = now;
                     if (now-client.touched >= @as(i64,self.idle_ms)*1000000) {
                         client.close();
                         _ = client.activeAfterService();
+                        transport_pending = transport_pending or was_armed;
                         continue;
                     }
-                    if (client.serve()) buffered = true;
-                    if (!client.activeAfterService()) continue;
-                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, now)) continue;
+                    const may_serve = if (comptime linux_reads_available) if (linux_port) |reads| try reads.prepare(client, slot) else true else true;
+                    if (may_serve and client.serve()) buffered = true;
+                    if (!client.activeAfterService()) {
+                        transport_pending = transport_pending or was_armed;
+                        continue;
+                    }
+                    if (comptime locality_available) {
+                        if (comptime linux_reads_available) if (linux_port != null and !client.ring_read.owned) {
+                            if (client.ring_read.next_owner) |target| {
+                                client.ring_read.next_owner = null;
+                                if (Placement.eligible(client, now)) {
+                                    Placement.move(client, target);
+                                    continue;
+                                }
+                            }
+                        };
+                        if (observe_locality and placement.migrate(self, client, now)) continue;
+                    }
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
                     writable[active] = client.wantsWrite();
+                    if (comptime linux_reads_available) if (linux_port) |reads| {
+                        try reads.arm(client, slot);
+                        if (client.ring_read.owned) {
+                            if (readable[active] and client.ring_read.head != no_receive_buffer and reads.ring.reusable(slot)) buffered = true;
+                            readable[active] = false;
+                            if (!writable[active]) sockets[active] = tcp.invalid_socket;
+                        }
+                    };
                     owners[active] = slot;
                     active += 1;
                 }
-                if (active == 0) { self.settled = false; reportReactorStats(self.index, &self.reader); self.reader.close();self.signal.wait(epoch, 100); continue; }
+                if (active == 0) {
+                    self.settled = false;
+                    if (comptime linux_reads_available) if (linux_port) |reads| {
+                        if (transport_pending) {
+                            _ = try self.waitMultishot(reads, sockets[0..0], readable[0..0], writable[0..0], 1);
+                            continue;
+                        }
+                    };
+                    reportReactorStats(self.index, &self.reader);
+                    self.reader.close();
+                    self.signal.wait(epoch, 100);
+                    continue;
+                }
                 self.reader.releaseIdleValues(activityClock());
                 @memcpy(self.set_sockets[0..active], sockets[0..active]);
                 @memcpy(self.set_readable[0..active], readable[0..active]);
@@ -2557,10 +2892,22 @@ const Reactor = struct {
                 self.set_timeout_ms = poll_timeout_ms;
                 self.set_epoch = epoch;
                 self.set_built = now;
+                if (comptime linux_reads_available) if (linux_port != null) {
+                    self.settled = !buffered and !transport_pending;
+                    for (owners[0..active]) |owner| {
+                        const client = &clients[owner];
+                        self.settled = self.settled and client.ring_read.owned and !client.ring_read.draining and client.settled();
+                    }
+                };
             }
             // Finite poll bounds new admission, cancellation and shutdown
             // latency without introducing a second socket wakeup protocol.
-            try self.wait(owners[0..active], sockets[0..active], readable[0..active], writable[0..active], if (buffered) 0 else poll_timeout_ms);
+            const wait_ms = if (buffered) 0 else poll_timeout_ms;
+            if (comptime linux_reads_available) {
+                if (linux_port) |reads| {
+                    if (!try self.waitMultishot(reads, sockets[0..active], readable[0..active], writable[0..active], @min(wait_ms, 1))) continue;
+                } else try self.wait(owners[0..active], sockets[0..active], readable[0..active], writable[0..active], wait_ms);
+            } else try self.wait(owners[0..active], sockets[0..active], readable[0..active], writable[0..active], wait_ms);
             // A reactor owns these slots through the wait. Newly admitted
             // clients have no readiness result until the next iteration.
             pass_clock = sig.os.clockMonotonicNs();
@@ -2568,13 +2915,16 @@ const Reactor = struct {
             var settled = !buffered;
             for (owners[0..active], readable[0..active], writable[0..active]) |owner, can_read, can_write| {
                 const client = &clients[owner];
+                if (comptime linux_reads_available) if (linux_port != null and
+                    (!client.ring_read.owned or client.ring_read.draining or client.ring_read.ended)) { settled = false; };
                 const touched = client.touched;
                 if (can_write) {
                     settled = false;
                     client.flush() catch client.close();
                 }
                 if (!client.activeAfterService()) { progress = true; settled = false; continue; }
-                if (can_read) (if (self.received) client.dispatchReceived(self.received_into_empty) else client.receiveReady()) catch {
+                const ring_owns_read = if (comptime linux_reads_available) linux_port != null and client.ring_read.owned else false;
+                if (can_read and !ring_owns_read) (if (self.received) client.dispatchReceived(self.received_into_empty) else client.receiveReady()) catch {
                     client.close();
                     _ = client.activeAfterService();
                 };
@@ -2616,6 +2966,8 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         reactor.* = .{
             .index = index, .reader = .{ .slot = index }, .idle_ms = options.idle_ms,
             .locality_enabled = options.reactor_cpu_locality,
+            .completion_enabled = options.tcp_receive_completion,
+            .cooperative_receives = options.tcp_receive_cooperative,
             .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000,
             .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000,
         };
@@ -3541,6 +3893,7 @@ pub fn run(requested: Options) !void {
     clients = try client_memory.memory.view(Client, 0, options.max_clients);
     for (clients) |*client| {
         client.socket = tcp.invalid_socket;
+        if (comptime linux_reads_available) client.ring_read = .{};
         client.state = .init(0); client.cancel_key = .init(0); client.cancel_request = .init(0);
         client.reactor_owner = .init(0);
     }

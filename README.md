@@ -243,6 +243,15 @@ connections follow the CPU receiving their TCP traffic while retaining their
 backend identity and prepared statements. An incompatible CPU mask is rejected
 at startup.
 
+For Linux plaintext PostgreSQL with at least two workers,
+`--tcp-receive-completion` enables experimental posted receives. Each
+reactor has one kernel ring and a bounded pool charged to its memory grant.
+Complete prepared reads can borrow the receive buffer through reply encoding.
+Fragmented requests and backpressured replies use the existing codec and
+socket service. A CPU handoff drains received bytes and retires the source
+ring operation before publishing the new owner. Startup requires kernel
+support for the requested transport.
+
 The optional [ZPM loopback probe](https://github.com/SB0LTD/zpm#linux-loopback-socket-redirection)
 adds scoped Linux socket redirection for same-host plaintext PostgreSQL. Run the
 RamSQL listener and clients inside the same dedicated cgroup v2 and attach the
