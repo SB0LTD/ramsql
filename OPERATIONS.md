@@ -110,7 +110,9 @@ is still open.
   traffic therefore sleep almost at once. The cost is processor time while a
   connection is active: up to one busy processor per reactor whose clients
   send within the window. `--reactor-spin-us 0` restores always-sleeping
-  reactors. The single-reactor server (`--workers 1`) always sleeps.
+  reactors. The single-reactor server (`--workers 1`) always sleeps when
+  idle. For standalone plaintext PostgreSQL, that reactor owns the
+  listener and uses the prepared-read path.
   Why spinning and not another wait strategy: on GitHub's hosted 4-vCPU
   runners, `tools/transport_floor.sig` (a zero-engine server with the same
   JDBC client) measured spinning as the fastest strategy for one client on

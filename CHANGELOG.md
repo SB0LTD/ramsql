@@ -6,6 +6,13 @@ later binary.
 
 ## Unreleased
 
+## 0.4.2
+
+- Use the prepared PostgreSQL read path when one worker owns both admission
+  and execution. The reactor handles cancellation on its listener during
+  long statements. Standalone plaintext PostgreSQL uses this path in memory
+  and with a WAL.
+
 ## 0.4.1
 
 - Use existing committed group totals for eligible filtered `COUNT`, integer

@@ -18,6 +18,9 @@ and grouped joins to unique dimension keys. Hosted builds keep up to 256
 groups per supported column. Queries use ordinary execution beyond that
 summary budget and when the statement requires a different snapshot.
 
+Standalone plaintext PostgreSQL servers with `--workers 1` use the same
+prepared-read execution path as servers with multiple workers.
+
 ## Quick start
 
 Select the `0.4.1` prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
