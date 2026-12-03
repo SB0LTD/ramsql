@@ -593,6 +593,8 @@ const Reader=struct {
 const Client = struct {
     reactor_owner: std.atomic.Value(u32),
     locality_preference: usize,
+    locality_expensive_at: i64,
+    locality_general_until: i64,
     // Only the acceptor initializes state 1. Only the assigned reactor owns
     // state 2. Publish 0 only after disconnect and all page releases finish.
     state: std.atomic.Value(u32) = .init(0),
@@ -1018,7 +1020,9 @@ const Client = struct {
         return true;
     }
 
-    fn dispatchRead(self:*Client, prepared_only: bool) !bool {
+    // The readiness loop has a separate compiled entry point. Its fused
+    // exchange never enters the ordinary prepare, plan or placement paths.
+    fn dispatchRead(self:*Client, comptime prepared_only: bool) !bool {
         if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
         const input=self.input[self.input_start..][0..self.input_len];
@@ -1035,7 +1039,7 @@ const Client = struct {
             // to serve(), which can combine their replies in one socket write.
             if (exchange.consumed != input.len) return false;
         }
-        const candidate = if (key_exchange != null) PG.DetachedCandidate.metadata else
+        const candidate = if (prepared_only or key_exchange != null) PG.DetachedCandidate.metadata else
             session.detachedCandidate(input) orelse return false;
         const source:?[]const u8=switch(candidate){.metadata=>null,.describe,.execute=>|text|text};
         if(source) |text| {
@@ -1090,36 +1094,36 @@ const Client = struct {
         self.startPeerChecks();
         // The retained key projection contains only direct columns. Even a
         // cache miss here hands off an ordinary Bind, which evaluates no SQL.
-        const statement_us = if (key_exchange == null) wallClock() else null;
+        const statement_us = if (!prepared_only and key_exchange == null) wallClock() else null;
         context.session=self.connection.detachedReadSession(&self.connection.execution,statement_us);
         context.dialect=.postgres;
         // A lazy REPEATABLE READ block reads at its first statement's csn.
         const snapshot: Raw.Snapshot = .{.csn=self.connection.detachedReadCsn(store.database.csn)};
         var prepared_primary_key = false;
-        if (comptime @hasDecl(PG, "detachedPrimaryKey") and @hasDecl(Raw.ReadContext, "preparePrimaryKey")) {
-            // A failed hint must not spend a second parse budget on queries
-            // running under an explicit work limit. The normal lane owns them.
-            if (store.max_query_work == 0) if (session.detachedPrimaryKey(input)) |key| {
-                const data_type: ?sql.DataType = switch (key.oid) {
-                    20 => .integer,
-                    21 => .smallint,
-                    23 => .integer32,
-                    else => null,
+        if (source) |text| {
+            if (comptime @hasDecl(PG, "detachedPrimaryKey") and @hasDecl(Raw.ReadContext, "preparePrimaryKey")) {
+                // A failed hint must not spend a second parse budget on queries
+                // running under an explicit work limit. The normal lane owns them.
+                if (store.max_query_work == 0) if (session.detachedPrimaryKey(input)) |key| {
+                    const data_type: ?sql.DataType = switch (key.oid) {
+                        20 => .integer,
+                        21 => .smallint,
+                        23 => .integer32,
+                        else => null,
+                    };
+                    if (data_type) |ty| prepared_primary_key = context.preparePrimaryKey(&store.database,key.source,snapshot,ty) catch false;
                 };
-                if (data_type) |ty| prepared_primary_key = context.preparePrimaryKey(&store.database,key.source,snapshot,ty) catch false;
+            }
+            var prepared = true;
+            if (!prepared_primary_key) context.prepare(&store.database,text,snapshot) catch |err| switch(err) {
+                error.QueryCanceled,error.QueryWorkLimit=>{prepared=false;},
+                else=>return false,
             };
+            // Responses spanning socket drains need a transaction-owned snapshot.
+            if (prepared and context.requiresResultStreaming(session.result.rows.len)) return false;
+            // Dynamic named-zone resolution retains its serialized ownership.
+            if (prepared and !prepared_primary_key and context.needsZoneResolver()) return false;
         }
-        var prepared=true;
-        if (!prepared_primary_key) if(source) |text| context.prepare(&store.database,text,snapshot) catch |err| switch(err) {
-            error.QueryCanceled,error.QueryWorkLimit=>{prepared=false;},
-            else=>return false,
-        };
-        // Responses spanning socket drains need a transaction-owned snapshot.
-        // Detached contexts are borrowed only for the current codec call.
-        if (prepared and context.requiresResultStreaming(session.result.rows.len)) return false;
-        // Dynamic named-zone resolution retains the existing serialized cache
-        // ownership. Typed temporal values use the immutable session zone.
-        if(source!=null and prepared and !prepared_primary_key and context.needsZoneResolver()) return false;
         self.connection.read_context=context;self.connection.running_statement=true;
         defer {self.connection.read_context=null;self.connection.running_statement=false;self.read_deadline=null;}
         const output=self.output[self.output_len..];
@@ -1127,15 +1131,20 @@ const Client = struct {
             try session.handleDetachedKeyExchange(&self.connection, exchange, output)
         else
             null;
-        if (prepared_only and fused_reply == null) return false;
-        const reply = if (fused_reply) |completed| completed else if (prepared_primary_key)
+        const reply = if (prepared_only) fused_reply orelse return false
+        else if (fused_reply) |completed| completed else if (prepared_primary_key)
             try session.handleDetachedExecuteSync(&self.connection, input, output)
-        else if (candidate == .describe and comptime @hasDecl(PG, "handleDetachedDescribeExecuteSync"))
+        else handled: {
+            const started: ?i64 = if (comptime locality_available)
+                if (source != null and placement.enabled) threadCpuClock() else null
+            else null;
+            defer if (started) |when| self.noteGeneralRead(when);
             // Describe, Execute and Sync of one portal share the plan bound
             // above: Describe copies its row description (round 3).
-            try session.handleDetachedDescribeExecuteSync(&self.connection, input, output)
-        else
-            try session.handle(&self.connection, input, output);
+            if (candidate == .describe and comptime @hasDecl(PG, "handleDetachedDescribeExecuteSync"))
+                break :handled try session.handleDetachedDescribeExecuteSync(&self.connection, input, output);
+            break :handled try session.handle(&self.connection, input, output);
+        };
         if(reply.consumed>self.input_len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
         self.noteProtocolProgress(reply);
         if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
@@ -1143,6 +1152,18 @@ const Client = struct {
         // noteProtocolProgress already records the idle timer just as the
         // serialized lane does. flush arms it when ReadyForQuery drains.
         return true;
+    }
+
+    fn noteGeneralRead(self: *Client, started: i64) void {
+        const completed = threadCpuClock() orelse return;
+        if (completed - started < 200_000) return;
+        // Require repeated CPU-intensive reads before moving home. Time
+        // waiting for the OS to schedule the worker is excluded.
+        const now = monotonicClock();
+        const locality_window_ns = 250_000_000;
+        if (self.locality_expensive_at != 0 and now - self.locality_expensive_at <= locality_window_ns)
+            self.locality_general_until = now + locality_window_ns;
+        self.locality_expensive_at = now;
     }
 
     fn noteProtocolProgress(self: *Client, reply: anytype) void {
@@ -2155,6 +2176,8 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     const owner = if (parallel) slot % reactor_count else 0;
     client.reactor_owner.store(@intCast(owner), .monotonic);
     client.locality_preference = max_reactors;
+    client.locality_expensive_at = 0;
+    client.locality_general_until = 0;
     client.reader=if(parallel) &reactors[owner].reader else null;client.read_deadline=null;
     client.idle_transaction_deadline = null;
     client.idle_transaction_after_flush_ms = 0;
@@ -2303,26 +2326,44 @@ fn waitServer(listener: tcp.Socket, sockets: []const tcp.Socket, read: []bool, w
 }
 
 const locality_available = @import("builtin").os.tag == .linux and @hasDecl(threads, "affinity") and @hasDecl(tcp, "incomingCpu");
+
+fn threadCpuClock() ?i64 {
+    var stamp: std.os.linux.timespec = undefined;
+    if (std.os.linux.clock_gettime(.THREAD_CPUTIME_ID, &stamp) != 0) return null;
+    return @as(i64, stamp.sec) * std.time.ns_per_s + @as(i64, stamp.nsec);
+}
+
 const Placement = if (locality_available) struct {
     const Self = @This();
     cpus: [max_reactors]usize = undefined,
+    enabled: bool = false,
 
     fn init(self: *Self, worker_count: usize) !void {
         const cpus = threads.affinity.current(&self.cpus) orelse return error.ReactorLocalityUnsupported;
         if (cpus.len != worker_count) return error.ReactorLocalityNeedsOneCpuPerWorker;
+        self.enabled = true;
     }
 
-    fn migrate(self: *const Self, reactor: *Reactor, client: *Client, now: i64) bool {
+    fn migrate(self: *const Self, reactor: *Reactor, client: *Client, slot: usize, now: i64) bool {
         if (client.protocol != .postgres or !client.session.postgres.startup or !client.settled() or
             client.connection.transactionStatus() != 'I' or client.sessionDeadline() != null or
             client.cancel_request.load(.acquire) != 0 or client.terminateRequested() or
             now - client.touched > 64000000) return false;
-        const cpu = tcp.incomingCpu(client.socket) orelse return false;
-        reactor_stats.locality_samples += 1;
-        const target = std.mem.indexOfScalar(usize, self.cpus[0..reactor_count], cpu) orelse return false;
-        const previous = client.locality_preference;
-        client.locality_preference = target;
-        if (previous != target or target == reactor.index) return false;
+        // Short key reads can save a handoff by sharing the receive CPU. For
+        // general SQL, keep the initial spread across the execution workers.
+        const target = if (now >= client.locality_general_until) local: {
+            const cpu = tcp.incomingCpu(client.socket) orelse return false;
+            reactor_stats.locality_samples += 1;
+            const preferred = std.mem.indexOfScalar(usize, self.cpus[0..reactor_count], cpu) orelse return false;
+            const previous = client.locality_preference;
+            client.locality_preference = preferred;
+            if (previous != preferred) return false;
+            break :local preferred;
+        } else home: {
+            client.locality_preference = max_reactors;
+            break :home slot % reactor_count;
+        };
+        if (target == reactor.index) return false;
         // No buffered protocol turn or outstanding I/O survives a handoff.
         // Keep the socket, cancellation key, transaction and prepared state.
         // The destination owns every subsequent access after publication.
@@ -2539,7 +2580,7 @@ const Reactor = struct {
                     }
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
-                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, now)) continue;
+                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, slot, now)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
