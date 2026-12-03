@@ -940,11 +940,6 @@ const Client = struct {
         if(self.peerGone()) return self.endRead(.peer_gone);
     }
 
-    fn pollInlineRead(raw: ?*anyopaque) Raw.SqlError!void {
-        pollInlineControl();
-        return pollRead(raw);
-    }
-
     /// This request's statement ends here. ZPM words the cause in the
     /// worker's read context (never in the database's shared report); a
     /// gone peer gets no text. The first cause stands for the request: the
@@ -1024,7 +1019,8 @@ const Client = struct {
     }
 
     fn dispatchRead(self:*Client, prepared_only: bool) !bool {
-        if(!parallel or self.protocol!=.postgres or !self.connection.detachedReadEligible()) return false;
+        if ((!parallel and !inline_postgres) or self.protocol != .postgres or
+            !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
         const input=self.input[self.input_start..][0..self.input_len];
         // Autocommit or a lazy block (its fused read takes the block's
@@ -1034,6 +1030,9 @@ const Client = struct {
             session.detachedKeyExchange(input)
         else
             null;
+        // The inline reactor replaces the socket loop, while ordinary
+        // statements still use its established serialized SQL semantics.
+        if (inline_postgres and (key_exchange == null or self.connection.transactionStatus() != 'I')) return false;
         if (prepared_only) {
             const exchange = key_exchange orelse return false;
             // A single complete exchange can reply immediately. Leave batches
@@ -1089,8 +1088,7 @@ const Client = struct {
             if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = null;}
         self.cancel_request.store(0,.release);
         self.connection.execution.reset(store.max_query_work);
-        self.connection.execution.context = self;
-        self.connection.execution.poll = if (inline_postgres) pollInlineRead else pollRead;
+        self.connection.execution.context=self;self.connection.execution.poll=pollRead;
         running_control = &self.connection.execution;
         self.read_deadline=if(self.connection.settings.statement_timeout_ms==0) null else monotonicClock()+@as(i64,self.connection.settings.statement_timeout_ms)*1000000;
         self.startPeerChecks();
@@ -1658,10 +1656,6 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
     _ = data_gate.yieldWrite();
 }
 
-fn pollInlineExecution(context: ?*anyopaque, id: u64) void {
-    pollInlineControl();
-    pollWorkerInterrupts(context, id);
-}
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
 var memory_slots:[capacity*3+max_reactors*3+4]resource_budget.Slot=undefined;
@@ -2054,21 +2048,6 @@ fn pollOverflowCancels(now: i64) void {
     for (overflow_cancels) |*pending| pending.poll(now);
 }
 
-/// The inline worker owns its listener while executing SQL. Keep startup
-/// frames in the admission queue so cancel delivery never closes a Client
-/// or attempts to acquire the executing statement's store lock.
-fn pollInlineControl() void {
-    const now = monotonicClock();
-    if (now < next_interrupt_poll) return;
-    next_interrupt_poll = now + 1000000;
-    for (0..4) |_| {
-        if (!overflowRoom(now)) break;
-        const socket = tcp.accept(interrupt_listener) catch break orelse break;
-        if (!queueOverflowCancel(socket)) tcp.close(socket);
-    }
-    pollOverflowCancels(now);
-}
-
 /// Execution hook: bounded nonblocking control I/O, at most once per millisecond.
 /// Preserve ordinary startup bytes for the reactor; never dispatch another SQL
 /// statement or touch the executing client's shared database/session here.
@@ -2182,7 +2161,8 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     const owner = if (parallel) slot % reactor_count else 0;
     client.reactor_owner.store(@intCast(owner), .monotonic);
     client.locality_preference = max_reactors;
-    client.reader=if(parallel) &reactors[owner].reader else null;client.read_deadline=null;
+    client.reader = if (parallel or inline_postgres) &reactors[owner].reader else null;
+    client.read_deadline = null;
     client.idle_transaction_deadline = null;
     client.idle_transaction_after_flush_ms = 0;
     client.output = &.{};
@@ -2265,7 +2245,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
 fn publishClient(client: *Client) void {
     if (client.protocol == .postgres) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
     client.state.store(2, .release);
-    if (parallel) reactors[client.reactor_owner.load(.acquire)].signal.notify();
+    if (parallel or inline_postgres) reactors[client.reactor_owner.load(.acquire)].signal.notify();
 }
 
 // Perform only transport negotiation and inspect the first untyped PG frame.
@@ -3504,7 +3484,7 @@ fn configureStore(target: *Store, options: Options) void {
     // covers the standalone store, not a cluster's databases.
     if (comptime @hasField(Store, "lazy_blocks_enabled")) target.lazy_blocks_enabled = !options.database_cluster;
     target.prepared_limit = options.max_prepared_transactions;
-    target.interrupt_poll = if (inline_postgres) &pollInlineExecution else if (parallel) &pollWorkerExecution else &pollInterrupts;
+    target.interrupt_poll = if (parallel) &pollWorkerExecution else &pollInterrupts;
     target.zone_provider = .{ .context = @ptrCast(&zones), .lookup = &Zones.lookup };
     target.entropy = &entropySource;
     target.sleep = &sleepMicroseconds;
@@ -3593,7 +3573,7 @@ pub fn run(requested: Options) !void {
     }
     if (comptime locality_available) if (options.reactor_cpu_locality) try placement.init(options.workers);
     inline_postgres = inlinePostgres(options);
-    parallel = options.workers > 1 or inline_postgres;
+    parallel = options.workers > 1;
     cluster_options = options;
     defer clearAuthentication();
     selected_work_rows=options.work_rows;selected_read_refs=plan.refs;

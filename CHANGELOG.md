@@ -8,10 +8,9 @@ later binary.
 
 ## 0.4.2
 
-- Use the prepared PostgreSQL read path when one worker owns both admission
-  and execution. The reactor handles cancellation on its listener during
-  long statements. Standalone plaintext PostgreSQL uses this path in memory
-  and with a WAL.
+- Use the fused read path for cached autocommit primary-key lookups when one
+  PostgreSQL worker owns both admission and execution. Ordinary statements
+  use the existing serialized execution path and listener cancellation.
 
 ## 0.4.1
 
