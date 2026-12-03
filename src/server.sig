@@ -76,6 +76,8 @@ pub const Options = struct {
     reactor_stats: bool = false,
     /// Linux placement within an existing one-CPU-per-worker mask.
     reactor_cpu_locality: bool = false,
+    /// Linux fair scheduling slice for each pinned reactor. Zero uses the OS default.
+    reactor_slice_us: u32 = 0,
     /// Linux: back large fully charged regions (the store) with transparent
     /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
     huge_pages: bool = true,
@@ -2306,6 +2308,8 @@ fn validateWorkers(options: Options) !void {
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
     if (options.reactor_cpu_locality and (!locality_available or options.workers < 2 or options.tls_certificate_file != null))
         return error.ReactorLocalityUnsupported;
+    if (options.reactor_slice_us != 0 and (!fair_slice_available or !options.reactor_cpu_locality))
+        return error.ReactorFairSliceUnsupported;
 }
 
 fn inlinePostgres(options: Options) bool {
@@ -2330,6 +2334,7 @@ fn waitServer(listener: tcp.Socket, sockets: []const tcp.Socket, read: []bool, w
 }
 
 const locality_available = @import("builtin").os.tag == .linux and @hasDecl(threads, "affinity") and @hasDecl(tcp, "incomingCpu");
+const fair_slice_available = locality_available and @hasDecl(threads.affinity, "setCurrentFairSlice");
 const Placement = if (locality_available) struct {
     const Self = @This();
     cpus: [max_reactors]usize = undefined,
@@ -2369,6 +2374,7 @@ const Reactor = struct {
     index: usize = 0,
     idle_ms: u32 = 30000,
     locality_enabled: bool = false,
+    slice_us: u32 = 0,
     locality_sample_at: i64 = 0,
     /// Spin-before-sleep: the configured bound, the adaptive window and
     /// the last socket progress. `received` reports a receive the spin
@@ -2490,6 +2496,14 @@ const Reactor = struct {
     fn run(self: *Reactor, comptime local_admission: bool) !void {
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
+        if (comptime fair_slice_available) if (self.slice_us != 0) {
+            const slice_ns = @as(u64, self.slice_us) * 1000;
+            threads.affinity.setCurrentFairSlice(slice_ns) catch |err| {
+                std.debug.print("reactor {d} could not set the fair scheduling slice: {s}\n", .{ self.index, @errorName(err) });
+                return err;
+            };
+            std.debug.print("reactor {d} fair scheduling slice {d} ns\n", .{ self.index, slice_ns });
+        };
         const first_slot = if (self.locality_enabled) 0 else self.index;
         const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
@@ -2675,6 +2689,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         reactor.* = .{
             .index = index, .reader = .{ .slot = index }, .idle_ms = options.idle_ms,
             .locality_enabled = options.reactor_cpu_locality,
+            .slice_us = options.reactor_slice_us,
             .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000,
             .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000,
         };

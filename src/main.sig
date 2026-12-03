@@ -216,6 +216,12 @@ fn run(init: std.process.Init.Minimal) !u8 {
         } else if (same(arg, "--reactor-cpu-locality")) {
             options.reactor_cpu_locality = true;
             has_server_options = true;
+        } else if (same(arg, "--reactor-slice-us")) {
+            if (options.reactor_slice_us != 0) return error.InvalidServerOptions;
+            const value = (try args.next()) orelse return error.InvalidServerOptions;
+            options.reactor_slice_us = try fmt.parseInt(u32, value, 10);
+            if (options.reactor_slice_us == 0) return error.InvalidServerOptions;
+            has_server_options = true;
         } else if (same(arg, "--insecure-local")) {
             options.insecure_local = true;
             has_server_options = true;
