@@ -7,8 +7,8 @@ multiple dialects. Its engine, shared transactions, persistence and wire codecs
 are real implementations. There is no SQLite backend, database subprocess,
 query-result mock, heap allocator or garbage collector in the runtime.
 
-**RAMSQL `0.4.1` is a qualified prerelease for controlled testing,
-benchmarking and review.** PostgreSQL is the default protocol and semantic
+**RAMSQL prereleases are for controlled testing, benchmarking and review.**
+PostgreSQL is the default protocol and semantic
 reference. MySQL and SQL Server/TDS are experimental adapters over the shared
 SQL subset. See the [compatibility inventory](compatibility/GAP_CLOSING_PLAN.md)
 and [roadmap](ROADMAP.md) for the remaining production work.
@@ -23,7 +23,7 @@ prepared-read execution path as servers with multiple workers.
 
 ## Quick start
 
-Select the `0.4.1` prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
+Select a qualified prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
 Verify the archive against `SHA256SUMS.txt` and review the bundled manifest and
 qualification reports. Inspect the machine budget before opening a listener.
 ```sh

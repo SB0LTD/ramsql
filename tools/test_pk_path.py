@@ -52,9 +52,9 @@ def expected_reply(key):
     return packet(b"2") + packet(b"D", row) + packet(b"C", b"SELECT 1\0") + packet(b"Z", b"I")
 
 
-def run(binary, spin_us, requests, rows):
+def run(binary, spin_us, requests, rows, workers=2):
     stats = []
-    with Server(binary, max_clients=4, extra_arguments=("--workers", "2", "--reactor-stats", "--reactor-spin-us", str(spin_us))) as server:
+    with Server(binary, max_clients=4, extra_arguments=("--workers", str(workers), "--reactor-stats", "--reactor-spin-us", str(spin_us))) as server:
         sock = server.raw()
         sock.settimeout(10)
         pg = PG(sock)
@@ -107,7 +107,7 @@ def run(binary, spin_us, requests, rows):
     check(s["sends"] == round_trips, f"sends {s['sends']} != round trips {round_trips}")
     check(s["fast"] >= requests, f"fused reads {s['fast']} < steady-state requests {requests}")
     check(s["fast"] <= round_trips - mark + warm, f"fused reads {s['fast']} beyond the exchanges sent")
-    return dict(spin_us=spin_us, requests=requests, round_trips=round_trips, **s)
+    return dict(workers=workers, spin_us=spin_us, requests=requests, round_trips=round_trips, **s)
 
 
 def main():
@@ -120,7 +120,8 @@ def main():
     binary = Path(a.binary)
     if not binary.exists() and binary.with_suffix(".exe").exists():
         binary = binary.with_suffix(".exe")
-    results = [run(binary, spin, a.requests, a.rows) for spin in (0, 200)]
+    results = [run(binary, 0, a.requests, a.rows, workers=1)]
+    results.extend(run(binary, spin, a.requests, a.rows) for spin in (0, 200))
     print(json.dumps({"suite": "pk-path", "pass": True, "assertions": test_server.assertions, "runs": results}))
 
 
