@@ -250,7 +250,7 @@ that many distinct rows change while the snapshot is open.
 | `-Dtx-writes` | 4,096 | Write-set entries every transaction slot owns |
 | `-Dtransaction-bytes` | 1 MiB | Smallest default change buffer |
 | `-Dtimezones` | 8 | Cached named time zones (16 KiB each) |
-| `-Dsummary-groups` | 64 | Exact group synopses per column; overflow falls back to scanning |
+| `-Dsummary-groups` | 256 | Exact group summaries per supported column. Queries use ordinary execution beyond this budget. |
 | `-Dcompact-integral-scans` | true | Committed integer projection for narrow scans; needs 64 columns or fewer |
 
 ## Fixed limits
