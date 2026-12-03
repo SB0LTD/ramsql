@@ -61,6 +61,8 @@ pub const Options = struct {
     create_data: bool = false,
     database_cluster: bool = false,
     insecure_local: bool = false,
+    xdp_link: ?[]const u8 = null,
+    inline_reactor: bool = false,
     auth_user: ?[]const u8 = null,
     auth_verifier_file: ?[]const u8 = null,
     auth_credentials_file: ?[]const u8 = null,
@@ -2340,6 +2342,8 @@ const Reactor = struct {
     signal: threads.Signal = .{},
     reader:Reader=.{},
     index: usize = 0,
+    inline_listener: tcp.Socket = tcp.invalid_socket,
+    inline_clients: usize = 0,
     idle_ms: u32 = 30000,
     locality_enabled: bool = false,
     locality_sample_at: i64 = 0,
@@ -2483,6 +2487,10 @@ const Reactor = struct {
                 @memcpy(owners[0..active], self.set_owners[0..active]);
                 poll_timeout_ms = self.set_timeout_ms;
             } else {
+                if (self.inline_listener != tcp.invalid_socket) {
+                    try acceptConnections(self.inline_listener, .postgres, self.inline_clients, capacity, null);
+                    pollOverflowCancels(now);
+                }
                 // Shared store state, timers and cancellation are read only while
                 // holding the same mutex used for execution and disconnection.
                 var woken: [capacity]usize = undefined;
@@ -2547,7 +2555,15 @@ const Reactor = struct {
                     owners[active] = slot;
                     active += 1;
                 }
-                if (active == 0) { self.settled = false; reportReactorStats(self.index, &self.reader); self.reader.close();self.signal.wait(epoch, 100); continue; }
+                if (active == 0) {
+                    self.settled = false;
+                    reportReactorStats(self.index, &self.reader);
+                    self.reader.close();
+                    if (self.inline_listener != tcp.invalid_socket) {
+                        _ = try waitServer(self.inline_listener, &.{}, &.{}, &.{}, 1);
+                    } else self.signal.wait(epoch, 100);
+                    continue;
+                }
                 self.reader.releaseIdleValues(activityClock());
                 @memcpy(self.set_sockets[0..active], sockets[0..active]);
                 @memcpy(self.set_readable[0..active], readable[0..active]);
@@ -2593,6 +2609,17 @@ const Reactor = struct {
         return (state == 2 or state == 3) and client.reactor_owner.load(.acquire) == self.index;
     }
 };
+
+fn runInline(options: Options, listener: tcp.Socket) !void {
+    reactor_count = 1;
+    reactor_stats_enabled = options.reactor_stats;
+    reactor_stop.store(false, .release);
+    data_gate = .init(1);
+    execution_activity = .init(1);
+    const reactor = &reactors[0];
+    reactor.* = .{ .inline_listener = listener, .inline_clients = options.max_clients, .idle_ms = options.idle_ms };
+    try reactor.run();
+}
 
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
     reactor_count = options.workers;
@@ -3511,6 +3538,13 @@ pub fn run(requested: Options) !void {
     resetGlobals();
     selected_postgres_compat = requested.postgres_compat;
     var options = requested;
+    if (options.xdp_link != null) options.inline_reactor = true;
+    if (options.inline_reactor) {
+        if (options.workers == 0) options.workers = 1;
+        if (options.workers != 1 or options.protocol != .postgres or options.mysql_port != null or
+            options.mssql_port != null or options.tls_certificate_file != null or options.database_cluster or
+            options.reactor_cpu_locality or !options.memory) return error.InvalidServerOptions;
+    }
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
     bind_catalog_role = options.auth_catalog_role or options.auth_credentials_file != null;
     if (bind_catalog_role and (options.insecure_local or options.memory or options.create_data or
@@ -3528,12 +3562,12 @@ pub fn run(requested: Options) !void {
         if (try expandedClientCharge(options, &plan, startup) > observed.new_region_bytes) return error.BudgetExceeded;
     }
     if (comptime locality_available) if (options.reactor_cpu_locality) try placement.init(options.workers);
-    parallel = options.workers > 1;
+    parallel = options.workers > 1 or options.inline_reactor;
     cluster_options = options;
     defer clearAuthentication();
     selected_work_rows=options.work_rows;selected_read_refs=plan.refs;
     var worker_grant:?resource_budget.Token=null;
-    if(parallel) worker_grant=try memory_ledger.acquire(threadBytes(options.workers));
+    if(options.workers > 1) worker_grant=try memory_ledger.acquire(threadBytes(options.workers));
     defer if(worker_grant) |grant| memory_ledger.release(grant) catch @panic("lost worker stack grant");
     var client_memory:owned_pages.Region=.{};
     try client_memory.reserve(&memory_ledger,options.max_clients * @sizeOf(Client));
@@ -3604,6 +3638,10 @@ pub fn run(requested: Options) !void {
         store.read_result_cache = &read_cache;
     }
     defer store.read_result_cache = null;
+    const listen_address: [4]u8 = if (options.xdp_link) |link| blk: {
+        if (comptime !@hasDecl(tcp, "configureLink")) return error.WorkersUnsupportedOnPlatform;
+        break :blk try tcp.configureLink(link, options.max_clients + overflow_cancels.len + 1);
+    } else .{ 127, 0, 0, 1 };
     try tcp.init();
     defer tcp.deinit();
     var listeners: [3]tcp.Socket = @splat(tcp.invalid_socket);
@@ -3614,7 +3652,7 @@ pub fn run(requested: Options) !void {
         .mysql => 3306,
         .mssql => 1433,
     };
-    listeners[0] = try tcp.listen(.{ 127, 0, 0, 1 }, options.port orelse default_port);
+    listeners[0] = try tcp.listen(listen_address, options.port orelse default_port);
     defer for (listeners[0..count]) |listener| tcp.close(listener);
     if (options.mysql_port) |port| {
         protocols[count] = .mysql;
@@ -3631,12 +3669,14 @@ pub fn run(requested: Options) !void {
     defer for (overflow_cancels) |*pending| pending.close();
     for (listeners[0..count], protocols[0..count]) |listener, protocol| {
         var buffer: [128]u8 = undefined;
-        const line = try sig.fmt.bufPrint(&buffer, "RAMSQL {s} 127.0.0.1:{d}\n", .{ @tagName(protocol), try tcp.localPort(listener) });
+        const line = try sig.fmt.bufPrint(&buffer, "RAMSQL {s} {d}.{d}.{d}.{d}:{d}\n",
+            .{ @tagName(protocol), listen_address[0], listen_address[1], listen_address[2], listen_address[3], try tcp.localPort(listener) });
         try sig.io.File.stdout().writeStreamingAll(.{}, line);
     }
     defer for (clients) |*client| if (client.socket != tcp.invalid_socket) {
         client.close();
     };
+    if (options.inline_reactor) return runInline(options, listeners[0]);
     if (parallel) return runParallel(options, listeners[0..count], protocols[0..count]);
     // Probe once at startup, then accept only after readiness. Queues that
     // exceed the bounded accept batch stay readable on the next poll. The

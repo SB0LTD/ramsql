@@ -108,6 +108,33 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const mysql_path = try zpm.modulePath("src/db/mysql.sig", &mysql_buf);
     const tds_path = try zpm.modulePath("src/db/tds.sig", &tds_buf);
     const tcp_path = try zpm.modulePath("src/platform/tcp_server.sig", &tcp_buf);
+    var transport_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    var xdp_paths: [4][sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const xdp_enabled = if (ctx.options.getValue("xdp-lab")) |value|
+        std.mem.eql(u8, value, "true")
+    else
+        false;
+    const app_tcp_path = if (xdp_enabled) blk: {
+        if (!std.mem.eql(u8, target_os, "linux")) return error.UnsupportedPlatform;
+        const path = try zpm.modulePath("src/platform/xdp_tcp_server_linux.sig", &transport_buf);
+        const transport = try ctx.addModule("tcp_server", path);
+        try ctx.addImport(transport, "tcp_kernel", tcp_path);
+        const queue_path = try zpm.modulePath("src/platform/xdp_queue_linux.sig", &xdp_paths[0]);
+        const tcp_stack_path = try zpm.modulePath("src/net/tcp.sig", &xdp_paths[1]);
+        const ipv4_path = try zpm.modulePath("src/net/ipv4.sig", &xdp_paths[2]);
+        const checksum_path = try zpm.modulePath("src/net/checksum.sig", &xdp_paths[3]);
+        _ = try ctx.addModule("xdp_queue", queue_path);
+        _ = try ctx.addModule("net_checksum", checksum_path);
+        const tcp_stack = try ctx.addModule("net_tcp", tcp_stack_path);
+        const ipv4_stack = try ctx.addModule("net_ipv4", ipv4_path);
+        try ctx.addImport(tcp_stack, "net_checksum", checksum_path);
+        try ctx.addImport(tcp_stack, "net_ipv4", ipv4_path);
+        try ctx.addImport(ipv4_stack, "net_checksum", checksum_path);
+        try ctx.addImport(transport, "xdp_queue", queue_path);
+        try ctx.addImport(transport, "net_tcp", tcp_stack_path);
+        try ctx.addImport(transport, "net_ipv4", ipv4_path);
+        break :blk path;
+    } else tcp_path;
     const store_path = try zpm.modulePath("src/db/store.sig", &store_buf);
     var registry_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const registry_path = try zpm.modulePath("src/db/database_registry.sig", &registry_buf);
@@ -253,7 +280,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("postgres_tls_stream", tls_path),
             importEntry("mysql", mysql_path),
             importEntry("tds", tds_path),
-            importEntry("tcp_server", tcp_path),
+            importEntry("tcp_server", app_tcp_path),
             importEntry("db_store", store_path),
             importEntry("database_registry", registry_path),
             importEntry("scram", scram_path),
@@ -405,7 +432,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
             .optimize = ctx.optimize,
             .target = null,
-            .imports = &.{ importEntry("sql", sql_path), importEntry("postgres", pg_path), importEntry("mysql", mysql_path), importEntry("tds", tds_path), importEntry("db_store", store_path), importEntry("scram", scram_path), importEntry("durable_log", durable_log_path), importEntry("db_file", db_file_path), importEntry("entropy", entropy_path), importEntry("stream_server", stream_path), importEntry("profile", profile_path), importEntry("tcp_server", tcp_path), importEntry("wall_clock", wall_clock_path) },
+            .imports = &.{ importEntry("sql", sql_path), importEntry("postgres", pg_path), importEntry("mysql", mysql_path), importEntry("tds", tds_path), importEntry("db_store", store_path), importEntry("scram", scram_path), importEntry("durable_log", durable_log_path), importEntry("db_file", db_file_path), importEntry("entropy", entropy_path), importEntry("stream_server", stream_path), importEntry("profile", profile_path), importEntry("tcp_server", app_tcp_path), importEntry("wall_clock", wall_clock_path) },
             .compiler_path = "",
         });
         const contract = try ctx.addStep("test-" ++ name, "contract-" ++ name, &runBinary);

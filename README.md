@@ -20,6 +20,18 @@ summary budget and when the statement requires a different snapshot.
 
 ## Quick start
 
+### Experimental AF_XDP lab build
+
+On Linux, `sig build -Dxdp-lab=true -Doptimize=ReleaseFast` enables the
+packet-backed TCP listener. Use a dedicated veth interface in a private
+network namespace with a statically configured Ethernet peer. The process
+needs permission to create AF_XDP sockets and attach the XDP program.
+
+Pass `--workers 1 --memory --protocol postgres --xdp-link
+IFINDEX,IP,LOCAL_MAC,PEER_MAC,copy` to select the copy-mode packet path.
+The prototype uses one packet queue, IPv4 and plaintext sessions. It is
+intended for transport testing with ordinary PostgreSQL clients.
+
 Select the `0.4.1` prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
 Verify the archive against `SHA256SUMS.txt` and review the bundled manifest and
 qualification reports. Inspect the machine budget before opening a listener.

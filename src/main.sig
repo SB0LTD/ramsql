@@ -216,6 +216,12 @@ fn run(init: std.process.Init.Minimal) !u8 {
         } else if (same(arg, "--reactor-cpu-locality")) {
             options.reactor_cpu_locality = true;
             has_server_options = true;
+        } else if (same(arg, "--xdp-link")) {
+            options.xdp_link = try args.next() orelse return error.UnknownArgument;
+            has_server_options = true;
+        } else if (same(arg, "--inline-reactor")) {
+            options.inline_reactor = true;
+            has_server_options = true;
         } else if (same(arg, "--insecure-local")) {
             options.insecure_local = true;
             has_server_options = true;
