@@ -492,6 +492,28 @@ def out_of_line_values(binary, artifacts):
             pg.close()
 
 
+def mixed_version_crash(binary, artifacts, profile):
+    options = wire.mixed_version_options(profile)
+    body = "r" * (profile["text_bytes"] + 33)
+    wal = artifacts / "mixed-payloads.wal"
+    with DurableServer(binary, wal, create=True, storage_options=options) as server:
+        pg = server.connect()
+        try:
+            pg.ok("CREATE TABLE mixed (id INT PRIMARY KEY, size INT, rev INT, body TEXT)")
+            pg.ok(f"INSERT INTO mixed VALUES (1,{len(body)},0,'{body}'), (2,NULL,0,NULL)")
+            pg.ok("BEGIN", status=b"T")
+            pg.ok("UPDATE mixed SET rev=1,body='pending' WHERE id=1", status=b"T")
+            server.crash()
+        finally:
+            pg.close()
+    with DurableServer(binary, wal, storage_options=options) as server:
+        pg = server.connect()
+        try:
+            pg.ok("SELECT id,rev,body FROM mixed ORDER BY id", [["1", "0", body], ["2", "0", None]])
+        finally:
+            pg.close()
+
+
 def main():
     global cases
     parser = argparse.ArgumentParser(description=__doc__)
@@ -528,6 +550,7 @@ def main():
               and first_bank["secondary_hashes"] == 0, "packed replay needs the lean integral layout")
         prepared_transactions(binary, packed, storage_options=storage_options)
         reopen_packed_hash_layouts(binary, packed, profile["tables"])
+        mixed_version_crash(binary, packed, profile)
     wal = artifacts / "database.wal"
     expected = [["1", "autocommit"], ["2", "transaction"], ["3", "literal; newline\nkept"]]
     with DurableServer(binary, wal, create=True) as server:

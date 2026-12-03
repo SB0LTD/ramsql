@@ -16,6 +16,10 @@ later binary.
   are resolved at the statement snapshot.
 - Increase the hosted summary budget to 256 groups per supported column.
   Queries fall back to ordinary execution when the summary budget fills.
+- Add opt-in `--mixed-version-banks` for schemas with a mix of numeric,
+  text, and binary columns. Typed row storage uses a null bitmap and the
+  existing value region for long payloads. Configure each table's word
+  budget as described in [capacity planning](CAPACITY.md).
 - Two matched local eight-client trials of the original dbMeter
   sales-by-region query improved throughput by 46× and 93×. Both builds used
   the 256-group budget and passed the original correctness checks.

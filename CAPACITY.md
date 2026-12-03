@@ -349,11 +349,28 @@ selects a dense split payload. The list defaults to all zeros. Each positive
 value reserves that many 8-byte words per row version.
 
 Integral banks hold SMALLINT (2 bytes), INT and OID (4 bytes), DATE (4 bytes)
-and BIGINT (8 bytes). Add one bit per column for null state, round the bitmap
-up to whole bytes, then round the combined payload up to whole words. Other
-column types require a dense bank. CREATE chooses the first compatible free
-bank in slot order. Row, version, index, and query workspace budgets still
-apply separately. The compact scan sidecar is independent of this setting.
+and BIGINT (8 bytes). Bounded VARCHAR and CHAR can also fit when their inline
+slot uses at most 255 data bytes. Add one bit per column for null state, round
+the bitmap up to whole bytes, then round the combined payload up to whole
+words. CREATE chooses the first compatible free bank in slot order. Row,
+version, index, and query workspace budgets apply separately. The compact
+scan sidecar is independent of this setting.
+
+Use `--mixed-version-banks` with `--table-integral-words` to admit BOOLEAN,
+REAL, DOUBLE PRECISION, TIMESTAMP, TIMESTAMPTZ, TIME, TEXT, VARCHAR, CHAR,
+BYTEA, JSONB, and XML in the typed slots. Wide variable-length slots store
+one native word for the length and reserve `-Dtext-bytes` bytes for inline
+data, with room for a native pointer. Long values use the existing bounded
+value heap and follow its limits. On a 64-bit release build with
+`-Dtext-bytes=200`, a table with three INT columns and one TEXT column
+requires 28 words per version. The schema's null bitmap, 12 integer bytes,
+and 208 text bytes total 221 bytes before rounding to 224.
+
+The same executable supports dense and typed banks. A zero word count still
+selects dense storage for schemas that need it. The mixed flag changes which
+schemas can use a typed slot, so retain it along with the per-slot budgets
+when reopening an existing deployment. WAL stores logical values and the
+usual version changes.
 
 Inspect `integral_version_banks`, `table_integral_words`, and `backing_bytes`
 with `--capabilities` before launching. Preserve the complete slot profile and
