@@ -1127,11 +1127,26 @@ const Client = struct {
         self.connection.read_context=context;self.connection.running_statement=true;
         defer {self.connection.read_context=null;self.connection.running_statement=false;self.read_deadline=null;}
         const output=self.output[self.output_len..];
-        const fused_reply = if (key_exchange) |exchange|
+        var fused_reply = if (key_exchange) |exchange|
             try session.handleDetachedKeyExchange(&self.connection, exchange, output)
         else
             null;
-        if (prepared_only and fused_reply == null) return false;
+        if (inline_postgres and !prepared_only and fused_reply == null) {
+            const exchange = key_exchange orelse return false;
+            // The serialized Bind path does not populate detached plans.
+            // Train this cache only after the fused lookup reports a miss.
+            // A failed bind of a PK plan leaves the whole exchange to SQL.
+            const parameter: sql.DataType = switch (exchange.key.oid) {
+                20 => .integer,
+                21 => .smallint,
+                23 => .integer32,
+                else => return false,
+            };
+            if (!(context.preparePrimaryKey(&store.database, exchange.key.source, snapshot, parameter) catch false))
+                return false;
+            fused_reply = try session.handleDetachedKeyExchange(&self.connection, exchange, output);
+        }
+        if ((prepared_only or inline_postgres) and fused_reply == null) return false;
         const reply = if (fused_reply) |completed| completed else if (prepared_primary_key)
             try session.handleDetachedExecuteSync(&self.connection, input, output)
         else if (candidate == .describe and comptime @hasDecl(PG, "handleDetachedDescribeExecuteSync"))
