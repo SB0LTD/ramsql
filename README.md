@@ -7,15 +7,20 @@ multiple dialects. Its engine, shared transactions, persistence and wire codecs
 are real implementations. There is no SQLite backend, database subprocess,
 query-result mock, heap allocator or garbage collector in the runtime.
 
-**Supremacy (`0.4.0-supremacy.1`) is a prerelease for controlled testing,
+**RAMSQL `0.4.1` is a qualified prerelease for controlled testing,
 benchmarking and review.** PostgreSQL is the default protocol and semantic
 reference. MySQL and SQL Server/TDS are experimental adapters over the shared
 SQL subset. See the [compatibility inventory](compatibility/GAP_CLOSING_PLAN.md)
 and [roadmap](ROADMAP.md) for the remaining production work.
 
+RAMSQL can use exact committed group totals for eligible filtered aggregates
+and grouped joins to unique dimension keys. Hosted builds keep up to 256
+groups per supported column. Queries use ordinary execution beyond that
+summary budget and when the statement requires a different snapshot.
+
 ## Quick start
 
-Select the Supremacy prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
+Select the `0.4.1` prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
 Verify the archive against `SHA256SUMS.txt` and review the bundled manifest and
 qualification reports. Inspect the machine budget before opening a listener.
 ```sh
@@ -368,7 +373,9 @@ secondary listeners and prepared transactions have separate admission limits.
 
 Hosted release binaries include integral bank support. For a source build, use
 `-Dintegral-version-banks=true`. Set each typed slot's word width with
-`--table-integral-words`. Add `--typed-bank-memory-profile` to omit the
+`--table-integral-words`. The experimental `--mixed-version-banks` option
+allows common scalar types and variable-length values such as TEXT and BYTEA
+in a compact typed row. Add `--typed-bank-memory-profile` to omit the
 committed column projection and secondary hash regions from those typed slots.
 Queries use exact committed summaries or ordinary MVCC execution. Materialized
 joins, sorts and other general execution can exhaust the supplied workspace.

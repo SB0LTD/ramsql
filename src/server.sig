@@ -93,6 +93,7 @@ pub const Options = struct {
     table_rows: ?[profile.tables]usize = null,
     table_versions: ?[profile.tables]usize = null,
     table_integral_words: ?[profile.tables]usize = null,
+    mixed_version_banks: bool = false,
     typed_bank_memory_profile: bool = false,
     packed_hash_load_75: bool = false,
     query_refs: ?usize = null,
@@ -2825,7 +2826,7 @@ fn storagePlan(options: Options) !StoragePlan {
         options.mysql_port != null or options.mssql_port != null or options.auth_catalog_role or options.auth_credentials_file != null)) return error.InvalidServerOptions;
     if (options.max_prepared_transactions >= Store.prepared_capacity or (options.memory and options.max_prepared_transactions != 0)) return error.InvalidServerOptions;
     if (!profile.integral_version_banks and options.table_integral_words != null) return error.InvalidServerOptions;
-    if ((options.typed_bank_memory_profile or options.packed_hash_load_75) and options.table_integral_words == null)
+    if ((options.mixed_version_banks or options.typed_bank_memory_profile or options.packed_hash_load_75) and options.table_integral_words == null)
         return error.InvalidServerOptions;
     if (options.query_refs) |refs| {
         if (!options.typed_bank_memory_profile or refs == 0 or refs > 0x7fffffff) return error.InvalidServerOptions;
@@ -2846,6 +2847,7 @@ fn storagePlan(options: Options) !StoragePlan {
         }
         if (budget.integral_row_words != 0) {
             typed_banks = true;
+            budget.mixed_version_rows = options.mixed_version_banks;
             budget.hash_load = if (options.packed_hash_load_75) .three_quarters else .half;
             if (options.typed_bank_memory_profile) {
                 budget.omit_compact_scan = true;
@@ -2855,7 +2857,8 @@ fn storagePlan(options: Options) !StoragePlan {
         if (!budget.omit_compact_scan and rows >= projected_cache_min_scan_rows) has_large_projection = true;
         max_rows=@max(max_rows,rows); max_versions=@max(max_versions,versions);
     }
-    if ((options.typed_bank_memory_profile or options.packed_hash_load_75) and !typed_banks) return error.InvalidServerOptions;
+    if ((options.mixed_version_banks or options.typed_bank_memory_profile or options.packed_hash_load_75) and !typed_banks)
+        return error.InvalidServerOptions;
     const workspace_refs = Raw.queryReferenceCount(options.work_rows) catch return error.InvalidServerOptions;
     const ref_count = if (options.typed_bank_memory_profile) options.query_refs orelse workspace_refs else @max(max_rows * 4, workspace_refs);
     const table_bytes = try Raw.backingBytesFor(budgets, ref_count);
@@ -2946,6 +2949,10 @@ fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StorageP
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"large_object_pages\":{d},\"large_object_version_slots\":{d},\"large_object_backing_bytes\":{d}",
         .{ options.large_object_pages, if (plan.large_object_layout) |layout| layout.versions else 0, if (plan.large_object_layout) |layout| layout.bytes else 0 }));
+    try out.writeStreamingAll(.{}, if (options.mixed_version_banks)
+        ",\"mixed_version_banks\":true"
+    else
+        ",\"mixed_version_banks\":false");
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"typed_bank_memory_profile\":{s},\"query_refs\":{d},\"query_reference_bytes\":{d},\"read_context_payload_bytes_per_worker\":{d},\"max_prepared_transactions\":{d},\"prepared_transactions_ceiling\":{d},\"database_cluster\":{s},\"cluster_database_ceiling\":{d},\"compact_version_stamps\":{s},\"storage_version_bytes\":{d},\"packed_hash_load_percent\":{d},\"table_storage\":[",
         .{ if (options.typed_bank_memory_profile) "true" else "false", plan.refs, plan.refs * @sizeOf(u32), read_payload, options.max_prepared_transactions, Store.prepared_capacity - 1, if (options.database_cluster) "true" else "false", cluster_capacity, if (profile.compact_version_stamps) "true" else "false", @sizeOf(Raw.StorageVersion), @as(u8, if (options.packed_hash_load_75) 75 else 50) }));

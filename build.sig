@@ -179,7 +179,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const versions = ctx.option(usize, "versions", "Row-version slots per table (must exceed rows)") orelse rows * 2;
     const timezones = ctx.option(usize, "timezones", "Cached named time zones (16 KiB each)") orelse 8;
     const work_rows = ctx.option(usize, "work-rows", "Query workspace rows for sorts, groups, joins and CTEs (2 x 8 cells each)") orelse rows;
-    const summary_groups = ctx.option(usize, "summary-groups", "Optional exact committed groups per supported column (0 disables group synopses; SQL falls back beyond budget)") orelse 64;
+    const summary_groups = ctx.option(usize, "summary-groups", "Optional exact committed groups per supported column (0 disables group synopses; SQL falls back beyond budget)") orelse 256;
     const compact_integral_scans = ctx.option(bool, "compact-integral-scans", "Maintain caller-backed committed integer columns for analytical scans") orelse true;
     const integral_version_banks = ctx.option(bool, "integral-version-banks", "Enable experimental per-table integral version storage") orelse false;
     const compact_version_stamps = ctx.option(bool, "compact-version-stamps", "Use opt-in 32-byte external MVCC version headers") orelse false;

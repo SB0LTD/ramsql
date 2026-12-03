@@ -6,6 +6,25 @@ later binary.
 
 ## Unreleased
 
+## 0.4.1
+
+- Use existing committed group totals for eligible filtered `COUNT`, integer
+  `SUM` and integer `AVG`. Older snapshots and transactions with pending
+  writes use ordinary execution.
+- Combine fact-key totals before two- and three-table joins to unique keys
+  when the query groups by supported dimension columns. The dimension rows
+  are resolved at the statement snapshot.
+- Increase the hosted summary budget to 256 groups per supported column.
+  Queries fall back to ordinary execution when the summary budget fills.
+- Add opt-in `--mixed-version-banks` for schemas with a mix of numeric,
+  text, and binary columns. Typed row storage uses a null bitmap and the
+  existing value region for long payloads. Configure each table's word
+  budget as described in [capacity planning](CAPACITY.md).
+- Two matched local eight-client trials of the original dbMeter
+  sales-by-region query improved throughput by 46× and 93×. Both builds used
+  the 256-group budget and passed the original correctness checks.
+  [Measurements](https://github.com/SB0LTD/zpm/pull/402)
+
 ## 0.4.0-supremacy.1 — Supremacy
 
 - Add the Linux receive-CPU reactor policy for eligible plaintext PostgreSQL

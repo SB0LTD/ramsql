@@ -1,6 +1,6 @@
-# Supremacy — RAMSQL 0.4.0-supremacy.1
+# RAMSQL 0.4.1
 
-Supremacy is a prerelease for controlled testing, benchmarking and review.
+RAMSQL 0.4.1 is a prerelease for controlled testing, benchmarking and review.
 PostgreSQL is the default. The allocator-free Sig runtime includes shared SQL,
 MVCC, WAL and SCRAM. MySQL and SQL Server/TDS remain experimental.
 
@@ -8,12 +8,19 @@ Linux receive-CPU routing preserves prepared statements and backend identity
 through a reactor handoff. The separate ZPM loopback probe provides optional
 same-host TCP redirection for eligible plaintext connections.
 
-The qualified beta.3 predecessor with scoped duplex redirection and the read
-cache off reached 2.64× and 2.93× the fastest reference in dbMeter’s original
-eight-client primary-key cases at 100,000 and 1,000,000 rows. All original
-correctness checks and three 60-second trials per engine passed. The full
-original suite is a separate qualification.
-[Lookup evidence](https://github.com/benor1470/dbMeter/actions/runs/46919210144).
+Eligible filtered aggregates and grouped two- and three-table joins reuse
+exact committed group totals. A fact group joins to its visible dimension rows
+once, and the executor combines the stored counts and integral totals by the
+dimension labels. The hosted builds hold up to 256 groups per supported
+column. Queries use ordinary execution when their shape, snapshot or group
+count requires it. [ZPM implementation](https://github.com/SB0LTD/zpm/pull/402)
+
+Two local matched eight-client trials on the original dbMeter sales-by-region
+query saw throughput gains of 46× and 93× over the earlier RamSQL engine.
+Median p99 fell from 13.7 ms to 0.39 ms. Both builds used the 256-group profile
+and passed all seven original correctness checks. These measurements cover
+that query. The full-suite 2× requirement remains open.
+[Focused measurements](https://github.com/SB0LTD/zpm/pull/402)
 
 ## What to try
 
