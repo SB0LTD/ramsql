@@ -76,6 +76,8 @@ pub const Options = struct {
     reactor_stats: bool = false,
     /// Linux placement within an existing one-CPU-per-worker mask.
     reactor_cpu_locality: bool = false,
+    /// Adjust hot plaintext readiness waits to the observed delivery interval.
+    reactor_paced_wait: bool = false,
     /// Linux: back large fully charged regions (the store) with transparent
     /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
     huge_pages: bool = true,
@@ -2301,6 +2303,7 @@ var reactors: [max_reactors]Reactor = @splat(.{});
 
 fn validateWorkers(options: Options) !void {
     if (options.workers == 0 or options.workers > max_reactors or options.workers > options.max_clients) return error.InvalidServerOptions;
+    if (options.reactor_paced_wait and options.workers < 2) return error.InvalidServerOptions;
     if (options.database_cluster and options.workers != 1) return error.InvalidServerOptions;
     if (options.read_cache_bytes != 0 and options.workers < 2) return error.InvalidServerOptions;
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
@@ -2376,6 +2379,8 @@ const Reactor = struct {
     spin_limit_ns: i64 = 0,
     spin_window_ns: i64 = 0,
     last_io: i64 = 0,
+    paced_wait: bool = false,
+    recent_gap_ns: i64 = 12000,
     received: bool = false,
     received_into_empty: bool = false,
     /// Steady-state passes reuse the last full pass's wait set while every
@@ -2422,7 +2427,10 @@ const Reactor = struct {
             return;
         }
         if (timeout_ms != 0 and self.spin_window_ns != 0 and start - self.last_io < self.spin_window_ns) {
-            const until = @min(self.last_io + self.spin_window_ns, start + @as(i64, timeout_ms) * 1000000);
+            const paced = self.paced_wait and self.settled;
+            const window = if (paced) @min(self.spin_window_ns,
+                @max(min_spin_window_ns, self.recent_gap_ns * 3)) else self.spin_window_ns;
+            const until = @min(self.last_io + window, start + @as(i64, timeout_ms) * 1000000);
             // One plaintext socket that only reads: its receive attempt is
             // the probe (no separate readiness call before the data).
             const single: ?*Client = if (sockets.len == 1 and readable[0] and !writable[0] and clients[owners[0]].transport == null) &clients[owners[0]] else null;
@@ -2431,7 +2439,9 @@ const Reactor = struct {
             @memcpy(want_read[0..sockets.len], readable);
             @memcpy(want_write[0..sockets.len], writable);
             var first = true;
+            var pause_count: usize = 2;
             while (true) {
+                var short_yield = false;
                 if (!first) {
                     const before = sig.os.clockMonotonicNs();
                     if (before >= until) break;
@@ -2440,7 +2450,8 @@ const Reactor = struct {
                     // Nothing else wanted this processor: pace the next
                     // probe with pause hints instead of back-to-back system
                     // calls, leaving a sibling hardware thread its units.
-                    if (sig.os.clockMonotonicNs() - before < 2000) {
+                    short_yield = sig.os.clockMonotonicNs() - before < 2000;
+                    if (!paced and short_yield) {
                         for (0..32) |_| std.atomic.spinLoopHint();
                     }
                 }
@@ -2455,12 +2466,19 @@ const Reactor = struct {
                         self.received_into_empty = before == 0;
                         return;
                     }
-                    continue;
+                } else {
+                    @memcpy(readable, want_read[0..sockets.len]);
+                    @memcpy(writable, want_write[0..sockets.len]);
+                    _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, 0);
+                    for (readable, writable) |r, w| if (r or w) return;
                 }
-                @memcpy(readable, want_read[0..sockets.len]);
-                @memcpy(writable, want_write[0..sockets.len]);
-                _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, 0);
-                for (readable, writable) |r, w| if (r or w) return;
+                if (paced and short_yield) {
+                    // A cheap yield can return after data arrived on another
+                    // CPU. Probe before backing off, and pay for a longer
+                    // pause only after successive empty probes.
+                    for (0..pause_count) |_| std.atomic.spinLoopHint();
+                    pause_count = @min(pause_count * 2, 32);
+                }
             }
             @memcpy(readable, want_read[0..sockets.len]);
             @memcpy(writable, want_write[0..sockets.len]);
@@ -2490,6 +2508,8 @@ const Reactor = struct {
     fn run(self: *Reactor, comptime local_admission: bool) !void {
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
+        if (self.paced_wait)
+            std.debug.print("reactor {d} adaptive receive pacing enabled\n", .{self.index});
         const first_slot = if (self.locality_enabled) 0 else self.index;
         const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
@@ -2630,7 +2650,16 @@ const Reactor = struct {
                 if (!client.settled()) settled = false;
             }
             self.settled = settled;
-            if (progress) self.last_io = pass_clock;
+            if (progress) {
+                if (self.paced_wait and settled and self.last_io != 0) {
+                    const gap = pass_clock - self.last_io;
+                    // Idle intervals are handled by the existing timeout.
+                    // Use a bounded mean of the active exchange intervals.
+                    if (gap > 0 and gap <= 64000)
+                        self.recent_gap_ns += @divTrunc(gap - self.recent_gap_ns, 8);
+                }
+                self.last_io = pass_clock;
+            }
         }
     }
     fn owns(self: *const Reactor, client: *const Client) bool {
@@ -2675,6 +2704,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         reactor.* = .{
             .index = index, .reader = .{ .slot = index }, .idle_ms = options.idle_ms,
             .locality_enabled = options.reactor_cpu_locality,
+            .paced_wait = options.reactor_paced_wait,
             .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000,
             .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000,
         };
