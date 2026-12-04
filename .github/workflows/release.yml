@@ -186,14 +186,35 @@ jobs:
           case "$RAMSQL_OPTIMIZE" in ReleaseFast|ReleaseSafe) ;; *) echo "unsupported optimize mode: $RAMSQL_OPTIMIZE" >&2; exit 1 ;; esac
           "$SIG" build -Doptimize="$RAMSQL_OPTIMIZE" \
             --prefix ".sig-cache/release/$TARGET_SLUG" "${args[@]}"
+      - name: Build the pinned Linux PostgreSQL launcher
+        if: matrix.slug == 'x86_64-linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v llvm-mc-18 || ! command -v llvm-objcopy-18; then
+            sudo apt-get update
+            sudo apt-get install -y llvm-18
+          fi
+          read -r archive_url archive_sha < <(PYTHONPATH=tools python -c 'from package_release import dependency_provenance; p = dependency_provenance(); print(p["archive"], p["sha256"])')
+          archive="$RUNNER_TEMP/canonical-zpm.tar.gz"
+          curl --fail --location --retry 3 "$archive_url" --output "$archive"
+          printf '%s  %s\n' "$archive_sha" "$archive" | sha256sum --check --strict -
+          zpm="$RUNNER_TEMP/canonical-zpm"
+          mkdir -p "$zpm"
+          tar -xf "$archive" --strip-components=1 -C "$zpm"
+          bash "$zpm/tools/build-pg-local.sh" "$SIG" ".sig-cache/release/$TARGET_SLUG"
       - name: Package deterministic archive with source, license and capability manifest
         shell: bash
         run: |
           set -euo pipefail
+          extra=()
+          if [[ "$TARGET_SLUG" == x86_64-linux ]]; then
+            extra+=(--local-launcher ".sig-cache/release/$TARGET_SLUG/pg-local-launcher")
+          fi
           python tools/package_release.py package --target "$TARGET_SLUG" \
             --binary ".sig-cache/release/$TARGET_SLUG/bin/$TARGET_BINARY" \
             --output dist --revision "$SOURCE_REVISION" --source-date-epoch "$SOURCE_DATE_EPOCH" \
-            --optimize "$RAMSQL_OPTIMIZE"
+            --optimize "$RAMSQL_OPTIMIZE" "${extra[@]}"
       - name: Upload verified platform artifacts
         uses: actions/upload-artifact@v4
         with:

@@ -1,12 +1,14 @@
-# RAMSQL 0.4.1
+# RAMSQL 0.4.3
 
-RAMSQL 0.4.1 is a prerelease for controlled testing, benchmarking and review.
+RAMSQL 0.4.3 is a prerelease for controlled testing, benchmarking and review.
 PostgreSQL is the default. The allocator-free Sig runtime includes shared SQL,
 MVCC, WAL and SCRAM. MySQL and SQL Server/TDS remain experimental.
 
-Linux receive-CPU routing preserves prepared statements and backend identity
-through a reactor handoff. The separate ZPM loopback probe provides optional
-same-host TCP redirection for eligible plaintext connections.
+The x86-64 Linux archive includes the experimental local PostgreSQL launcher.
+Eligible prepared reads can encode multiple columns, including binary integers,
+variable-length text and NULL, from the same committed rows as the server.
+RamSQL admits a connection automatically once it has completed the qualifying
+request. The README documents the dedicated plaintext loopback setup.
 
 Eligible filtered aggregates and grouped two- and three-table joins reuse
 exact committed group totals. A fact group joins to its visible dimension rows
@@ -15,12 +17,11 @@ dimension labels. The hosted builds hold up to 256 groups per supported
 column. Queries use ordinary execution when their shape, snapshot or group
 count requires it. [ZPM implementation](https://github.com/SB0LTD/zpm/pull/402)
 
-Two local matched eight-client trials on the original dbMeter sales-by-region
-query saw throughput gains of 46× and 93× over the earlier RamSQL engine.
-Median p99 fell from 13.7 ms to 0.39 ms. Both builds used the 256-group profile
-and passed all seven original correctness checks. These measurements cover
-that query. The full-suite 2× requirement remains open.
-[Focused measurements](https://github.com/SB0LTD/zpm/pull/402)
+The development candidate passed all 16 original dbMeter performance cases
+against PostgreSQL and IRDB, along with the full-result correctness checks.
+The full run reported 7.78× and 4.68× the fastest reference for the eight-client
+primary-key lookups at 100,000 and 1,000,000 rows. These figures identify the
+tested development image. [Candidate CI evidence](https://github.com/benor1470/dbMeter/actions/runs/47389585016)
 
 ## What to try
 
@@ -38,8 +39,8 @@ The bundle records exact-image PostgreSQL qualification and durable benchmarks.
 - Use the published binary’s `--capabilities` report for its compiled profile
   and runtime budgets. PostgreSQL catalog, dialect and operational gaps remain
   tracked in the compatibility inventory.
-- PostgreSQL accepts loopback TCP with optional TLS and SCRAM. The same-host
-  redirect configuration measured above uses plaintext and a dedicated cgroup.
+- PostgreSQL accepts loopback TCP with optional TLS and SCRAM. The experimental
+  direct path uses plaintext and a dedicated cgroup.
 - Hosted PostgreSQL supports multiple read workers, bounded projection
   streaming and opt-in checkpoint publication with WAL rotation. General
   migration, replication and power-loss qualification remain open.

@@ -6,6 +6,18 @@ later binary.
 
 ## Unreleased
 
+## 0.4.3
+
+- Add automatic admission for eligible prepared PostgreSQL primary-key
+  reads on experimental Linux x86-64 loopback. The pure Sig reader encodes
+  binary integers, variable-length text, and NULL directly from committed rows.
+- Include the scoped PostgreSQL launcher in the x86-64 Linux archive. The
+  server uses its regular PostgreSQL path for requests outside the fast path.
+- Pass all 16 original dbMeter performance cases and the complete fetch-all
+  checks on the development candidate. The eight-client lookup leads in the
+  full run were 7.78× at 100,000 rows and 4.68× at 1,000,000 rows.
+  [Candidate CI evidence](https://github.com/benor1470/dbMeter/actions/runs/47389585016)
+
 ## 0.4.2
 
 - Use the fused read path for cached autocommit primary-key lookups when one
