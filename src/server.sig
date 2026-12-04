@@ -503,6 +503,9 @@ fn notePeer(client: *Client) void {
     client.peer_port = std.mem.bigToNative(u16, port_be);
 }
 const PG = pg.SessionWithAdmission(DB, true);
+const LocalInt32 = pg.local_key.CanonicalInt32(Raw.ReadContext.PackedPrimaryKeyLayout);
+var mapped_local_plans: []LocalInt32 = &.{};
+var mapped_store_bytes: []const u8 = &.{};
 const MySQL = mysql.Session(DB);
 const TDS = tds.Session(DB);
 const standard_capacity = 60;
@@ -658,6 +661,7 @@ const Client = struct {
     peer_address: [15]u8 = undefined,
     peer_address_len: u8 = 0,
     peer_port: ?i32 = null,
+    ordinary_bytes: u64 = 0,
     backend_start_us: ?i64 = null,
 
     /// PostgreSQL sends NotificationResponse to an idle LISTEN session
@@ -679,6 +683,7 @@ const Client = struct {
     }
 
     fn close(self: *Client) void {
+        if (mapped_local_plans.len != 0) self.localPlan().clear();
         self.surplus.drop();
         const active = self.state.load(.acquire) == 2;
         if (active) lockStore();
@@ -1159,6 +1164,10 @@ const Client = struct {
         if(reply.consumed>self.input_len or reply.written>output.len or reply.blocked or reply.cancel!=null) return error.InvalidReply;
         self.noteProtocolProgress(reply);
         if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
+        if (mapped_local_plans.len != 0 and fused_reply != null and reply.consumed == input.len and
+            self.output_len == 0 and self.transport == null and self.connection.transactionStatus() == 'I') {
+            if (key_exchange) |exchange| self.publishLocalInt32(context, exchange, input, output[0..reply.written], snapshot);
+        }
         self.output_len+=reply.written;self.closing=reply.close;
         // noteProtocolProgress already records the idle timer just as the
         // serialized lane does. flush arms it when ReadyForQuery drains.
@@ -1175,9 +1184,50 @@ const Client = struct {
     }
 
     fn consume(self: *Client, count: usize) void {
+        if (mapped_local_plans.len != 0) {
+            self.ordinary_bytes +|= count;
+            self.localPlan().clear();
+        }
         self.input_len -= count;
         self.input_start += count;
         if (self.input_len == 0) self.input_start = 0;
+    }
+
+    fn localPlan(self: *Client) *LocalInt32 {
+        const slot = (@intFromPtr(self) - @intFromPtr(clients.ptr)) / @sizeOf(Client);
+        return &mapped_local_plans[slot];
+    }
+
+    fn publishLocalInt32(self: *Client, context: *const Raw.ReadContext, exchange: PG.DetachedKeyExchange,
+        input: []const u8, response: []const u8, snapshot: Raw.Snapshot) void {
+        if (exchange.key.oid != 23 or exchange.formats.len != 2 or exchange.formats[1] != 1 or
+            !pg.local_key.int32Response(response)) return;
+        const value = exchange.localRequest(input) orelse return;
+        const epoch = (mapped_table_epoch orelse return).observe() orelse return;
+        const port = self.peer_port orelse return;
+        const cookie = tcp.socketCookie(self.socket) orelse return;
+        const view = context.cachedPackedPrimaryKeyView(&store.database, exchange.key.source, snapshot, .integer32) orelse return;
+        if (view.columns.len != 1) return;
+        const key = view.bank.field(view.bank.primary_column) orelse return;
+        const projected = view.bank.field(view.columns[0]) orelse return;
+        if (key.encoding != .integer or key.encoding.integer != 4 or
+            projected.encoding != .integer or projected.encoding.integer != 4) return;
+        const layout = view.bank.mappedLayout(mapped_store_bytes) orelse return;
+        self.localPlan().publish(.{
+            .arena_epoch = epoch,
+            .snapshot = snapshot.csn,
+            .backend_cookie = cookie,
+            .peer_port = @intCast(port),
+            .consumed = self.ordinary_bytes,
+            .key_offset = @intCast(key.offset),
+            .key_present_byte = @intCast(key.present_byte),
+            .key_present_mask = key.present_mask,
+            .output_offset = @intCast(projected.offset),
+            .output_present_byte = @intCast(projected.present_byte),
+            .output_present_mask = projected.present_mask,
+            .request = value,
+            .layout = layout,
+        });
     }
 
     fn armIdleTimeoutAfterFlush(self: *Client) void {
@@ -2266,6 +2316,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     }
     @memcpy(client.input[0..initial.len], initial);
     client.input_len = initial.len;
+    client.ordinary_bytes = 0;
     client.input_start = 0;
     client.output_len = 0;
     client.output_sent = 0;
@@ -3124,7 +3175,7 @@ pub fn describe(requested: Options) !void {
     try out.writeStreamingAll(.{}, ",\"table_backing_bytes\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{plan.table_bytes}));
     if (owned_pages.bpf_mapping_supported) {
-        const mapped_bytes = try std.math.add(usize, plan.table_bytes, owned_pages.bpf_page_bytes);
+        const mapped_bytes = try std.math.add(usize, plan.table_bytes, mappedTableHeader(options));
         try out.writeStreamingAll(.{}, ",\"experimental_table_map_bytes\":");
         try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{mapped_bytes}));
     }
@@ -3251,6 +3302,11 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
     return openStorageWithTables(options, backing, null);
 }
 
+fn mappedTableHeader(options: Options) usize {
+    const page = owned_pages.bpf_page_bytes;
+    return std.mem.alignForward(usize, page + options.max_clients * @sizeOf(LocalInt32), page);
+}
+
 fn openStorageWithTables(options: Options, backing: *owned_pages.Region, shared_tables: ?*owned_pages.Region) !void {
     const plan = try storagePlan(options);
     var table_bytes: ?[]u8 = null;
@@ -3259,12 +3315,13 @@ fn openStorageWithTables(options: Options, backing: *owned_pages.Region, shared_
     errdefer if (claimed) |epoch| epoch.close();
     if (options.table_map_fd) |fd| {
         const tables = shared_tables orelse return error.InvalidServerOptions;
-        const mapped_bytes = try std.math.add(usize, plan.table_bytes, owned_pages.bpf_page_bytes);
+        const header_bytes = mappedTableHeader(options);
+        const mapped_bytes = try std.math.add(usize, plan.table_bytes, header_bytes);
         try tables.mapBpf(&memory_ledger, fd, mapped_bytes);
         const header = try tables.memory.view(owned_pages.ReadPublication, 0, 1);
         if (!header[0].claim()) return error.TableMapAlreadyClaimed;
         claimed = &header[0];
-        table_bytes = tables.memory.bytes[owned_pages.bpf_page_bytes..][0..plan.table_bytes];
+        table_bytes = tables.memory.bytes[header_bytes..][0..plan.table_bytes];
     }
     const scratch_skip = if (table_bytes != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     try backing.reserve(&memory_ledger, plan.bytes - scratch_skip);
@@ -3671,6 +3728,8 @@ pub fn run(requested: Options) !void {
         null;
     defer {
         mapped_table_epoch = null;
+        mapped_local_plans = &.{};
+        mapped_store_bytes = &.{};
         if (publication) |epoch| epoch.close();
     }
     var workspace:owned_pages.Region=.{};
@@ -3730,6 +3789,9 @@ pub fn run(requested: Options) !void {
     }
     defer store.read_result_cache = null;
     if (publication) |epoch| {
+        mapped_local_plans = try shared_tables.memory.view(LocalInt32, owned_pages.bpf_page_bytes, options.max_clients);
+        @memset(mapped_local_plans, .{});
+        mapped_store_bytes = shared_tables.memory.bytes;
         epoch.publish();
         mapped_table_epoch = epoch;
     }
