@@ -83,6 +83,7 @@ pub const Options = struct {
     max_query_work: u64 = 0,
     /// Caller-selected budget for shared PostgreSQL read results.
     read_cache_bytes: usize = 0,
+    table_map_fd: ?i32 = null,
     /// Zero disables PostgreSQL prepared transactions. A positive limit
     /// reserves at least one ordinary transaction slot for other work.
     max_prepared_transactions: usize = 0,
@@ -2306,6 +2307,9 @@ fn validateWorkers(options: Options) !void {
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
     if (options.reactor_cpu_locality and (!locality_available or options.workers < 2 or options.tls_certificate_file != null))
         return error.ReactorLocalityUnsupported;
+    if (options.table_map_fd) |fd| {
+        if (!owned_pages.bpf_mapping_supported or fd <= 2 or options.database_cluster) return error.InvalidServerOptions;
+    }
 }
 
 fn inlinePostgres(options: Options) bool {
@@ -3094,6 +3098,8 @@ pub fn describe(requested: Options) !void {
     const out = sig.io.File.stdout();
     try out.writeStreamingAll(.{}, message[0..message.len-2]);
     var number: [32]u8 = undefined;
+    try out.writeStreamingAll(.{}, ",\"table_backing_bytes\":");
+    try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{plan.table_bytes}));
     try out.writeStreamingAll(.{}, ",\"postgres_tls_bytes_per_client\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{if (options.tls_certificate_file == null) @as(usize, 0) else @sizeOf(postgres_tls.Slot)}));
     try out.writeStreamingAll(.{}, ",\"postgres_scram_catalog_roles\":true,\"postgres_scram_credential_limit\":");
@@ -3214,29 +3220,44 @@ fn openData(options: Options) !void {
 }
 
 fn openStorage(options: Options,backing:*owned_pages.Region) !void {
+    return openStorageWithTables(options, backing, null);
+}
+
+fn openStorageWithTables(options: Options, backing: *owned_pages.Region, shared_tables: ?*owned_pages.Region) !void {
     const plan = try storagePlan(options);
-    try backing.reserve(&memory_ledger,plan.bytes);
+    var table_bytes: ?[]u8 = null;
+    if (options.table_map_fd) |fd| {
+        const tables = shared_tables orelse return error.InvalidServerOptions;
+        try tables.mapBpf(&memory_ledger, fd, plan.table_bytes);
+        table_bytes = tables.memory.bytes[0..plan.table_bytes];
+    }
+    errdefer if (shared_tables) |tables| tables.close() catch @panic("lost failed table mapping");
+    const scratch_skip = if (table_bytes != null) std.mem.alignBackward(usize, plan.table_bytes, 4096) else 0;
+    try backing.reserve(&memory_ledger, plan.bytes - scratch_skip);
     errdefer backing.close() catch @panic("lost failed storage ownership");
-    try bindStoragePlan(&store.database, &persistence.replay_scratch, &plan, backing.memory.bytes);
+    try bindStoragePlan(&store.database, &persistence.replay_scratch, &plan, backing.memory.bytes, table_bytes);
     if (recovery_buffer.len == 0) {
         try recovery_region.reserve(&memory_ledger, plan.transaction_bytes);
         recovery_buffer = recovery_region.memory.bytes[0..plan.transaction_bytes];
     }
 }
 
-fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const StoragePlan, bytes: []u8) !void {
-    try database.bindMemoryFor(bytes[0..plan.table_bytes], plan.budgets, plan.refs);
+fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const StoragePlan, bytes: []u8, shared_tables: ?[]u8) !void {
+    // Start the private part on the original page boundary so every
+    // existing subregion keeps the alignment used by the storage planner.
+    const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, 4096) else 0;
+    try database.bindMemoryFor(shared_tables orelse bytes[0..plan.table_bytes], plan.budgets, plan.refs);
     if (plan.large_object_layout) |layout| {
-        try database.bindLargeObjectPages(try layout.backing(bytes[plan.large_object_start..][0..layout.bytes]));
+        try database.bindLargeObjectPages(try layout.backing(bytes[plan.large_object_start - skip..][0..layout.bytes]));
     }
-    try database.bindWriteSets(bytes[plan.write_set_start..plan.replay_start], .{ .entries = plan.write_base,
+    try database.bindWriteSets(bytes[plan.write_set_start - skip..plan.replay_start - skip], .{ .entries = plan.write_base,
         .bulk_entries = if (plan.write_bulk_count != 0) plan.write_entries else 0, .bulk_count = plan.write_bulk_count });
-    try Raw.bindReplayScratch(replay, bytes[plan.replay_start..plan.cursor_start], plan.replay_entries);
-    try database.bindCursorMemory(bytes[plan.cursor_start..plan.cursor_end], plan.cursor_rows);
+    try Raw.bindReplayScratch(replay, bytes[plan.replay_start - skip..plan.cursor_start - skip], plan.replay_entries);
+    try database.bindCursorMemory(bytes[plan.cursor_start - skip..plan.cursor_end - skip], plan.cursor_rows);
     // Before recovery: replay stores the WAL's out-of-line values (tag 51)
     // in this heap.
-    if (plan.values.heap != 0) try database.bindValueMemory(bytes[plan.value_heap_start..][0..plan.values.heap],
-        bytes[plan.value_scratch_start..][0..plan.values.scratch], plan.values.max_value);
+    if (plan.values.heap != 0) try database.bindValueMemory(bytes[plan.value_heap_start - skip..][0..plan.values.heap],
+        bytes[plan.value_scratch_start - skip..][0..plan.values.scratch], plan.values.max_value);
 }
 
 fn clusterWalPath(oid: u32, buffer: []u8) ![]const u8 {
@@ -3264,7 +3285,7 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: 
     Store.mem_init.initFresh(ClusterStore, database);
     slot.database = database;
     try slot.backing.reserve(&memory_ledger, plan.bytes);
-    try bindStoragePlan(&database.store.database, &database.persistence.replay_scratch, &plan, slot.backing.memory.bytes);
+    try bindStoragePlan(&database.store.database, &database.persistence.replay_scratch, &plan, slot.backing.memory.bytes, null);
     try slot.workspace.reserve(&memory_ledger, plan.workspace_bytes);
     try database.store.database.bindWorkspaceMemory(slot.workspace.memory.bytes, cluster_options.work_rows);
     try slot.log_buffer.reserve(&memory_ledger, plan.transaction_bytes);
@@ -3606,8 +3627,10 @@ pub fn run(requested: Options) !void {
     }
     admission_timeout_ns = @as(i64,@min(options.idle_ms,1000)) * 1000000;
     var backing:owned_pages.Region=.{};
-    try openStorage(options,&backing);
+    var shared_tables: owned_pages.Region = .{};
+    try openStorageWithTables(options, &backing, &shared_tables);
     defer backing.close() catch @panic("lost database storage ownership");
+    defer shared_tables.close() catch @panic("lost database table mapping");
     var workspace:owned_pages.Region=.{};
     try workspace.reserve(&memory_ledger,plan.workspace_bytes);
     defer workspace.close() catch @panic("lost query workspace ownership");
