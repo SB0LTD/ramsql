@@ -84,6 +84,7 @@ pub const Options = struct {
     /// Caller-selected budget for shared PostgreSQL read results.
     read_cache_bytes: usize = 0,
     table_map_fd: ?i32 = null,
+    flow_map_fd: ?i32 = null,
     /// Zero disables PostgreSQL prepared transactions. A positive limit
     /// reserves at least one ordinary transaction slot for other work.
     max_prepared_transactions: usize = 0,
@@ -503,8 +504,10 @@ fn notePeer(client: *Client) void {
     client.peer_port = std.mem.bigToNative(u16, port_be);
 }
 const PG = pg.SessionWithAdmission(DB, true);
-const LocalInt32 = pg.local_key.CanonicalInt32(Raw.ReadContext.PackedPrimaryKeyLayout);
-var mapped_local_plans: []LocalInt32 = &.{};
+const LocalProjection = pg.local_key.CanonicalProjection(Raw.ReadContext.PackedPrimaryKeyLayout);
+const FlowRegistry = tcp.LocalFlowRegistry;
+var local_flows: if (FlowRegistry == void) void else ?FlowRegistry = if (FlowRegistry == void) {} else null;
+var mapped_local_plans: []LocalProjection = &.{};
 var mapped_store_bytes: []const u8 = &.{};
 const MySQL = mysql.Session(DB);
 const TDS = tds.Session(DB);
@@ -662,6 +665,8 @@ const Client = struct {
     peer_address_len: u8 = 0,
     peer_port: ?i32 = null,
     ordinary_bytes: u64 = 0,
+    local_admission: u64 = 0,
+    local_direct_seen: u64 = 0,
     backend_start_us: ?i64 = null,
 
     /// PostgreSQL sends NotificationResponse to an idle LISTEN session
@@ -1166,7 +1171,7 @@ const Client = struct {
         if(reply.consumed!=0) self.consume(reply.consumed) else if(self.input_len==self.input.len) return error.RequestTooLarge;
         if (mapped_local_plans.len != 0 and fused_reply != null and reply.consumed == input.len and
             self.output_len == 0 and self.transport == null and self.connection.transactionStatus() == 'I') {
-            if (key_exchange) |exchange| self.publishLocalInt32(context, exchange, input, output[0..reply.written], snapshot);
+            if (key_exchange) |exchange| self.publishLocalProjection(context, exchange, input, output[0..reply.written], snapshot);
         }
         self.output_len+=reply.written;self.closing=reply.close;
         // noteProtocolProgress already records the idle timer just as the
@@ -1193,25 +1198,32 @@ const Client = struct {
         if (self.input_len == 0) self.input_start = 0;
     }
 
-    fn localPlan(self: *Client) *LocalInt32 {
+    fn localPlan(self: *Client) *LocalProjection {
         const slot = (@intFromPtr(self) - @intFromPtr(clients.ptr)) / @sizeOf(Client);
         return &mapped_local_plans[slot];
     }
 
-    fn publishLocalInt32(self: *Client, context: *const Raw.ReadContext, exchange: PG.DetachedKeyExchange,
+    fn publishLocalProjection(self: *Client, context: *const Raw.ReadContext, exchange: PG.DetachedKeyExchange,
         input: []const u8, response: []const u8, snapshot: Raw.Snapshot) void {
-        if (exchange.key.oid != 23 or exchange.formats.len != 2 or exchange.formats[1] != 1 or
-            !pg.local_key.int32Response(response)) return;
+        if (exchange.key.oid != 23) return;
         const value = exchange.localRequest(input) orelse return;
         const epoch = (mapped_table_epoch orelse return).observe() orelse return;
         const port = self.peer_port orelse return;
         const cookie = tcp.socketCookie(self.socket) orelse return;
         const view = context.cachedPackedPrimaryKeyView(&store.database, exchange.key.source, snapshot, .integer32) orelse return;
-        if (view.columns.len != 1) return;
+        if (view.columns.len == 0 or view.columns.len > pg.local_key.columns_max) return;
         const key = view.bank.field(view.bank.primary_column) orelse return;
-        const projected = view.bank.field(view.columns[0]) orelse return;
-        if (key.encoding != .integer or key.encoding.integer != 4 or
-            projected.encoding != .integer or projected.encoding.integer != 4) return;
+        if (key.encoding != .integer or key.encoding.integer != 4) return;
+        var columns: [pg.local_key.columns_max]pg.local_key.Column = @splat(.{});
+        for (view.columns, 0..) |column, index| {
+            const projected = view.bank.field(column) orelse return;
+            if (projected.encoding == .integer) {
+                const format_index = if (exchange.formats.len == 2) 1 else index * 2 + 1;
+                if (format_index >= exchange.formats.len or exchange.formats[format_index] != 1) return;
+            }
+            columns[index] = toWireColumn(projected);
+        }
+        if (!pg.local_key.canonicalResponse(response, columns[0..view.columns.len])) return;
         const layout = view.bank.mappedLayout(mapped_store_bytes) orelse return;
         self.localPlan().publish(.{
             .arena_epoch = epoch,
@@ -1219,15 +1231,55 @@ const Client = struct {
             .backend_cookie = cookie,
             .peer_port = @intCast(port),
             .consumed = self.ordinary_bytes,
-            .key_offset = @intCast(key.offset),
-            .key_present_byte = @intCast(key.present_byte),
-            .key_present_mask = key.present_mask,
-            .output_offset = @intCast(projected.offset),
-            .output_present_byte = @intCast(projected.present_byte),
-            .output_present_mask = projected.present_mask,
+            .column_count = @intCast(view.columns.len),
+            .key = toWireColumn(key),
             .request = value,
             .layout = layout,
+            .columns = columns,
         });
+    }
+
+    fn toWireColumn(field: anytype) pg.local_key.Column {
+        var result: pg.local_key.Column = .{
+            .offset = @intCast(field.offset),
+            .bitmap_byte = @intCast(field.present_byte),
+            .bitmap_mask = field.present_mask,
+        };
+        switch (field.encoding) {
+            .integer => |width| result.width = width,
+            .text => |format| {
+                result.text_prefix = format.length_bytes;
+                result.text_capacity = @intCast(format.inline_bytes);
+            },
+        }
+        return result;
+    }
+
+    fn admitLocalProjection(self: *Client) void {
+        if (comptime FlowRegistry == void) return;
+        const registry = local_flows orelse return;
+        if (self.input_len != 0 or self.blocked or self.ordinary_bytes <= self.local_admission) return;
+        const slot = self.localPlan();
+        const sequence = @atomicLoad(u64, &slot.sequence, .monotonic);
+        if (sequence == 0 or sequence & 1 != 0 or slot.plan.consumed != self.ordinary_bytes) return;
+        if (!(mapped_table_epoch orelse return).current(slot.plan.arena_epoch)) return;
+        const offset = @intFromPtr(slot) - @intFromPtr(mapped_store_bytes.ptr);
+        const flow = &registry.entries[slot.plan.peer_port];
+        _ = flow.admit(slot.plan.backend_cookie, slot.plan.consumed, offset, &self.local_admission);
+    }
+
+    fn noteLocalActivity(self: *Client, now: i64) void {
+        if (comptime FlowRegistry == void) return;
+        const registry = local_flows orelse return;
+        if (self.local_admission == 0) return;
+        const port = self.peer_port orelse return;
+        const flow = &registry.entries[@intCast(port)];
+        const plan = self.localPlan();
+        if (@atomicLoad(u64, &flow.backend, .acquire) != plan.plan.backend_cookie) return;
+        const count = @atomicLoad(u64, &flow.direct, .monotonic);
+        if (count == self.local_direct_seen) return;
+        self.local_direct_seen = count;
+        self.touched = now;
     }
 
     fn armIdleTimeoutAfterFlush(self: *Client) void {
@@ -1275,6 +1327,7 @@ const Client = struct {
         }
         // ReadyForQuery enters the idle read phase only once output drains.
         self.armIdleTimeoutAfterFlush();
+        self.admitLocalProjection();
     }
 
     /// --reactor-stats: a response's last byte reached the kernel.
@@ -2317,6 +2370,8 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     @memcpy(client.input[0..initial.len], initial);
     client.input_len = initial.len;
     client.ordinary_bytes = 0;
+    client.local_admission = 0;
+    client.local_direct_seen = 0;
     client.input_start = 0;
     client.output_len = 0;
     client.output_sent = 0;
@@ -2381,6 +2436,11 @@ fn validateWorkers(options: Options) !void {
         return error.ReactorLocalityUnsupported;
     if (options.table_map_fd) |fd| {
         if (!owned_pages.bpf_mapping_supported or fd <= 2 or options.database_cluster) return error.InvalidServerOptions;
+    }
+    if (options.flow_map_fd) |fd| {
+        if (FlowRegistry == void or fd <= 2 or options.table_map_fd == null or options.protocol != .postgres or
+            options.tls_certificate_file != null or options.mysql_port != null or options.mssql_port != null)
+            return error.InvalidServerOptions;
     }
 }
 
@@ -2648,6 +2708,7 @@ const Reactor = struct {
                     client.pollResultStream(now);
                     client.expireSessionTimeout(now);
                     if (!client.activeAfterService()) continue;
+                    client.noteLocalActivity(now);
                     if (client.blocked) client.touched = now;
                     if (now-client.touched >= @as(i64,self.idle_ms)*1000000) {
                         client.close();
@@ -3304,7 +3365,7 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
 
 fn mappedTableHeader(options: Options) usize {
     const page = owned_pages.bpf_page_bytes;
-    return std.mem.alignForward(usize, page + options.max_clients * @sizeOf(LocalInt32), page);
+    return std.mem.alignForward(usize, page + options.max_clients * @sizeOf(LocalProjection), page);
 }
 
 fn openStorageWithTables(options: Options, backing: *owned_pages.Region, shared_tables: ?*owned_pages.Region) !void {
@@ -3789,12 +3850,19 @@ pub fn run(requested: Options) !void {
     }
     defer store.read_result_cache = null;
     if (publication) |epoch| {
-        mapped_local_plans = try shared_tables.memory.view(LocalInt32, owned_pages.bpf_page_bytes, options.max_clients);
+        mapped_local_plans = try shared_tables.memory.view(LocalProjection, owned_pages.bpf_page_bytes, options.max_clients);
         @memset(mapped_local_plans, .{});
         mapped_store_bytes = shared_tables.memory.bytes;
         epoch.publish();
         mapped_table_epoch = epoch;
     }
+    if (comptime FlowRegistry != void) if (options.flow_map_fd) |fd| {
+        local_flows = try FlowRegistry.open(fd);
+    };
+    defer if (comptime FlowRegistry != void) {
+        if (local_flows) |flows| flows.close();
+        local_flows = null;
+    };
     try tcp.init();
     defer tcp.deinit();
     var listeners: [3]tcp.Socket = @splat(tcp.invalid_socket);
@@ -3870,6 +3938,7 @@ pub fn run(requested: Options) !void {
             client.pollResultStream(now);
             client.expireSessionTimeout(now);
             if (client.socket == tcp.invalid_socket) continue;
+            client.noteLocalActivity(now);
             // The idle timeout does not apply while a statement waits.
             if (client.blocked) client.touched = now;
             if (now - client.touched >= @as(i64, options.idle_ms) * 1000000) {

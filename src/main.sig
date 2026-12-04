@@ -221,6 +221,11 @@ fn run(init: std.process.Init.Minimal) !u8 {
             const value = try args.next() orelse return error.InvalidServerOptions;
             options.table_map_fd = try fmt.parseInt(i32, value, 10);
             has_server_options = true;
+        } else if (same(arg, "--experimental-flow-map-fd")) {
+            if (options.flow_map_fd != null) return error.InvalidServerOptions;
+            const value = try args.next() orelse return error.InvalidServerOptions;
+            options.flow_map_fd = try fmt.parseInt(i32, value, 10);
+            has_server_options = true;
         } else if (same(arg, "--insecure-local")) {
             options.insecure_local = true;
             has_server_options = true;
@@ -355,6 +360,7 @@ fn run(init: std.process.Init.Minimal) !u8 {
     if (options.database_cluster and mode != .serve) return error.InvalidServerOptions;
     if (options.table_map_fd != null and (mode != .serve or checkpoint_bootstrap or backup_target != null))
         return error.InvalidServerOptions;
+    if (options.flow_map_fd != null and options.table_map_fd == null) return error.InvalidServerOptions;
     if (checkpoint_bootstrap) {
         if (mode != .serve or !data_set or backup_target != null) return error.InvalidServerOptions;
         try server.bootstrapCheckpoint(options);
