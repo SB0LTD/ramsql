@@ -42,6 +42,8 @@ DOCUMENTS.update({'compatibility/RELEASE.md': 'RELEASE.md',
                   'compatibility/BETA_USABILITY.md': 'BETA_USABILITY.md',
                   'compatibility/REVIEWER_BETA_2.md': 'REVIEWER_BETA_2.md'})
 
+LOCAL_LAUNCHER = "pg-local-launcher"
+
 
 def packaged_document(source: str, revision: str) -> bytes:
     """Keep bundled guides offline; bind source-only links to this release SHA."""
@@ -229,6 +231,15 @@ def package(args: argparse.Namespace) -> dict:
     for source, destination in DOCUMENTS.items():
         files[destination] = (packaged_document(source, args.revision), 0o644)
     files["create_verifier.py"] = ((ROOT / "tools/create_verifier.py").read_bytes(), 0o644)
+    launcher_path = getattr(args, "local_launcher", None)
+    if launcher_path is not None:
+        if entry["slug"] != "x86_64-linux":
+            raise ValueError("the local PostgreSQL launcher targets x86_64 Linux")
+        launcher = launcher_path.read_bytes()
+        validate_binary(launcher, entry)
+        provenance["local_launcher"] = {"file": LOCAL_LAUNCHER, "sha256": sha256(launcher)}
+        files[LOCAL_LAUNCHER] = (launcher, 0o755)
+        files["provenance.json"] = (json_bytes(provenance), 0o644)
     if args.verification:
         report = json.loads(args.verification.read_text(encoding="utf-8"))
         if report.get("image_sha256") != sha256(binary) or report.get("passed") is not True:
@@ -331,6 +342,14 @@ def verify_package(directory: Path, slug: str, revision: str) -> dict:
     validate_toolchain(provenance.get("toolchain", {}), entry)
     binary = files[entry["binary"]][0]
     validate_binary(binary, entry)
+    local_launcher = provenance.get("local_launcher")
+    if local_launcher is not None or LOCAL_LAUNCHER in files:
+        if slug != "x86_64-linux" or LOCAL_LAUNCHER not in files:
+            raise ValueError("unexpected PostgreSQL launcher target or missing file")
+        launcher, mode = files[LOCAL_LAUNCHER]
+        if mode != 0o755 or local_launcher != {"file": LOCAL_LAUNCHER, "sha256": sha256(launcher)}:
+            raise ValueError("PostgreSQL launcher differs from package provenance")
+        validate_binary(launcher, entry)
     if entry["kind"] == "native-sb0":
         if (directory / entry["binary"]).read_bytes() != binary:
             raise ValueError("raw native image differs from packaged image")
@@ -474,6 +493,7 @@ def main() -> None:
     single.add_argument("--source-date-epoch", type=int, required=True)
     single.add_argument("--optimize", choices=("ReleaseSafe", "ReleaseSmall", "ReleaseFast"), default="ReleaseSafe")
     single.add_argument("--verification", type=Path)
+    single.add_argument("--local-launcher", type=Path)
     single.add_argument("--toolchain-manifest", type=Path,
                         help="exact native source-built Sig provenance; hosted builds use the verified release")
     all_targets = commands.add_parser("assemble")

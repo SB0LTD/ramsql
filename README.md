@@ -21,6 +21,29 @@ summary budget and when the statement requires a different snapshot.
 Standalone plaintext PostgreSQL servers with `--workers 1` use the same
 prepared-read execution path as servers with multiple workers.
 
+## Experimental Linux local reads
+
+The x86-64 Linux archive includes `pg-local-launcher` for prepared PostgreSQL
+reads between processes on the same host. Run the server and client in a
+dedicated cgroup-v2 directory with an IPv4 or IPv4-mapped loopback connection.
+The launcher needs permission to load Linux BPF programs. The database
+server and JDBC client can run as ordinary users.
+
+Use the server's `--capabilities` with the intended row banks and read
+`experimental_table_map_bytes` to size the canonical arena. The controller
+starts `pg-local-launcher CGROUP PORT BYTES` and receives two descriptors
+over its Unix socket on standard output. Pass them to RamSQL as
+`--experimental-table-map-fd` and `--experimental-flow-map-fd`. Use
+`--mixed-version-banks` with `--table-integral-words` to store eligible
+projections in packed rows. The controller holds the attachment while the
+server and clients run. See the [dbMeter example](https://github.com/benor1470/dbMeter/blob/428e74539cdd2915eb9e040fd00779879ebc3f31/ci/canonical_lookup.py).
+
+Once the server authenticates the session and completes an eligible request,
+matching primary-key reads can return binary integers, variable-length inline
+text, and NULL directly from committed rows. Other requests use ordinary
+PostgreSQL execution. This path uses plaintext loopback. The default service
+configuration supports the existing PostgreSQL TLS and SCRAM options.
+
 ## Quick start
 
 Select a qualified prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
