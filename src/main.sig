@@ -216,6 +216,13 @@ fn run(init: std.process.Init.Minimal) !u8 {
         } else if (same(arg, "--reactor-cpu-locality")) {
             options.reactor_cpu_locality = true;
             has_server_options = true;
+        } else if (same(arg, "--reactor-peer-cpu-fd")) {
+            if (options.reactor_peer_cpu_fd != null) return error.InvalidServerOptions;
+            options.reactor_peer_cpu_fd = try fmt.parseInt(i32, try args.next() orelse return error.UnknownArgument, 10);
+            has_server_options = true;
+        } else if (same(arg, "--reactor-reply-delegation")) {
+            options.reactor_reply_delegation = true;
+            has_server_options = true;
         } else if (same(arg, "--insecure-local")) {
             options.insecure_local = true;
             has_server_options = true;

@@ -76,6 +76,8 @@ pub const Options = struct {
     reactor_stats: bool = false,
     /// Linux placement within an existing one-CPU-per-worker mask.
     reactor_cpu_locality: bool = false,
+    reactor_peer_cpu_fd: ?i32 = null,
+    reactor_reply_delegation: bool = false,
     /// Linux: back large fully charged regions (the store) with transparent
     /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
     huge_pages: bool = true,
@@ -592,6 +594,7 @@ const Reader=struct {
 
 const Client = struct {
     reactor_owner: std.atomic.Value(u32),
+    reply_delegated: bool = false,
     locality_preference: usize,
     // Only the acceptor initializes state 1. Only the assigned reactor owns
     // state 2. Publish 0 only after disconnect and all page releases finish.
@@ -1203,7 +1206,15 @@ const Client = struct {
         }
         if (self.output_len != 0) {
             reactor_stats.sends += 1;
-            const sent = try tcp.send(self.socket, self.output[self.output_sent..self.output_len]) orelse {
+            const bytes = self.output[self.output_sent..self.output_len];
+            if (comptime relay_available) if (self.delegateReply(bytes)) return;
+            try self.completePlainSend(try tcp.send(self.socket, bytes));
+        } else try self.completePlainSend(null);
+    }
+
+    fn completePlainSend(self: *Client, amount: ?usize) !void {
+        if (self.output_len != 0) {
+            const sent = amount orelse {
                 reactor_stats.partial_sends += 1;
                 return;
             };
@@ -1224,6 +1235,27 @@ const Client = struct {
         }
         // ReadyForQuery enters the idle read phase only once output drains.
         self.armIdleTimeoutAfterFlush();
+    }
+
+    fn delegateReply(self: *Client, bytes: []const u8) bool {
+        if (!reply_delegation or bytes.len > 512 or self.state.load(.monotonic) != 2 or self.protocol != .postgres) return false;
+        const sender = self.reader orelse return false;
+        const owner = &reactors[sender.slot];
+        if (!owner.relay_deferrable or self.reply_delegated) return false;
+        const cpus = peer_cpus orelse return false;
+        const port = self.peer_port orelse return false;
+        if (!std.mem.eql(u8, self.peer_address[0..self.peer_address_len], "127.0.0.1")) return false;
+        const cpu = cpus.mostRecent(@intCast(port)) orelse return false;
+        const target = std.mem.indexOfScalar(usize, placement.cpus[0..reactor_count], cpu) orelse return false;
+        if (target == sender.slot or owner.relay_pending[target] != null or !reactors[target].relay_active.load(.acquire)) return false;
+        const slot = &reply_slots[target][sender.slot];
+        owner.relay_attempts += 1;
+        owner.relay_pending[target] = self;
+        self.reply_delegated = true;
+        slot.socket = self.socket;
+        slot.bytes = bytes;
+        slot.state.store(.pending, .release);
+        return true;
     }
 
     /// --reactor-stats: a response's last byte reached the kernel.
@@ -2176,6 +2208,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     const owner = if (parallel) slot % reactor_count else 0;
     client.reactor_owner.store(@intCast(owner), .monotonic);
     client.locality_preference = max_reactors;
+    client.reply_delegated = false;
     client.reader = if (parallel or inline_postgres) &reactors[owner].reader else null;
     client.read_deadline = null;
     client.idle_transaction_deadline = null;
@@ -2306,6 +2339,8 @@ fn validateWorkers(options: Options) !void {
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
     if (options.reactor_cpu_locality and (!locality_available or options.workers < 2 or options.tls_certificate_file != null))
         return error.ReactorLocalityUnsupported;
+    if (options.reactor_peer_cpu_fd != null and (!relay_available or !options.reactor_cpu_locality)) return error.InvalidServerOptions;
+    if (options.reactor_reply_delegation and options.reactor_peer_cpu_fd == null) return error.InvalidServerOptions;
 }
 
 fn inlinePostgres(options: Options) bool {
@@ -2330,6 +2365,18 @@ fn waitServer(listener: tcp.Socket, sockets: []const tcp.Socket, read: []bool, w
 }
 
 const locality_available = @import("builtin").os.tag == .linux and @hasDecl(threads, "affinity") and @hasDecl(tcp, "incomingCpu");
+const relay_available = locality_available and @hasDecl(tcp, "PeerCpus");
+const ReplyDelivery = struct {
+    const State = enum(u8) { idle, pending, claimed, sent };
+    const Result = anyerror!?usize;
+    state: std.atomic.Value(State) align(64) = .init(.idle),
+    socket: tcp.Socket = tcp.invalid_socket,
+    bytes: []const u8 = &.{},
+    result: Result = null,
+};
+var reply_slots: [if (relay_available) max_reactors else 0][max_reactors]ReplyDelivery = @splat(@splat(.{}));
+var peer_cpus: if (relay_available) ?tcp.PeerCpus else void = if (relay_available) null else {};
+var reply_delegation = false;
 const Placement = if (locality_available) struct {
     const Self = @This();
     cpus: [max_reactors]usize = undefined,
@@ -2370,6 +2417,12 @@ const Reactor = struct {
     idle_ms: u32 = 30000,
     locality_enabled: bool = false,
     locality_sample_at: i64 = 0,
+    relay_active: std.atomic.Value(bool) = .init(false),
+    relay_deferrable: bool = false,
+    relay_pending: [max_reactors]?*Client = @splat(null),
+    reported_relay: bool = false,
+    relay_attempts: u64 = 0,
+    relay_completed: u64 = 0,
     /// Spin-before-sleep: the configured bound, the adaptive window and
     /// the last socket progress. `received` reports a receive the spin
     /// already performed for the single-socket probe.
@@ -2397,6 +2450,48 @@ const Reactor = struct {
     /// Upper bound between full passes (timers, cancels, notifications,
     /// idle timeouts and new connections are checked at least this often).
     const full_pass_interval_ns: i64 = 1000000;
+
+    fn servicePeerReplies(self: *Reactor) void {
+        if (comptime relay_available) for (reply_slots[self.index][0..reactor_count]) |*slot| {
+            if (slot.state.load(.monotonic) != .pending) continue;
+            if (slot.state.cmpxchgStrong(.pending, .claimed, .acquire, .monotonic) != null) continue;
+            slot.result = tcp.send(slot.socket, slot.bytes);
+            slot.state.store(.sent, .release);
+        };
+    }
+
+    fn completePeerReplies(self: *Reactor) bool {
+        var settled = true;
+        if (comptime relay_available) for (self.relay_pending[0..reactor_count], 0..) |*pending, worker| {
+            const client = pending.* orelse continue;
+            pending.* = null;
+            client.reply_delegated = false;
+            const slot = &reply_slots[worker][self.index];
+            const result = if (slot.state.cmpxchgStrong(.pending, .idle, .acq_rel, .monotonic) == null)
+                tcp.send(slot.socket, slot.bytes)
+            else accepted: {
+                // The other worker is already sending. Finish the borrow
+                // before another pass can reuse the socket or its buffer.
+                while (slot.state.load(.acquire) != .sent) {
+                    self.servicePeerReplies();
+                    std.atomic.spinLoopHint();
+                }
+                const sent = slot.result;
+                slot.state.store(.idle, .monotonic);
+                self.relay_completed += 1;
+                if (!self.reported_relay) {
+                    self.reported_relay = true;
+                    std.debug.print("reactor {d} completed a delegated reply\n", .{self.index});
+                }
+                break :accepted sent;
+            };
+            if (result) |sent| {
+                client.completePlainSend(sent) catch client.close();
+            } else |_| client.close();
+            if (!client.settled()) settled = false;
+        };
+        return settled;
+    }
 
     /// Socket readiness for one reactor pass. After socket progress the
     /// reactor keeps probing its sockets without sleeping for the adaptive
@@ -2432,6 +2527,7 @@ const Reactor = struct {
             @memcpy(want_write[0..sockets.len], writable);
             var first = true;
             while (true) {
+                if (reply_delegation) self.servicePeerReplies();
                 if (!first) {
                     const before = sig.os.clockMonotonicNs();
                     if (before >= until) break;
@@ -2467,7 +2563,9 @@ const Reactor = struct {
         }
         const idle_since = self.last_io;
         if (timeout_ms != 0) reactor_stats.waits += 1;
+        if (reply_delegation) self.relay_active.store(false, .release);
         _ = try waitServer(tcp.invalid_socket, sockets, readable, writable, timeout_ms);
+        if (reply_delegation) self.relay_active.store(true, .release);
         if (self.spin_limit_ns == 0 or idle_since == 0) return;
         for (readable, writable) |r, w| if (r or w) {
             const gap = sig.os.clockMonotonicNs() - idle_since;
@@ -2489,10 +2587,15 @@ const Reactor = struct {
 
     fn run(self: *Reactor, comptime local_admission: bool) !void {
         defer self.reader.close();
+        defer self.relay_active.store(false, .release);
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
         const first_slot = if (self.locality_enabled) 0 else self.index;
         const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
+            if (reply_delegation) {
+                if (!self.relay_active.load(.monotonic)) self.relay_active.store(true, .release);
+                self.servicePeerReplies();
+            }
             const epoch = self.signal.epoch.load(.acquire);
             var sockets: [capacity]tcp.Socket = undefined;
             var readable: [capacity]bool = undefined;
@@ -2578,7 +2681,7 @@ const Reactor = struct {
                     }
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
-                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, now)) continue;
+                    if (comptime locality_available) if (observe_locality and !reply_delegation and placement.migrate(self, client, now)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
@@ -2587,6 +2690,12 @@ const Reactor = struct {
                     active += 1;
                 }
                 if (active == 0) {
+                    if (reply_delegation) self.relay_active.store(false, .release);
+                    if (self.relay_attempts != 0) {
+                        std.debug.print("reactor {d} delegated {d} of {d} offered replies\n", .{ self.index, self.relay_completed, self.relay_attempts });
+                        self.relay_attempts = 0;
+                        self.relay_completed = 0;
+                    }
                     self.settled = false;
                     reportReactorStats(self.index, &self.reader);
                     self.reader.close();
@@ -2614,7 +2723,15 @@ const Reactor = struct {
             pass_clock = sig.os.clockMonotonicNs();
             var progress = false;
             var settled = !buffered;
+            var ready_left: usize = 0;
+            if (reply_delegation) for (readable[0..active], writable[0..active]) |r, w| {
+                ready_left += @intFromBool(r or w);
+            };
             for (owners[0..active], readable[0..active], writable[0..active]) |owner, can_read, can_write| {
+                if (reply_delegation) {
+                    ready_left -= @intFromBool(can_read or can_write);
+                    self.relay_deferrable = ready_left != 0 and can_read and !can_write;
+                }
                 const client = &clients[owner];
                 const touched = client.touched;
                 if (can_write) {
@@ -2627,8 +2744,10 @@ const Reactor = struct {
                     _ = client.activeAfterService();
                 };
                 if (self.received or client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
-                if (!client.settled()) settled = false;
+                if (!client.settled() and !client.reply_delegated) settled = false;
             }
+            self.relay_deferrable = false;
+            if (reply_delegation and !self.completePeerReplies()) settled = false;
             self.settled = settled;
             if (progress) self.last_io = pass_clock;
         }
@@ -3587,6 +3706,15 @@ pub fn run(requested: Options) !void {
         if (try expandedClientCharge(options, &plan, startup) > observed.new_region_bytes) return error.BudgetExceeded;
     }
     if (comptime locality_available) if (options.reactor_cpu_locality) try placement.init(options.workers);
+    if (comptime relay_available) if (options.reactor_peer_cpu_fd) |fd| {
+        peer_cpus = try tcp.PeerCpus.open(fd);
+        reply_delegation = options.reactor_reply_delegation;
+    };
+    defer if (comptime relay_available) {
+        reply_delegation = false;
+        if (peer_cpus) |cpus| cpus.close();
+        peer_cpus = null;
+    };
     inline_postgres = inlinePostgres(options);
     parallel = options.workers > 1;
     cluster_options = options;
