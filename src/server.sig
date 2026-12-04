@@ -1630,8 +1630,29 @@ var store_mutex: threads.Mutex = .{};
 var data_gate:threads.ReaderSlotGate(max_reactors)=.{};
 // Writers take store_mutex BEFORE the data gate, so a long statement that
 // yields the gate to readers (RB-12) still keeps every other writer out.
-fn lockStore() void { if (parallel) {store_mutex.lock();data_gate.lockWrite();writer_active.store(true,.release);next_reader_yield=monotonicClock()+reader_yield_interval_ns;flushLazyBlocks();} }
-fn unlockStore() void { if (parallel) {writer_active.store(false,.release);data_gate.unlockWrite();store_mutex.unlock();} }
+var mapped_table_epoch: ?*owned_pages.ReadPublication = null;
+
+fn lockStore() void {
+    if (parallel) {
+        store_mutex.lock();
+        data_gate.lockWrite();
+    }
+    if (mapped_table_epoch) |epoch| epoch.beginWrite();
+    if (parallel) {
+        writer_active.store(true, .release);
+        next_reader_yield = monotonicClock() + reader_yield_interval_ns;
+        flushLazyBlocks();
+    }
+}
+
+fn unlockStore() void {
+    if (mapped_table_epoch) |epoch| epoch.publish();
+    if (parallel) {
+        writer_active.store(false, .release);
+        data_gate.unlockWrite();
+        store_mutex.unlock();
+    }
+}
 /// The store_mutex holder is between lockStore and unlockStore, including
 /// while it yields the data gate to readers at a checkpoint.
 var writer_active: std.atomic.Value(bool) = .init(false);
@@ -2542,6 +2563,7 @@ const Reactor = struct {
                 // blocked connection or an already published cancel needs a pass
                 // under the shared store lock before processing socket traffic.
                 if (check_waiters and store_mutex.tryLock()) {
+                    if (mapped_table_epoch) |epoch_state| epoch_state.beginWrite();
                     store.now_ns = now;
                     slot = first_slot;
                     while (slot < clients.len) : (slot += stride) {
@@ -2557,6 +2579,7 @@ const Reactor = struct {
                         woken[position] = slot;
                         woken_count += 1;
                     }
+                    if (mapped_table_epoch) |epoch_state| epoch_state.publish();
                     store_mutex.unlock();
                 }
                 for (woken[0..woken_count]) |index| {
@@ -3100,6 +3123,11 @@ pub fn describe(requested: Options) !void {
     var number: [32]u8 = undefined;
     try out.writeStreamingAll(.{}, ",\"table_backing_bytes\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{plan.table_bytes}));
+    if (owned_pages.bpf_mapping_supported) {
+        const mapped_bytes = try std.math.add(usize, plan.table_bytes, owned_pages.bpf_page_bytes);
+        try out.writeStreamingAll(.{}, ",\"experimental_table_map_bytes\":");
+        try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{mapped_bytes}));
+    }
     try out.writeStreamingAll(.{}, ",\"postgres_tls_bytes_per_client\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{if (options.tls_certificate_file == null) @as(usize, 0) else @sizeOf(postgres_tls.Slot)}));
     try out.writeStreamingAll(.{}, ",\"postgres_scram_catalog_roles\":true,\"postgres_scram_credential_limit\":");
@@ -3226,13 +3254,19 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
 fn openStorageWithTables(options: Options, backing: *owned_pages.Region, shared_tables: ?*owned_pages.Region) !void {
     const plan = try storagePlan(options);
     var table_bytes: ?[]u8 = null;
+    var claimed: ?*owned_pages.ReadPublication = null;
+    errdefer if (shared_tables) |tables| tables.close() catch @panic("lost failed table mapping");
+    errdefer if (claimed) |epoch| epoch.close();
     if (options.table_map_fd) |fd| {
         const tables = shared_tables orelse return error.InvalidServerOptions;
-        try tables.mapBpf(&memory_ledger, fd, plan.table_bytes);
-        table_bytes = tables.memory.bytes[0..plan.table_bytes];
+        const mapped_bytes = try std.math.add(usize, plan.table_bytes, owned_pages.bpf_page_bytes);
+        try tables.mapBpf(&memory_ledger, fd, mapped_bytes);
+        const header = try tables.memory.view(owned_pages.ReadPublication, 0, 1);
+        if (!header[0].claim()) return error.TableMapAlreadyClaimed;
+        claimed = &header[0];
+        table_bytes = tables.memory.bytes[owned_pages.bpf_page_bytes..][0..plan.table_bytes];
     }
-    errdefer if (shared_tables) |tables| tables.close() catch @panic("lost failed table mapping");
-    const scratch_skip = if (table_bytes != null) std.mem.alignBackward(usize, plan.table_bytes, 4096) else 0;
+    const scratch_skip = if (table_bytes != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     try backing.reserve(&memory_ledger, plan.bytes - scratch_skip);
     errdefer backing.close() catch @panic("lost failed storage ownership");
     try bindStoragePlan(&store.database, &persistence.replay_scratch, &plan, backing.memory.bytes, table_bytes);
@@ -3245,7 +3279,7 @@ fn openStorageWithTables(options: Options, backing: *owned_pages.Region, shared_
 fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const StoragePlan, bytes: []u8, shared_tables: ?[]u8) !void {
     // Start the private part on the original page boundary so every
     // existing subregion keeps the alignment used by the storage planner.
-    const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, 4096) else 0;
+    const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     try database.bindMemoryFor(shared_tables orelse bytes[0..plan.table_bytes], plan.budgets, plan.refs);
     if (plan.large_object_layout) |layout| {
         try database.bindLargeObjectPages(try layout.backing(bytes[plan.large_object_start - skip..][0..layout.bytes]));
@@ -3631,6 +3665,14 @@ pub fn run(requested: Options) !void {
     try openStorageWithTables(options, &backing, &shared_tables);
     defer backing.close() catch @panic("lost database storage ownership");
     defer shared_tables.close() catch @panic("lost database table mapping");
+    const publication: ?*owned_pages.ReadPublication = if (options.table_map_fd != null)
+        &(try shared_tables.memory.view(owned_pages.ReadPublication, 0, 1))[0]
+    else
+        null;
+    defer {
+        mapped_table_epoch = null;
+        if (publication) |epoch| epoch.close();
+    }
     var workspace:owned_pages.Region=.{};
     try workspace.reserve(&memory_ledger,plan.workspace_bytes);
     defer workspace.close() catch @panic("lost query workspace ownership");
@@ -3687,6 +3729,10 @@ pub fn run(requested: Options) !void {
         store.read_result_cache = &read_cache;
     }
     defer store.read_result_cache = null;
+    if (publication) |epoch| {
+        epoch.publish();
+        mapped_table_epoch = epoch;
+    }
     try tcp.init();
     defer tcp.deinit();
     var listeners: [3]tcp.Socket = @splat(tcp.invalid_socket);
