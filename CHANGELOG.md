@@ -6,6 +6,16 @@ later binary.
 
 ## Unreleased
 
+## 0.4.4
+
+- Group multiple dimension columns together while scanning the compact fact
+  projection. Eligible grouped `COUNT(DISTINCT)` queries keep exact membership
+  for each dimension tuple, and eligible joins fold their numeric fact keys
+  without building intermediate joined rows.
+- Reuse aggregate fast paths when committed column bounds prove an integer
+  filter true for every visible fact row. The proof uses the statement snapshot
+  and applies only to comparisons that preserve SQL NULL semantics.
+
 ## 0.4.3
 
 - Add automatic admission for eligible prepared PostgreSQL primary-key
