@@ -12,6 +12,8 @@ later binary.
   projection. Eligible grouped `COUNT(DISTINCT)` queries keep exact membership
   for each dimension tuple, and eligible joins fold their numeric fact keys
   without building intermediate joined rows.
+- Resolve eligible categorical `CASE` grouping keys once per distinct value
+  in the committed fact column's bounded domain.
 - Reuse aggregate fast paths when committed column bounds prove an integer
   filter true for every visible fact row. The proof uses the statement snapshot
   and applies only to comparisons that preserve SQL NULL semantics.
