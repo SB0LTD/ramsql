@@ -30,16 +30,30 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/setup-native-sig
+      - name: Select a portable target for the shared binaries
+        run: |
+          $arch = switch ($env:RUNNER_ARCH) {
+            'X64' { 'x86_64' }
+            'ARM64' { 'aarch64' }
+            default { throw "Unsupported shared runner architecture $env:RUNNER_ARCH" }
+          }
+          $platform = switch ($env:RUNNER_OS) {
+            'Linux' { 'linux-gnu' }
+            'macOS' { 'macos' }
+            'Windows' { 'windows' }
+            default { throw "Unsupported shared runner platform $env:RUNNER_OS" }
+          }
+          "SHARED_NATIVE_TARGET=$arch-$platform" >> $env:GITHUB_ENV
       - name: Build RAMSQL
         run: |
-          $arguments = @('build', '-Doptimize=ReleaseSafe', '-j2')
+          $arguments = @('build', '-Doptimize=ReleaseSafe', '-j2', "-Dtarget=$env:SHARED_NATIVE_TARGET")
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and test the reusable checkpoint crash fixture
         if: inputs.full
         run: |
-          $arguments = @('build', 'test-checkpoint-startup', '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2', '--benchmark')
+          $arguments = @('build', 'test-checkpoint-startup', '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2', '--benchmark', "-Dtarget=$env:SHARED_NATIVE_TARGET")
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

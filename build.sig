@@ -311,7 +311,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .output_name = "contract-checkpoint-startup",
         .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
         .optimize = ctx.optimize,
-        .target = null,
+        .target = if (ctx.target.arch_len > 0) &ctx.target else null,
         .imports = &.{
             importEntry("sql", sql_path), importEntry("db_store", store_path), importEntry("sig", runtime_path),
             importEntry("db_file", db_file_path), importEntry("durable_log", durable_log_path),
