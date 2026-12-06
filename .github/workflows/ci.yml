@@ -176,8 +176,8 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/setup-native-sig
-      - name: Install libpq client for the wide layout
-        if: matrix.profile == 'wide'
+      - name: Install the PostgreSQL client for native server checks
+        if: matrix.profile == 'debug' || matrix.profile == 'wide'
         run: python -m pip install -r tools/requirements-test.txt
       - name: Require native workers to serve queries in a Debug build
         if: matrix.profile == 'debug'
