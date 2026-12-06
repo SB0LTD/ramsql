@@ -79,4 +79,3 @@ runs:
           ${{ runner.temp }}/${{ steps.compiler.outputs.archive }}
           ${{ runner.temp }}/sig-runtime.tar.gz
         key: ${{ steps.archives.outputs.cache-primary-key }}
-
