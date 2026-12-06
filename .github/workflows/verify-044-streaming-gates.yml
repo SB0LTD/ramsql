@@ -1,0 +1,63 @@
+name: Qualify RamSQL 0.4.4 streaming fixtures
+
+on:
+  push:
+    branches: [ci/verify-044-streaming-gates]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_REVISION: 5ac84227355262723056bdc2a3c04cd9f4b2df64
+  CANDIDATE_BRANCH: perf/bi-scan-044
+
+jobs:
+  streaming:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_REVISION }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve checksum-verified Sig and its matched runtime
+        shell: pwsh
+        run: |
+          $identity = python tools/release_matrix.py --compiler-host "$env:RUNNER_OS/$env:RUNNER_ARCH" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Join-Path $env:RUNNER_TEMP $identity.asset
+          $destination = Join-Path $env:RUNNER_TEMP 'sig-toolchain'
+          Invoke-WebRequest "https://github.com/SB0LTD/sig/releases/download/$($identity.tag)/$($identity.asset)" -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $identity.sha256) {
+            throw 'Sig release checksum mismatch'
+          }
+          New-Item -ItemType Directory -Path $destination | Out-Null
+          tar -xf $archive -C $destination
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $compiler = Get-ChildItem -LiteralPath $destination -Recurse -File -Filter sig | Select-Object -First 1
+          if ($null -eq $compiler) { throw 'Missing Sig compiler' }
+          $installed = Join-Path $compiler.Directory.Parent.FullName 'lib'
+          "SIG=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          python tools/prepare_sig_runtime.py --installed-lib $installed --output "$env:RUNNER_TEMP/sig-runtime" --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the complete streaming, compact-scan and workspace contracts
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_REVISION"
+          "$SIG" build test-sql_stream_group test-sql_compact_scan test-sql_runtime_workspace -Doptimize=ReleaseSafe -Dstrip=true -j2
+
+  start-matrix:
+    needs: streaming
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Dispatch the unchanged full prerelease matrix for the qualified commit
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$CANDIDATE_BRANCH" --jq .object.sha)
+          test "$head" = "$CANDIDATE_REVISION"
+          gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref "$CANDIDATE_BRANCH" -f publish=false
