@@ -6,6 +6,14 @@ later binary.
 
 ## Unreleased
 
+## 0.4.5
+
+- Fold grouped joins across independent dimensions directly from compact fact
+  columns. Vector filters skip irrelevant keys before decoding measures.
+- Evaluate eligible conditional sums on dimension keys and track exact
+  distinct membership by output group across all matching dimension keys.
+- Apply selective predicates to fact blocks before resolving dimension joins.
+
 ## 0.4.4
 
 - Group multiple dimension columns together while scanning the compact fact

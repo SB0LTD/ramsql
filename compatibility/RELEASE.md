@@ -1,6 +1,6 @@
-# RAMSQL 0.4.4
+# RAMSQL 0.4.5
 
-RAMSQL 0.4.4 is a prerelease for controlled testing, benchmarking and review.
+RAMSQL 0.4.5 is a prerelease for controlled testing, benchmarking and review.
 PostgreSQL is the default. The allocator-free Sig runtime includes shared SQL,
 MVCC, WAL and SCRAM. MySQL and SQL Server/TDS remain experimental.
 
@@ -21,6 +21,12 @@ The compact aggregation path handles tuples of dimension columns, including
 grouped integer `COUNT(DISTINCT)`. A comparison on a committed integer fact
 column can use the unfiltered aggregation path when the statement snapshot's
 metadata proves the predicate true for every visible row.
+
+Grouped joins across independent dimensions can read compact fact columns
+and aggregate directly by dimension group. Selective date and key predicates
+skip nonmatching rows before decoding measures. Conditional sums use masks
+computed from the joined dimension keys, and exact distinct membership is
+shared across the matching rows of each output group.
 
 ## What to try
 
