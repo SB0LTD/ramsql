@@ -347,6 +347,13 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
         s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
+    if (store.read_result_cache) |cache| {
+        const counters = cache.stats();
+        const cache_line = sig.fmt.bufPrint(&buffer, "{{\"read_result_cache\":{{\"hits\":{d},\"misses\":{d},\"publications\":{d},\"contention\":{d}}}}}\n", .{
+            counters.hits, counters.misses, counters.publications, counters.contention,
+        }) catch return;
+        sig.io.File.stderr().writeStreamingAll(.{}, cache_line) catch {};
+    }
 }
 /// Store.sleep (pg_sleep): ZPM sleeps in steps of at most 10 ms with one
 /// execution checkpoint per step. Without this hook it would spin on the
