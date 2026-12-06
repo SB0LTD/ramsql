@@ -13,10 +13,16 @@ runs:
         "identity=$identity" >> $env:GITHUB_OUTPUT
         "archive=$($release.asset)" >> $env:GITHUB_OUTPUT
         "sha256=$($release.sha256)" >> $env:GITHUB_OUTPUT
-    - uses: actions/cache@v4
+        $runtime = Get-Content toolchains/sig-runtime.json -Raw | ConvertFrom-Json
+        "runtime_url=$($runtime.archive)" >> $env:GITHUB_OUTPUT
+        "runtime_sha256=$($runtime.sha256)" >> $env:GITHUB_OUTPUT
+    - uses: actions/cache/restore@v4
+      id: archives
       with:
-        path: ${{ runner.temp }}/${{ steps.compiler.outputs.archive }}
-        key: native-sig-archive-${{ steps.compiler.outputs.sha256 }}
+        path: |
+          ${{ runner.temp }}/${{ steps.compiler.outputs.archive }}
+          ${{ runner.temp }}/sig-runtime.tar.gz
+        key: native-sig-archives-v2-${{ steps.compiler.outputs.sha256 }}-${{ steps.compiler.outputs.runtime_sha256 }}
     - name: Verify and extract the Sig release
       shell: pwsh
       env:
@@ -57,5 +63,20 @@ runs:
 
     - name: Prepare pinned runtime and build support with matching standard library
       shell: pwsh
-      run: python tools/prepare_sig_runtime.py --installed-lib "$env:SIG_LIB_DIR" --output "$env:RUNNER_TEMP/sig-runtime" --github-env "$env:GITHUB_ENV"
+      env:
+        SIG_RUNTIME_URL: ${{ steps.compiler.outputs.runtime_url }}
+      run: |
+        $archive = Join-Path $env:RUNNER_TEMP 'sig-runtime.tar.gz'
+        if (-not (Test-Path -LiteralPath $archive)) {
+          Invoke-WebRequest -Uri $env:SIG_RUNTIME_URL -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+        }
+        python tools/prepare_sig_runtime.py --installed-lib "$env:SIG_LIB_DIR" --output "$env:RUNNER_TEMP/sig-runtime" --archive $archive --github-env "$env:GITHUB_ENV"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - uses: actions/cache/save@v4
+      if: steps.archives.outputs.cache-hit != 'true'
+      with:
+        path: |
+          ${{ runner.temp }}/${{ steps.compiler.outputs.archive }}
+          ${{ runner.temp }}/sig-runtime.tar.gz
+        key: ${{ steps.archives.outputs.cache-primary-key }}
 
