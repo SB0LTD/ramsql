@@ -27,6 +27,7 @@ and aggregate directly by dimension group. Selective date and key predicates
 skip nonmatching rows before decoding measures. Conditional sums use masks
 computed from the joined dimension keys, and exact distinct membership is
 shared across the matching rows of each output group.
+Ranked aggregates can defer distinct counts until they know which groups will be returned.
 
 ## What to try
 
