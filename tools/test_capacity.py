@@ -18,7 +18,7 @@ def main():
     args=parser.parse_args()
     import psycopg
     binary=args.binary.resolve(strict=True)
-    folder=ROOT/'.sig-cache'/('runtime-capacity-'+uuid.uuid4().hex);folder.mkdir()
+    folder=ROOT/'.sig-cache'/('runtime-capacity-'+uuid.uuid4().hex);folder.mkdir(parents=True)
     wal=folder/'large.wal';backup=folder/'backup.wal'
     extra=('--rows','4096')
     with running_ramsql(binary,extra_arguments=extra,data_path=wal,create_data=True) as conn:

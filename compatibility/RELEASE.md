@@ -1,6 +1,6 @@
-# RAMSQL 0.4.3
+# RAMSQL 0.4.4
 
-RAMSQL 0.4.3 is a prerelease for controlled testing, benchmarking and review.
+RAMSQL 0.4.4 is a prerelease for controlled testing, benchmarking and review.
 PostgreSQL is the default. The allocator-free Sig runtime includes shared SQL,
 MVCC, WAL and SCRAM. MySQL and SQL Server/TDS remain experimental.
 
@@ -17,11 +17,10 @@ dimension labels. The hosted builds hold up to 256 groups per supported
 column. Queries use ordinary execution when their shape, snapshot or group
 count requires it. [ZPM implementation](https://github.com/SB0LTD/zpm/pull/402)
 
-The development candidate passed all 16 original dbMeter performance cases
-against PostgreSQL and IRDB, along with the full-result correctness checks.
-The full run reported 7.78× and 4.68× the fastest reference for the eight-client
-primary-key lookups at 100,000 and 1,000,000 rows. These figures identify the
-tested development image. [Candidate CI evidence](https://github.com/benor1470/dbMeter/actions/runs/47389585016)
+The compact aggregation path handles tuples of dimension columns, including
+grouped integer `COUNT(DISTINCT)`. A comparison on a committed integer fact
+column can use the unfiltered aggregation path when the statement snapshot's
+metadata proves the predicate true for every visible row.
 
 ## What to try
 

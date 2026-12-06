@@ -290,9 +290,16 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .compiler_path = "",
     });
     const test_step = try ctx.addStep("test", "Run engine and public API contracts", &noop);
+    // Four independent groups balanced against the cold macOS qualification.
+    // The runtime job runs the checkpoint fixture alongside its crash tests.
+    var test_shards: [4]sig_build.Step_Handle = undefined;
+    inline for (.{"test-contracts-1", "test-contracts-2", "test-contracts-3", "test-contracts-4"}, 0..) |name, index| {
+        test_shards[index] = try ctx.addStep(name, "Run one native contract shard", &noop);
+        try ctx.addDependency(test_step, test_shards[index]);
+    }
     const test_engine = try ctx.addStep("test-engine", "contract-sql", &runBinary);
     try ctx.addDependency(test_engine, engine);
-    try ctx.addDependency(test_step, test_engine);
+    try ctx.addDependency(test_shards[2], test_engine);
     const persistence_module = try ctx.addModule("persistence", "src/persistence.sig");
     try ctx.addImport(persistence_module, "db_file", db_file_path);
     try ctx.addImport(persistence_module, "durable_log", durable_log_path);
@@ -329,7 +336,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
     const test_backup = try ctx.addStep("test-backup", "contract-backup", &runBinary);
     try ctx.addDependency(test_backup, backup_test);
-    try ctx.addDependency(test_step, test_backup);
+    try ctx.addDependency(test_shards[1], test_backup);
     const persistence_test = try ctx.addCompileStep(.{
         .source_path = "tests/persistence.sig",
         .output_name = "contract-persistence",
@@ -341,7 +348,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
     const test_persistence = try ctx.addStep("test-persistence", "contract-persistence", &runBinary);
     try ctx.addDependency(test_persistence, persistence_test);
-    try ctx.addDependency(test_step, test_persistence);
+    try ctx.addDependency(test_shards[1], test_persistence);
     const api = try ctx.addCompileStep(.{
         .source_path = "tests/api.sig",
         .output_name = "contract-ramsql",
@@ -353,7 +360,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
     const test_api = try ctx.addStep("test-api", "contract-ramsql", &runBinary);
     try ctx.addDependency(test_api, api);
-    try ctx.addDependency(test_step, test_api);
+    try ctx.addDependency(test_shards[1], test_api);
     const bench = try ctx.addCompileStep(.{
         .source_path = "src/benchmark.sig",
         .output_name = "ramsql-bench",
@@ -397,19 +404,26 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .imports = &.{ importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("worker_thread", workers_path) }, .compiler_path = "",
     });
     var test_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
-    inline for (.{ "postgres", "mysql", "tds", "db_store", "tcp_server", "sql_index", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "sql_storage", "sql_change_log", "sql_expr", "sql_mvcc", "sql_types", "sql_json_operators", "sql_window_offsets", "sql_window_ranking", "sql_named_windows", "sql_window_values", "sql_conditional_ddl", "sql_numeric_functions", "sql_square_root", "sql_planner_demand", "sql_aggregate_demand", "sql_query", "sql_stream_group", "sql_integer_topk", "sql_layout_order", "sql_summary", "sql_dense_group", "sql_rollup", "sql_ordered_probes", "sql_compact_scan", "sql_runtime_workspace", "sql_dml", "sql_catalog", "wall_clock", "pg_copy" }) |name| {
-        const path = try zpm.modulePath("tests/test_" ++ name ++ ".sig", &test_buf);
-        const compiled = try ctx.addCompileStep(.{
-            .source_path = path,
-            .output_name = "contract-" ++ name,
-            .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
-            .optimize = ctx.optimize,
-            .target = null,
-            .imports = &.{ importEntry("sql", sql_path), importEntry("postgres", pg_path), importEntry("mysql", mysql_path), importEntry("tds", tds_path), importEntry("db_store", store_path), importEntry("scram", scram_path), importEntry("durable_log", durable_log_path), importEntry("db_file", db_file_path), importEntry("entropy", entropy_path), importEntry("stream_server", stream_path), importEntry("profile", profile_path), importEntry("tcp_server", tcp_path), importEntry("wall_clock", wall_clock_path) },
-            .compiler_path = "",
-        });
-        const contract = try ctx.addStep("test-" ++ name, "contract-" ++ name, &runBinary);
-        try ctx.addDependency(contract, compiled);
-        try ctx.addDependency(test_step, contract);
+    inline for (.{
+        .{ "sql_stream_group", "sql_window_ranking", "pg_copy", "sql_dml", "sql_types", "sql_runtime_workspace", "sql_numeric_functions", "sql_ordered_probes", "scram", "tcp_server", "durable_log", "db_file", "entropy", "db_stream", "wall_clock" },
+        .{ "sql_storage", "sql_conditional_ddl", "sql_compact_scan", "sql_rollup", "sql_integer_topk", "sql_index", "sql_mvcc" },
+        .{ "sql_named_windows", "sql_expr", "sql_catalog", "postgres", "sql_summary", "sql_layout_order", "sql_change_log", "sql_aggregate_demand", "sql_dense_group" },
+        .{ "pg_stream", "sql_query", "sql_window_offsets", "sql_window_values", "mysql", "tds", "sql_square_root", "sql_json_operators", "db_store", "sql_planner_demand" },
+    }, 0..) |contracts, shard_index| {
+        inline for (contracts) |name| {
+            const path = try zpm.modulePath("tests/test_" ++ name ++ ".sig", &test_buf);
+            const compiled = try ctx.addCompileStep(.{
+                .source_path = path,
+                .output_name = "contract-" ++ name,
+                .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+                .optimize = ctx.optimize,
+                .target = null,
+                .imports = &.{ importEntry("sql", sql_path), importEntry("postgres", pg_path), importEntry("mysql", mysql_path), importEntry("tds", tds_path), importEntry("db_store", store_path), importEntry("scram", scram_path), importEntry("durable_log", durable_log_path), importEntry("db_file", db_file_path), importEntry("entropy", entropy_path), importEntry("stream_server", stream_path), importEntry("profile", profile_path), importEntry("tcp_server", tcp_path), importEntry("wall_clock", wall_clock_path) },
+                .compiler_path = "",
+            });
+            const contract = try ctx.addStep("test-" ++ name, "contract-" ++ name, &runBinary);
+            try ctx.addDependency(contract, compiled);
+            try ctx.addDependency(test_shards[shard_index], contract);
+        }
     }
 }

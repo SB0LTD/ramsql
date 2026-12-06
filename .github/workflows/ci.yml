@@ -11,6 +11,11 @@ on:
         description: Run only stock PostgreSQL dump and restore qualification
         type: boolean
         default: false
+      native_os:
+        description: Limit native qualification to one runner
+        type: choice
+        options: ['', ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        default: ''
   workflow_call:
     inputs:
       full:
@@ -34,287 +39,52 @@ concurrency:
     && github.ref || github.run_id }}
   cancel-in-progress: ${{ inputs.full != true && (github.event_name == 'pull_request' || github.event_name == 'push') }}
 
-env:
-  QUICK: ${{ inputs.full != true && (github.event_name == 'pull_request' || github.event_name == 'push') }}
-
 jobs:
   postgres:
-    if: (inputs.full == true || github.event_name == 'workflow_dispatch') && (inputs.skip_differential != true || inputs.stock_tooling_only == true)
+    if: (inputs.full == true || (github.event_name == 'workflow_dispatch' && inputs.native_os == '')) && (inputs.skip_differential != true || inputs.stock_tooling_only == true)
     uses: ./.github/workflows/postgres.yml
     with:
       stock_tooling_only: ${{ inputs.stock_tooling_only == true }}
 
-  native:
+  native-plan:
     if: inputs.stock_tooling_only != true
-    name: Native Sig (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    # The combined SQL wave's Windows job passed its main contracts and client/
-    # durability checks but hit 75 minutes compiling the remaining tools
-    # (46465790931). Those contracts alone took 57 minutes; keep all checks and
-    # leave bounded headroom for the tool and wide-profile builds on cold hosts.
-    timeout-minutes: ${{ (inputs.full == true || github.event_name == 'workflow_dispatch') && 105 || 25 }}
+    runs-on: ubuntu-latest
+    outputs:
+      os: ${{ steps.matrix.outputs.os }}
+      full: ${{ steps.matrix.outputs.full }}
+    steps:
+      - name: Select the native qualification matrix
+        id: matrix
+        shell: bash
+        env:
+          NATIVE_OS: ${{ inputs.native_os }}
+          FULL: ${{ inputs.full == true || github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          case "$NATIVE_OS" in
+            ubuntu-latest|ubuntu-24.04-arm|macos-latest|windows-latest)
+              printf -v os '["%s"]' "$NATIVE_OS"
+              ;;
+            '')
+              if [[ "$FULL" == true ]]; then
+                os='["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]'
+              else
+                os='["ubuntu-latest"]'
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
+          echo "os=$os" >> "$GITHUB_OUTPUT"
+          echo "full=$FULL" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: native-plan
     strategy:
       fail-fast: false
       matrix:
-        os: >-
-          ${{ fromJSON(inputs.native_os && format('["{0}"]', inputs.native_os) ||
-          ((inputs.full == true || github.event_name == 'workflow_dispatch') &&
-          '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest"]' || '["ubuntu-latest"]')) }}
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install checksum-verified Sig release
-        run: |
-          $identity = python tools/release_matrix.py --compiler-host "$env:RUNNER_OS/$env:RUNNER_ARCH" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $archive = Join-Path $env:RUNNER_TEMP $identity.asset
-          $destination = Join-Path $env:RUNNER_TEMP "sig-toolchain"
-          $url = "https://github.com/SB0LTD/sig/releases/download/$($identity.tag)/$($identity.asset)"
-          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
-          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-          if ($actual -ne $identity.sha256) {
-            throw "Sig release checksum mismatch: $actual"
-          }
-          New-Item -ItemType Directory -Path $destination | Out-Null
-          if ($env:RUNNER_OS -eq "Windows") {
-            Expand-Archive -LiteralPath $archive -DestinationPath $destination
-            $binaryName = "sig.exe"
-          } else {
-            tar -xf $archive -C $destination
-            if ($LASTEXITCODE -ne 0) { throw "Sig release extraction failed" }
-            $binaryName = "sig"
-          }
-          $compiler = Get-ChildItem -LiteralPath $destination -File -Recurse |
-            Where-Object Name -eq $binaryName | Select-Object -First 1
-          $library = Get-ChildItem -LiteralPath $destination -Directory -Recurse |
-            Where-Object { $_.Name -eq "lib" -and (Test-Path (Join-Path $_.FullName "std/std.sig")) } |
-            Select-Object -First 1
-          if ($null -eq $compiler -or $null -eq $library) {
-            throw "Sig release must contain both the compiler and its matched standard library"
-          }
-          "SIG=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SIG_LIB_DIR=$($library.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          & $compiler.FullName version
-          if ($LASTEXITCODE -ne 0) { throw "Sig compiler did not start" }
-
-      - name: Prepare pinned runtime and build support with matching standard library
-        run: python tools/prepare_sig_runtime.py --installed-lib "$env:SIG_LIB_DIR" --output "$env:RUNNER_TEMP/sig-runtime" --github-env "$env:GITHUB_ENV"
-
-      - name: Test release matrix and deterministic packaging
-        run: |
-          python tools/test_ci_sample.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/test_release.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/test_prepare_sig_runtime.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/test_qualify_postgres.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/test_benchmark_review.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/test_production_workloads.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build RAMSQL
-        run: |
-          $arguments = @('build', '-Doptimize=ReleaseSafe', '-j2')
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Test allocator-free database and library
-        if: env.QUICK != 'true'
-        run: |
-          # The contracts build without debug information. Each one is a
-          # separate ReleaseSafe compile of whole SQL engine instances (one
-          # per configuration it declares), and LLVM's debug information is
-          # over half of a compile's resident memory: four concurrent compiles
-          # oversubscribed the 16 GiB runners (swap; the arm64 runner was shut
-          # down). Panics still print their message; reproduce locally for a
-          # symbolized trace. The RAMSQL binary keeps its debug information.
-          $arguments = @('build', 'test', '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2')
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run demonstration
-        run: |
-          $binary = if ($env:RUNNER_OS -eq "Windows") { "./sig-out/bin/ramsql.exe" } else { "./sig-out/bin/ramsql" }
-          & $binary --demo
-
-      - name: Test command line and bounded SQL streams
-        run: python tools/test_cli.py
-
-      - name: Test native machine planning and PostgreSQL memory admission
-        run: python tools/test_machine_capacity.py
-
-      - name: Test TCP framing, fairness, limits and session cleanup
-        run: python tools/test_server.py
-
-      - name: Test PostgreSQL idle transaction expiry and lock release
-        if: env.QUICK != 'true'
-        run: |
-          $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
-          [int[]]$workers = @(1, 4)
-          python tools/test_pg_idle_transaction.py --binary $binary --report sig-out/idle-transaction.json --workers @workers
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/test_pg_transaction_timeout.py --binary $binary --report sig-out/transaction-timeout.json --workers @workers
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Install independent database clients for tests
-        run: python -m pip install -r tools/requirements-test.txt
-
-      - name: Test PostgreSQL, MySQL and SQL Server clients
-        run: python tools/test_clients.py
-
-      - name: Test SCRAM authentication with independent clients
-        run: python tools/test_auth.py
-
-      - name: Test shared-store writes and durable restart
-        if: env.QUICK == 'true'
-        run: python tools/test_workers.py --smoke
-
-      - name: Run one sampled read-path regression suite
-        if: env.QUICK == 'true'
-        run: |
-          $suite = python tools/ci_sample.py --key "$env:GITHUB_SHA" test_lazy_blocks.py test_statement_reuse.py test_pk_path.py test_response_path.py test_abandoned.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "Sampled suite: $suite" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          python "tools/$suite"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Test retained read plans, lazy transactions and abandoned peers
-        if: env.QUICK != 'true'
-        run: |
-          foreach ($script in @('test_lazy_blocks.py', 'test_statement_reuse.py', 'test_pk_path.py', 'test_response_path.py', 'test_abandoned.py')) {
-            python "tools/$script"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Test bounded PostgreSQL results, snapshots and stalled readers
-        if: env.QUICK != 'true'
-        run: |
-          $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
-          [int[]]$workers = @(1, 4)
-          python tools/test_result_streaming.py --binary $binary --report sig-out/result-streaming.json --workers @workers
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload bounded PostgreSQL result qualification
-        if: always() && env.QUICK != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: result-streaming-${{ matrix.os }}
-          path: sig-out/result-streaming.json
-
-      - name: Test PostgreSQL TLS with stock clients and multiple workers
-        if: env.QUICK != 'true' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          if ! command -v psql >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y postgresql-client
-          fi
-          for workers in 2 4; do
-            python tools/test_postgres_tls.py --binary sig-out/bin/ramsql --workers "$workers" \
-              --scratch "$RUNNER_TEMP/ramsql-tls-$workers" --report "$RUNNER_TEMP/ramsql-tls-$workers.json"
-          done
-
-      - name: Upload PostgreSQL TLS qualification reports
-        if: ${{ !cancelled() && env.QUICK != 'true' && runner.os == 'Linux' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: postgres-tls-${{ matrix.os }}
-          path: ${{ runner.temp }}/ramsql-tls-*.json
-
-      - name: Test packaged credential onboarding with libpq
-        if: env.QUICK != 'true'
-        run: python tools/test_beta.py
-
-      - name: Require reviewer runtime capacity, join, loading and admission regressions
-        if: env.QUICK != 'true'
-        run: python tools/test_reviewer_runtime.py
-
-      - name: Require native worker shared-store and protocol safety
-        if: env.QUICK != 'true'
-        run: python tools/test_workers.py
-
-      # Debug frames are several times larger than optimized ones; a Debug
-      # reactor once overflowed its 4 MiB stack on the first query.
-      - name: Require native workers to serve queries in a Debug build
-        if: env.QUICK != 'true'
-        run: |
-          $arguments = @('build', '-j2', '--prefix', '.sig-cache/debug-workers')
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $binary = if ($env:RUNNER_OS -eq "Windows") { ".sig-cache/debug-workers/bin/ramsql.exe" } else { ".sig-cache/debug-workers/bin/ramsql" }
-          python tools/test_workers.py --smoke --binary $binary
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Require bounded three-table aggregates over real SQL-loaded data
-        if: env.QUICK != 'true'
-        run: python tools/test_streamed_joins.py
-
-      - name: Test durable commits, process crashes, corruption and offline restore
-        if: env.QUICK != 'true'
-        run: python tools/test_persistence.py
-
-      - name: Kill RAMSQL at checkpoint publication and WAL handoff boundaries
-        if: env.QUICK != 'true'
-        run: |
-          $suffix = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
-          $arguments = @('--fixture', "sig-out/bin/contract-checkpoint-startup$suffix", '--concurrent')
-          python tools/test_checkpoint_runtime.py @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Test durable PostgreSQL database routing, isolation and restart
-        if: env.QUICK != 'true'
-        run: python tools/test_database_cluster.py
-
-      - name: Require larger runtime storage, durable reopen and restore
-        if: env.QUICK != 'true'
-        run: python tools/test_capacity.py
-
-      - name: Build and run native performance smoke benchmark
-        if: env.QUICK != 'true'
-        run: |
-          $arguments = @('build', 'benchmark', '-Doptimize=ReleaseFast', '-j2')
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Validate production trace replay and corrupt input rejection
-        if: env.QUICK != 'true'
-        run: |
-          $arguments = @('build', 'ramsql-production-bench', '-Doptimize=ReleaseSafe', '-Dwork-rows=2048', '-j2')
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $binary = if ($env:RUNNER_OS -eq 'Windows') { './sig-out/bin/ramsql-production-bench.exe' } else { './sig-out/bin/ramsql-production-bench' }
-          python tools/test_production_replay.py --binary $binary
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Validate native read-phase profiler correctness
-        if: env.QUICK != 'true'
-        run: |
-          $arguments = @('build', 'profile-reads', '-Doptimize=ReleaseFast', '-j2')
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Require configurable columns, returned rows and text through libpq
-        if: env.QUICK != 'true'
-        run: |
-          $arguments = @('build', '-Doptimize=ReleaseSafe', '-Dcolumns=16', '-Dresult-rows=1024', '-Dwork-rows=1024', '-Drows=1024', '-Dtext-bytes=256', '-Dclients=4', '-Dtables=4', '-j2', '--prefix', '.sig-cache/beta-wide')
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $binary = if ($env:RUNNER_OS -eq 'Windows') { './.sig-cache/beta-wide/bin/ramsql.exe' } else { './.sig-cache/beta-wide/bin/ramsql' }
-          python tools/test_beta.py --binary $binary --wide
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        os: ${{ fromJSON(needs.native-plan.outputs.os) }}
+    name: Native qualification (${{ matrix.os }})
+    uses: ./.github/workflows/native.yml
+    with:
+      os: ${{ matrix.os }}
+      full: ${{ needs.native-plan.outputs.full == 'true' }}
