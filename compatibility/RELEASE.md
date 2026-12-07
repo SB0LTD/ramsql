@@ -1,6 +1,6 @@
-# RAMSQL 0.4.5
+# RAMSQL 0.4.6
 
-RAMSQL 0.4.5 is a prerelease for controlled testing, benchmarking and review.
+RAMSQL 0.4.6 is a prerelease for controlled testing, benchmarking and review.
 PostgreSQL is the default. The allocator-free Sig runtime includes shared SQL,
 MVCC, WAL and SCRAM. MySQL and SQL Server/TDS remain experimental.
 
@@ -28,6 +28,11 @@ skip nonmatching rows before decoding measures. Conditional sums use masks
 computed from the joined dimension keys, and exact distinct membership is
 shared across the matching rows of each output group.
 Ranked aggregates can defer distinct counts until they know which groups will be returned.
+
+The opt-in hosted read cache can reuse analytical results across changes to
+integer exclusions that the committed snapshot proves cannot filter any rows.
+For the tested two-query BI mix, enable it with `--workers 4 --read-cache-bytes 67108864`.
+[Focused dbMeter comparison](https://github.com/benor1470/dbMeter/actions/runs/47771435058)
 
 ## What to try
 
