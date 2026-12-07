@@ -251,6 +251,7 @@ that many distinct rows change while the snapshot is open.
 | `-Dtransaction-bytes` | 1 MiB | Smallest default change buffer |
 | `-Dtimezones` | 8 | Cached named time zones (16 KiB each) |
 | `-Dsummary-groups` | 256 | Exact group summaries per supported column. Queries use ordinary execution beyond this budget. |
+| `-Dfact-summaries` | 32 | Exact fact-table summaries and key dictionaries that readers build on first use and keep until the table changes. Each reserves 44 MiB of static address space, resident only once built. 0 compiles the feature out. |
 | `-Dcompact-integral-scans` | true | Committed integer projection for narrow scans; needs 64 columns or fewer |
 
 ## Fixed limits

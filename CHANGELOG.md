@@ -6,6 +6,32 @@ later binary.
 
 ## Unreleased
 
+## 0.4.7
+
+- Answer star-schema aggregates from exact fact summaries instead of scanning
+  the fact table. The first reader that needs a summary builds it from the
+  committed scan columns; later readers fold it until a commit changes the
+  table. A summary holds exact row counts, sums, extremes and value presence
+  keyed by properties of the data, never query text, parameters or results,
+  so one summary serves queries with different filters and parameters.
+- Summaries cover grouped joins over two dimensions, sums per key with and
+  without a range, a dimension grouped with a fact column, `COUNT(DISTINCT)`
+  per dimension group, membership (`IN`) filters on up to two keys and totals
+  per key consumed by an outer aggregate. Every other query, and every query
+  while a summary is being built or replaced, runs as before.
+- Each query checks its own grouping against the summary's keys before using
+  it, and every use is tied to the commit sequence of the tables involved.
+- `-Dfact-summaries` (default 32, 0 disables) sets how many summaries and key
+  dictionaries the server keeps. They live in static storage, 44 MiB of
+  address space each, resident only once built.
+- In dbMeter CI with no application read cache, the full 19-query BI mix ran
+  at 910 queries/s or more in every case against at most 58.5 for IRDB
+  (15.5x; 0.4.6 was 4.8x). The full sales mix ran at 671 queries/s with one
+  client and 841 with eight, against 74 and 96 for IRDB. Every original
+  size-scaling and sales case kept at least 2x the faster reference, and every
+  result was verified.
+  [Qualification evidence](https://github.com/benor1470/dbMeter/actions/runs/47810765713)
+
 ## 0.4.6
 
 - Reuse eligible PostgreSQL analytical results when the statement snapshot

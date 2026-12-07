@@ -160,6 +160,7 @@ const config: sql.Config = storageConfig(.{
     .transactions = profile.transactions,
     .work_rows = profile.work_rows,
     .summary_groups = profile.summary_groups,
+    .fact_summaries = profile.fact_summaries,
     .compact_integral_scans = profile.compact_integral_scans,
     .factorized_aggregates = true,
     .block_presence_filters = true,
