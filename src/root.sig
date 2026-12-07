@@ -1,7 +1,7 @@
 //! RAMSQL: allocator-free in-memory SQL, backed by ZPM Layer 0.
 const sql = @import("sql");
 
-pub const version = "0.4.6";
+pub const version = "0.4.7";
 pub const Config = sql.Config;
 pub const Error = sql.Error;
 pub const Database = sql.Database;

@@ -180,6 +180,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const timezones = ctx.option(usize, "timezones", "Cached named time zones (16 KiB each)") orelse 8;
     const work_rows = ctx.option(usize, "work-rows", "Query workspace rows for sorts, groups, joins and CTEs (2 x 8 cells each)") orelse rows;
     const summary_groups = ctx.option(usize, "summary-groups", "Optional exact committed groups per supported column (0 disables group synopses; SQL falls back beyond budget)") orelse 256;
+    const fact_summaries = ctx.option(usize, "fact-summaries", "Exact fact-table summaries that readers build on first use and keep until the table changes (0 disables; each reserves 44 MiB of address space, resident only once built)") orelse 32;
     const compact_integral_scans = ctx.option(bool, "compact-integral-scans", "Maintain caller-backed committed integer columns for analytical scans") orelse true;
     const integral_version_banks = ctx.option(bool, "integral-version-banks", "Enable experimental per-table integral version storage") orelse false;
     const compact_version_stamps = ctx.option(bool, "compact-version-stamps", "Use opt-in 32-byte external MVCC version headers") orelse false;
@@ -199,8 +200,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     }
     var profile_buf: [16384]u8 = undefined;
     const profile = try std.fmt.bufPrint(&profile_buf, "pub const clients={d}; pub const client_ceiling={d}; pub const rows={d}; pub const tables={d}; pub const text_bytes={d}; pub const transaction_bytes={d}; pub const tx_writes={d}; pub const versions={d}; pub const transactions={d}; pub const timezones={d}; pub const work_rows={d}; pub const summary_groups={d}; pub const compact_integral_scans={s};\n", .{ clients, client_ceiling, rows, tables, text_bytes, transaction_bytes, tx_writes, versions, client_ceiling + 2, timezones, work_rows, summary_groups, if(compact_integral_scans) "true" else "false" });
-    var extra_buf: [512]u8 = undefined;
-    const extra = try std.fmt.bufPrint(&extra_buf, "pub const columns={d}; pub const projection_columns={d}; pub const result_rows={d}; pub const row_locks={d}; pub const predicates={d}; pub const expr_nodes={d}; pub const relations={d}; pub const integral_version_banks={s}; pub const compact_version_stamps={s};\n", .{ columns, projection_columns, result_rows, row_locks, predicates, expr_nodes, relations, if (integral_version_banks) "true" else "false", if (compact_version_stamps) "true" else "false" });
+    var extra_buf: [640]u8 = undefined;
+    const extra = try std.fmt.bufPrint(&extra_buf, "pub const columns={d}; pub const projection_columns={d}; pub const result_rows={d}; pub const row_locks={d}; pub const predicates={d}; pub const expr_nodes={d}; pub const relations={d}; pub const integral_version_banks={s}; pub const compact_version_stamps={s}; pub const fact_summaries={d};\n", .{ columns, projection_columns, result_rows, row_locks, predicates, expr_nodes, relations, if (integral_version_banks) "true" else "false", if (compact_version_stamps) "true" else "false", fact_summaries });
     @memcpy(profile_buf[profile.len..][0..extra.len], extra);
     @memcpy(profile_buf[profile.len + extra.len ..][0..capacity_len], capacity_buf[0..capacity_len]);
     const full_profile = profile_buf[0 .. profile.len + extra.len + capacity_len];
