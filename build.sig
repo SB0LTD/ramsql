@@ -404,6 +404,15 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
         .imports = &.{ importEntry("sig", runtime_path), importEntry("page_region", pages_path), importEntry("worker_thread", workers_path) }, .compiler_path = "",
     });
+    // dbMeter BI load generator over zpm's PostgreSQL frontend (no Python
+    // client in the measuring loop): `ramsql-dbmeter-load --bi DIR ...`.
+    var pg_client_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const pg_client_path = try zpm.modulePath("src/db/pg_client.sig", &pg_client_buf);
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/dbmeter_load.sig", .output_name = "ramsql-dbmeter-load",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len], .optimize = ctx.optimize, .target = null,
+        .imports = &.{importEntry("pg_client", pg_client_path)}, .compiler_path = "",
+    });
     var test_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     inline for (.{
         .{ "sql_stream_group", "sql_window_ranking", "pg_copy", "sql_dml", "sql_types", "sql_runtime_workspace", "sql_numeric_functions", "sql_ordered_probes", "scram", "tcp_server", "durable_log", "db_file", "entropy", "db_stream", "wall_clock" },
