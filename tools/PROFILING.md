@@ -73,3 +73,20 @@ storage behavior. These diagnostic timings include profiler overhead and client
 waits. Inspect sample counts before interpreting percentages; user CPU does not
 measure off-CPU flush or network waits. Full flat reports are gzip-retained beside
 compact reports, which preserve every printed CPU row.
+
+## Native load generation
+
+`ramsql-dbmeter-load` (built with the server, `tools/dbmeter_load.sig`)
+replays dbMeter's BI mix without a Python client in the loop. It uses zpm's
+allocator-free PostgreSQL frontend (`src/db/pg_client.sig`), binds each query
+the way dbMeter does (prepared statements, `$rand` slots as int8, parameter
+file columns as int4) and compares every answer, row by row and in order,
+with its expected CSV.
+
+    ramsql-dbmeter-load --bi ../dbMeter/examples/bi --port 5433 --clients 8 --seconds 12
+    ramsql-dbmeter-load --bi ../dbMeter/examples/bi --serial 60 --only q01,q15
+
+Each client is one thread with one connection and one request in flight.
+The mix prints count, mean, p50 and p99 per query, overall p50/p99/p99.9,
+throughput and the number of wrong answers. Local numbers are for profiling
+and comparison in one sitting; performance claims come from dbMeter CI.

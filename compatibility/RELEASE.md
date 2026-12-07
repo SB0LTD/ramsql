@@ -1,6 +1,6 @@
-# RAMSQL 0.4.7
+# RAMSQL 0.4.8
 
-RAMSQL 0.4.7 is a prerelease for controlled testing, benchmarking and review.
+RAMSQL 0.4.8 is a prerelease for controlled testing, benchmarking and review.
 PostgreSQL is the default. The allocator-free Sig runtime includes shared SQL,
 MVCC, WAL and SCRAM. MySQL and SQL Server/TDS remain experimental.
 
