@@ -27,6 +27,15 @@ later binary.
 - `tools/dbmeter_load.sig` (`sig build ramsql-dbmeter-load`) drives the
   dbMeter BI queries over the PostgreSQL wire with zpm's allocator-free
   frontend, one thread per client, and checks every result.
+- In dbMeter CI with no application read cache, the full 19-query BI mix ran
+  at 2,478 queries/s or more in every case against at most 87.4 for IRDB
+  (28.3x; 0.4.7 was 15.5x). The sales mix ran at 6,142 queries/s with eight
+  clients on one million rows (14.1x the faster reference) and 692 on five
+  million (8.1x); size-scaling top-N ran 72x to 124x the faster reference.
+  [Qualification evidence](https://github.com/benor1470/dbMeter/actions/runs/47901464317)
+- Not yet a win: a cache-proof mix with a fresh, verified answer for every
+  execution (14 BI templates) ran slower than PostgreSQL on eight templates
+  that join the fact table to filtered dimensions.
 
 ## 0.4.7
 
