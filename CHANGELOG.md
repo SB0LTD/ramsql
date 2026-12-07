@@ -6,6 +6,28 @@ later binary.
 
 ## Unreleased
 
+## 0.4.8
+
+- Writers keep exact fact summaries current: a commit to a summarised fact
+  table updates the summary cells it touches instead of discarding them.
+- A summary lattice answers coarser groupings by rolling up a finer exact
+  summary, and writers keep those summaries exact too.
+- Compact scans keep zone maps of the committed scan projection and evaluate
+  exact linear one-column predicates on the compact path. Filtered
+  single-table folds, including MIN and MAX, run on parallel scan lanes, and
+  dimension kernels run under compact fact filters.
+- Filtered folds evaluate column expressions such as `SUM(a - b) WHERE q * d > $1`
+  on the compact path instead of row by row.
+- A positive `EXISTS` correlated on one integer key runs as the same
+  compact membership filter as the equivalent `IN`.
+- `ORDER BY ... LIMIT` uses a grouped top-N heap with late materialisation;
+  projected integer top-K covers several NOT NULL keys and spills past 256
+  rows, and joined top-N rejects fact blocks against the heap root.
+- Joins over large committed projections use radix-partitioned hash joins.
+- `tools/dbmeter_load.sig` (`sig build ramsql-dbmeter-load`) drives the
+  dbMeter BI queries over the PostgreSQL wire with zpm's allocator-free
+  frontend, one thread per client, and checks every result.
+
 ## 0.4.7
 
 - Debug builds default to 8 fact summaries (`-Dfact-summaries`), and their
