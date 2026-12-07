@@ -6,6 +6,18 @@ later binary.
 
 ## Unreleased
 
+## 0.4.6
+
+- Reuse eligible PostgreSQL analytical results when the statement snapshot
+  proves that changed integer exclusions cannot filter any rows.
+- Serve proven hits before parsing and binding. The opt-in read cache checks the
+  SQL template, session settings and committed snapshot before returning results.
+- In focused dbMeter CI with eight clients and two million sales rows, the
+  candidate averaged 123,947 queries/s versus 74,107 with IRDB's result cache
+  enabled. Aggregate p99 was 0.161 ms versus 0.559 ms. The run verified every
+  result for both queries.
+  [Focused CI evidence](https://github.com/benor1470/dbMeter/actions/runs/47771435058)
+
 ## 0.4.5
 
 - Fold grouped joins across independent dimensions directly from compact fact
