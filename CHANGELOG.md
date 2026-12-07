@@ -8,6 +8,9 @@ later binary.
 
 ## 0.4.7
 
+- Debug builds default to 8 fact summaries (`-Dfact-summaries`), and their
+  storage stays in `.bss` in every build mode. The Debug image is 1.7 GB
+  again and stays inside the 2 GiB the default code model addresses.
 - Answer star-schema aggregates from exact fact summaries instead of scanning
   the fact table. The first reader that needs a summary builds it from the
   committed scan columns; later readers fold it until a commit changes the
