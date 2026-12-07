@@ -180,7 +180,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const timezones = ctx.option(usize, "timezones", "Cached named time zones (16 KiB each)") orelse 8;
     const work_rows = ctx.option(usize, "work-rows", "Query workspace rows for sorts, groups, joins and CTEs (2 x 8 cells each)") orelse rows;
     const summary_groups = ctx.option(usize, "summary-groups", "Optional exact committed groups per supported column (0 disables group synopses; SQL falls back beyond budget)") orelse 256;
-    const fact_summaries = ctx.option(usize, "fact-summaries", "Exact fact-table summaries that readers build on first use and keep until the table changes (0 disables; each reserves 44 MiB of address space, resident only once built)") orelse 32;
+    const fact_summaries = ctx.option(usize, "fact-summaries", "Exact fact-table summaries that readers build on first use and keep until the table changes (0 disables; each reserves 44 MiB of address space, resident only once built; Debug defaults to 8 to keep its larger static image under the 2 GiB the default code model addresses)") orelse @as(usize, if (ctx.optimize == .Debug) 8 else 32);
     const compact_integral_scans = ctx.option(bool, "compact-integral-scans", "Maintain caller-backed committed integer columns for analytical scans") orelse true;
     const integral_version_banks = ctx.option(bool, "integral-version-banks", "Enable experimental per-table integral version storage") orelse false;
     const compact_version_stamps = ctx.option(bool, "compact-version-stamps", "Use opt-in 32-byte external MVCC version headers") orelse false;
