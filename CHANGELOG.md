@@ -24,6 +24,13 @@ later binary.
 - `-Dfact-summaries` (default 32, 0 disables) sets how many summaries and key
   dictionaries the server keeps. They live in static storage, 44 MiB of
   address space each, resident only once built.
+- In dbMeter CI with no application read cache, the full 19-query BI mix ran
+  at 910 queries/s or more in every case against at most 58.5 for IRDB
+  (15.5x; 0.4.6 was 4.8x). The full sales mix ran at 671 queries/s with one
+  client and 841 with eight, against 74 and 96 for IRDB. Every original
+  size-scaling and sales case kept at least 2x the faster reference, and every
+  result was verified.
+  [Qualification evidence](https://github.com/benor1470/dbMeter/actions/runs/47810765713)
 
 ## 0.4.6
 
