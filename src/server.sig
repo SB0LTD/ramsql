@@ -1125,7 +1125,7 @@ const Client = struct {
             };
         }
         var prepared=true;
-        if (!prepared_primary_key) if(source) |text| context.prepare(&store.database,text,snapshot) catch |err| switch(err) {
+        if (!prepared_primary_key) if(source) |text| self.connection.prepareDetachedRead(context, text, snapshot, session.result.rows.len) catch |err| switch (err) {
             error.QueryCanceled,error.QueryWorkLimit=>{prepared=false;},
             else=>return false,
         };
