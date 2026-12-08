@@ -1,5 +1,25 @@
 # Benchmarks
 
+## Current results
+
+The latest qualified results live at **[ramsql.com/benchmarks](https://ramsql.com/benchmarks)**.
+They come from [dbMeter](https://github.com/benor1470/dbMeter), the reviewers' harness, in public
+GitHub Actions. Every engine runs on the same runner, every answer is checked, and one wrong
+answer voids the run.
+
+| Suite | Release | Result | Evidence |
+| --- | --- | --- | --- |
+| Cache-proof BI (fresh parameters, verified answers) | 0.4.9 | 2.44x to 4.48x the faster of IRDB and PostgreSQL 18.3; 4.18x IRDB on the 8-client mix | [run 47993573496](https://github.com/benor1470/dbMeter/actions/runs/47993573496) |
+| Reviewer BI queries, IRDB result cache on | 0.4.8 | 28.7x the full 19-query mix; 14.1x sales 1M; 8.1x sales 5M | [run 47901464317](https://github.com/benor1470/dbMeter/actions/runs/47901464317) |
+| 1M-row point, filter and top-N | 0.4.8 | 5.2x PostgreSQL on primary-key reads; 5.9x filter; 124x top-N | [run 47901464317](https://github.com/benor1470/dbMeter/actions/runs/47901464317) |
+| Concurrent durable writes | 0.4.9 | Behind: 74 vs PostgreSQL's 3,838 updates/s | [run 47993573496](https://github.com/benor1470/dbMeter/actions/runs/47993573496) |
+
+## Archive
+
+The bundles in this folder are earlier campaigns, kept unchanged with their original
+scope, losses and conclusions. Statements below describe the state at the time of each
+campaign, not the current release.
+
 Original reporting SQL now passes all seven full/subset correctness checks for
 all three engines in [CI run 41024725859](ci-reporting-41024725859/REPORT.md).
 That bundle retains the full-data IRDB lead and invalid PostgreSQL trial; the

@@ -4,9 +4,22 @@ Release changes are separated from aspirations. See each tag's exact qualificati
 and benchmark bundle; development measurements do not automatically apply to a
 later binary.
 
+Latest measured results: [ramsql.com/benchmarks](https://ramsql.com/benchmarks).
+Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
+
 ## Unreleased
 
 ## 0.4.9
+
+**Highlights.** In dbMeter's cache-proof qualification, every execution uses fresh
+parameters and an independently verified answer. RamSQL ran the 8-client BI mix at
+1,293 queries/s: 4.18x IRDB 1.10.821 and 70x PostgreSQL 18.3. Across all read
+suites it ran 2.44x to 4.48x the faster reference (1 and 8 clients, 48 clients,
+skewed data, 4M rows). Concurrent writes still trail: PostgreSQL completed 3,838
+updates/s beside eight readers to RamSQL's 74.
+[Qualification evidence](https://github.com/benor1470/dbMeter/actions/runs/47993573496) ·
+[results](https://ramsql.com/benchmarks) ·
+[prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.4.9-run.48004964555.1)
 
 - Star groups: a fact table joined to several filtered dimensions, including
   snowflake chains, groups in one compact parallel fact scan. Each dimension
@@ -27,6 +40,8 @@ later binary.
   dbMeter BI data in-process and reports each statement's execution path.
 
 ## 0.4.8
+
+[Prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.4.8-run.47901418194.1)
 
 - Writers keep exact fact summaries current: a commit to a summarised fact
   table updates the summary cells it touches instead of discarding them.
@@ -690,7 +705,7 @@ These entries retain the context and evidence available when each change landed.
   cost rises from 14 to 27 microseconds/query. This is an outstanding efficiency
   cost, not evidence of PostgreSQL/IRDB superiority or 100M-row SQL readiness.
 
-## 0.3.0-beta.2 â€” 2026-10-27
+## 0.3.0-beta.2 — 2026-10-27
 
 - Bind query scratch and per-client result/response storage from caller-owned OS
   page regions. Runtime `--work-rows` and `--result-rows` no longer require rebuilds

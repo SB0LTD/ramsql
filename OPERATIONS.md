@@ -289,7 +289,7 @@ inherits directory ACLs: restrict them yourself. For automation only, explicit
 or source control. The helper accepts printable ASCII passwords; externally
 provision PostgreSQL SCRAM verifiers for other encodings. With an existing WAL,
 use `--auth-catalog-role` for one configured identity or `--auth-credentials-file`
-with the [credential list setup](README.md#authenticated-persistent-beta) for
+with the [credential list setup](docs/GUIDE.md#authenticated-persistent-beta) for
 multiple identities. Create their SQL roles and privileges before startup.
 Every configured role must resolve to an eligible login before the listener opens.
 The listener accepts up to 512 credential records, subject to the available

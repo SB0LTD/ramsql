@@ -1,5 +1,7 @@
 # RAMSQL documentation
 
+New to RamSQL? Read the [user guide](GUIDE.md): install, run, size, secure and evaluate.
+
 Start with [`PLAN.md`](../PLAN.md) for the current hardening program, then use
 this index. User-facing documents (README, SQL reference, capacity, operations)
 stay at the repository root until lane A5 moves them under `docs/`.
