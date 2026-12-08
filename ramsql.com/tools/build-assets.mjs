@@ -58,6 +58,8 @@ await shot('opt-chip.html', 'img/chip.png', { w: 600, h: 300, transparent: true 
 // apps that cache previews by image URL fetch the new one, and the page's meta tags are rewritten.
 async function socialCards() {
   await shot('og.html', 'og-image.jpg', { w: 1200, h: 630, type: 'jpeg', quality: 82 });
+  // GitHub social preview (repo Settings > Social preview; 1280x640, under 1 MB; uploaded by hand).
+  await shot('github-social.html', 'img/github-social-preview.png', { w: 1280, h: 640 });
   // README banner (GitHub renders it at up to 1280 px wide; 2x for high-density screens).
   await shot('readme-banner.html', 'img/readme-banner.jpg', { w: 1280, h: 400, scale: 2, type: 'jpeg', quality: 84 });
   const index = JSON.parse(fs.readFileSync(path.join(pub, 'benchmarks/data/index.json'), 'utf8'));
