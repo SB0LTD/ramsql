@@ -1,7 +1,8 @@
 """Typed rows sized by each table's schema, charged at CREATE TABLE.
 
 Live PostgreSQL checks against the default (typed) row storage:
-- every column kind round-trips, through ALTER ADD COLUMN and ALTER COLUMN TYPE;
+- every column kind round-trips, bound parameters longer than the inline
+  text width included, through ALTER ADD COLUMN and ALTER COLUMN TYPE;
 - DROP TABLE returns the table's memory: many more create/drop cycles than
   the server has row arenas succeed;
 - a table whose rows the memory budget cannot hold fails CREATE with 53200
@@ -81,7 +82,15 @@ def main():
         cur.execute("CREATE INDEX kinds_note ON kinds (note)")
         cur.execute("SELECT id FROM kinds WHERE note = repeat('x', 500)")
         assert cur.fetchall() == [(1,)]
-        assertions += 4
+        # Bound parameters longer than the inline text width (extended protocol).
+        long_note = 'p' * 5000
+        cur.execute("CREATE TABLE longs (id INT PRIMARY KEY, note TEXT, doc JSONB)")
+        cur.execute("INSERT INTO longs VALUES (%s, %s, %s)", (4, long_note, '{"pad": "' + 'q' * 3000 + '"}'))
+        cur.execute("UPDATE longs SET note = %s WHERE id = %s", (long_note + '!', 4))
+        cur.execute("SELECT note, length(doc::text) FROM longs WHERE id = %s", (4,))
+        assert cur.fetchone() == (long_note + '!', 3011)
+        cur.execute("DROP TABLE longs")
+        assertions += 5
         # 600 cycles: more than the server's row arenas (tables x 2 x 4).
         for cycle in range(600):
             cur.execute("CREATE TABLE cycle (id BIGINT PRIMARY KEY, label TEXT, at TIMESTAMP)")

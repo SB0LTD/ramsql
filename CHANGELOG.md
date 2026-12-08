@@ -33,6 +33,12 @@ published as a full release. Landed so far:
   kind fits a typed row, and `ALTER TABLE` and `CREATE INDEX` work on typed
   tables. A table the budget cannot hold fails `CREATE TABLE` with 53200.
   `--row-storage dense` keeps the earlier layout.
+- Long values work in more places. Bound parameters longer than a cell's inline
+  bytes (psycopg, JDBC) no longer fail `INSERT` with 54000; `jsonb::text` and
+  `jsonb::json` of long documents and `COPY ... TO STDOUT` of long values no
+  longer fail. An index entry over 2704 bytes now gives PostgreSQL's
+  `index row size N exceeds btree version 4 maximum 2704` instead of a
+  misleading "out of index entries".
 - Fact summaries moved out of the executable into runtime memory. The hosted
   image shrank from 1.6 GB of static data to 135 MB, wide builds (64 columns)
   link again on Windows and Linux, and each summary is charged to the memory

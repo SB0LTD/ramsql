@@ -70,7 +70,8 @@ evidence for the release you evaluate.
 - **Exact totals, kept current.** Commits maintain exact per-group summaries, so
   eligible aggregates read totals instead of rows, at each statement's snapshot.
 - **Every core, on budget.** Large reads split across idle helper workers under a
-  fixed CPU budget. MVCC snapshots mean readers never block writers.
+  fixed CPU budget. Every statement reads one consistent MVCC snapshot. Today a
+  write waits for running reads to finish and reads wait for a write in progress.
 
 ## Capacity planning: know your footprint before the first row
 
