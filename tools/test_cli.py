@@ -128,9 +128,16 @@ def main():
         parsed = json.loads(candidate.stdout)
         assert parsed['table_integral_words'] == compact and parsed['integral_version_banks'] is True
         assert parsed['table_rows'] == caps['table_rows'] and parsed['table_versions'] == caps['table_versions']
-        assert parsed['backing_bytes'] < caps['backing_bytes'], (parsed, caps)
+        # Typed rows are the default and lay out no row data at startup;
+        # fixed banks and explicit dense storage lay it out per slot.
+        assert caps['row_storage'] == 'typed' and parsed['row_storage'] == 'dense', (caps, parsed)
+        dense_caps = json.loads(run(['--capabilities', *capacity_args, '--row-storage', 'dense']).stdout)
+        assert dense_caps['row_storage'] == 'dense' and caps['backing_bytes'] < dense_caps['backing_bytes'], (caps, dense_caps)
+        assert parsed['backing_bytes'] < dense_caps['backing_bytes'], (parsed, dense_caps)
         zeros = run(['--capabilities', *capacity_args, *integral_args([0] * slots)])
-        assert zeros.returncode == 0 and json.loads(zeros.stdout) == caps, zeros
+        assert zeros.returncode == 0 and json.loads(zeros.stdout) == dense_caps, zeros
+        clash = run(['--capabilities', *capacity_args, '--row-storage', 'typed', *integral_args(compact)])
+        assert clash.returncode == 2 and b'InvalidServerOptions' in clash.stderr, clash
         with tempfile.TemporaryDirectory(prefix='ramsql-typed-capacity-') as directory:
             wal = Path(directory) / 'must-not-be-created.wal'
             large = ['--table-rows', ','.join(map(str, [100_000_000] + [1] * (slots - 1))),

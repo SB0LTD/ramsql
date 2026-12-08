@@ -26,6 +26,13 @@ published as a full release. Landed so far:
   [dbMeter run 48012762482](https://github.com/benor1470/dbMeter/actions/runs/48012762482),
   where engines run earlier left 4.2 GB available and the 3.24 GB plan was
   refused by 41 MB of default headroom.
+- Typed row storage is the default in hosted builds (`--row-storage typed`).
+  Each table's rows are packed by its schema and charged to the memory budget
+  at `CREATE TABLE`, and returned at `DROP TABLE`; empty table slots cost no row
+  memory at startup (the default plan drops from 736 MB to 226 MB). Every column
+  kind fits a typed row, and `ALTER TABLE` and `CREATE INDEX` work on typed
+  tables. A table the budget cannot hold fails `CREATE TABLE` with 53200.
+  `--row-storage dense` keeps the earlier layout.
 - Fact summaries moved out of the executable into runtime memory. The hosted
   image shrank from 1.6 GB of static data to 135 MB, wide builds (64 columns)
   link again on Windows and Linux, and each summary is charged to the memory

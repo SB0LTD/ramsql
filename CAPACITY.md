@@ -22,6 +22,15 @@ clients and read workers. Options you pass explicitly always win, so
 rest. Add `--capabilities` or `--machine-capacity` to see the plan without
 starting a server; a starting server prints one line with the choice.
 
+**Tables take memory for the columns they have.** In builds with typed
+storage (every hosted release), each table's rows are packed by its own
+schema: a SMALLINT takes 2 bytes, a DATE 4, a BIGINT 8, a UUID 16, and a
+CHAR(n) or VARCHAR(n) column up to its declared length. A table's row memory
+is charged to the memory budget at `CREATE TABLE` (rows x versions x packed
+row size) and returned at `DROP TABLE` once no snapshot reads the table. A
+table whose rows do not fit fails `CREATE TABLE` with 53200 and nothing else
+changes. Startup no longer reserves row data for empty table slots.
+
 Run `ramsql --capabilities` with the runtime options you deploy. It reports
 every value below for that binary and those options without allocating the
 database, opening a WAL or listening. It also reports the bytes each part
@@ -57,6 +66,7 @@ guarantee that every statement fits.
 | `--no-huge-pages` | huge pages on (Linux) | Back the store (regions of 64 MiB or more whose budget covers them) with transparent huge pages via `MADV_HUGEPAGE`; this flag keeps 4 KiB pages | none |
 | `--reactor-stats` | off | One JSON line of socket/request counters per parallel reactor when it becomes idle (diagnostics, contracts) | none |
 | `--capacity auto\|manual` | manual | `auto` sizes `--rows`, `--work-rows`, `--max-clients` and `--workers` from the machine plan (see below); explicit options win | startup error |
+| `--row-storage typed\|dense` | typed where the build has typed banks | `typed` packs each table's rows by its schema and charges them at CREATE TABLE; `dense` reserves rows of the compiled width for every slot at startup. Fixed banks (`--table-integral-words`) and shared table maps use dense | startup error |
 | `--fact-summaries N` | `-Dfact-summaries` (32) | Exact fact-table summaries built on first use; slots are reserved address space charged to the memory budget only when built | startup error above the compiled ceiling |
 | `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at accept; at startup a message naming the bytes needed and granted |
 
@@ -378,6 +388,32 @@ These cannot reach native values by raising an option:
   255 each, because write-set entries store a one-byte slot.
 - **Result materialization**: see above.
 - **NUMERIC**: 76 significant digits at most (PostgreSQL: 131,072).
+
+## Typed row storage
+
+`--row-storage typed` is the default in builds with
+`-Dintegral-version-banks=true` (all hosted releases). Every table slot is
+typed and accepts any schema. `CREATE TABLE` asks the server for
+`versions x packed row words x 8` bytes of its own pages, charged to the
+memory ledger; `ALTER TABLE` that rewrites rows takes memory of the new
+layout and returns the old; `DROP TABLE` returns it when no snapshot can
+still read the table. `--capabilities` reports `"row_storage":"typed"`.
+
+Packed sizes per column (plus one null bit per column, rounded to words):
+SMALLINT 2, INT/OID/DATE/REAL 4, BIGINT/DOUBLE/TIMESTAMP/TIMESTAMPTZ/TIME 8,
+BOOLEAN 1, UUID 16, CHAR(n)/VARCHAR(n) 1 + up to
+4n bytes when that is at most `-Dtext-bytes`, other text and the remaining
+kinds (NUMERIC, INTERVAL, network, geometric) their native size, and
+unbounded text, JSON, arrays and ranges 8 + `-Dtext-bytes` bytes. Longer values live in
+the value heap as before.
+
+`--capacity auto` keeps room for every table slot at 256 bytes per row
+version, because rows are charged only when tables are created. A wider
+table that does not fit fails `CREATE TABLE` with 53200; lower
+`--table-rows` for it or raise `--memory-budget`.
+
+`--row-storage dense` keeps the earlier layout: every slot reserves rows of
+the compiled width at startup.
 
 ## Experimental integral version banks
 

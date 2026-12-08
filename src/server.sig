@@ -95,6 +95,10 @@ pub const Options = struct {
     table_rows: ?[profile.tables]usize = null,
     table_versions: ?[profile.tables]usize = null,
     table_integral_words: ?[profile.tables]usize = null,
+    /// Row storage of table slots: typed rows sized by each table's schema
+    /// (default where the build has typed banks), or dense rows of the
+    /// compiled width. Null picks the default.
+    row_storage: ?RowStorage = null,
     mixed_version_banks: bool = false,
     typed_bank_memory_profile: bool = false,
     packed_hash_load_75: bool = false,
@@ -1806,7 +1810,7 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
 
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
-var memory_slots:[capacity*3+max_reactors*3+4]resource_budget.Slot=undefined;
+var memory_slots:[capacity*3+max_reactors*3+4+row_arena_capacity]resource_budget.Slot=undefined;
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
@@ -2921,7 +2925,26 @@ fn planReadCache(options: Options, has_large_projection: bool) !ReadCachePlan {
     };
 }
 
+pub const RowStorage = enum { typed, dense };
+
+/// Typed rows unless the options ask for dense rows, fixed integral banks
+/// (--table-integral-words) or a shared table map (dense layout).
+pub fn typedRowStorage(options: Options) !bool {
+    const available = profile.integral_version_banks and options.table_integral_words == null and options.table_map_fd == null;
+    if (options.row_storage) |choice| {
+        if (choice == .typed and !available) return error.InvalidServerOptions;
+        return choice == .typed;
+    }
+    return available;
+}
+
+/// Row bytes per version that --capacity auto sets aside for every table
+/// slot under typed storage, whose rows are charged at CREATE TABLE. A
+/// schema of about a dozen numeric and short text columns packs into it.
+pub const auto_typed_row_bytes: u64 = 256;
+
 const StoragePlan = struct {
+    typed_rows: bool = false,
     max_rows: usize,
     versions: usize,
     budgets: [profile.tables]Raw.TableBudget,
@@ -3040,6 +3063,7 @@ fn storagePlan(options: Options) !StoragePlan {
     if (options.storage_rows == 0 or options.storage_rows > 0x3fffffff) return error.InvalidServerOptions;
     if ((options.fact_summaries orelse 0) > profile.fact_summaries) return error.InvalidServerOptions;
     var budgets: [profile.tables]Raw.TableBudget = undefined;
+    const typed_rows = try typedRowStorage(options);
     var max_rows: usize = 0; var max_versions: usize = 0;
     var typed_banks = false;
     var has_large_projection = false;
@@ -3051,6 +3075,7 @@ fn storagePlan(options: Options) !StoragePlan {
         budget.* = .{ .rows=rows, .versions=versions };
         if (comptime profile.integral_version_banks) {
             if (options.table_integral_words) |words| budget.integral_row_words = words[index];
+            budget.typed_rows = typed_rows;
         }
         if (budget.integral_row_words != 0) {
             typed_banks = true;
@@ -3111,7 +3136,7 @@ fn storagePlan(options: Options) !StoragePlan {
     const value_heap_start = std.mem.alignForward(usize, cursor_end, 16);
     const value_scratch_start = std.mem.alignForward(usize, try std.math.add(usize, value_heap_start, values.heap), 16);
     const bytes = if (values.heap == 0) cursor_end else try std.math.add(usize, value_scratch_start, values.scratch);
-    return .{ .max_rows=max_rows, .versions = max_versions, .budgets=budgets, .refs = ref_count, .bytes = bytes,
+    return .{ .typed_rows = typed_rows, .max_rows=max_rows, .versions = max_versions, .budgets=budgets, .refs = ref_count, .bytes = bytes,
         .values = values, .cursor_end = cursor_end, .value_heap_start = value_heap_start, .value_scratch_start = value_scratch_start,
         .table_bytes = table_bytes, .large_object_layout = large_object_layout, .large_object_start = large_object_start,
         .write_set_start = write_set_start, .replay_start = replay_start, .replay_entries = replay_entries,
@@ -3156,6 +3181,10 @@ fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StorageP
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"large_object_pages\":{d},\"large_object_version_slots\":{d},\"large_object_backing_bytes\":{d}",
         .{ options.large_object_pages, if (plan.large_object_layout) |layout| layout.versions else 0, if (plan.large_object_layout) |layout| layout.bytes else 0 }));
+    try out.writeStreamingAll(.{}, if (plan.typed_rows)
+        ",\"row_storage\":\"typed\""
+    else
+        ",\"row_storage\":\"dense\"");
     try out.writeStreamingAll(.{}, if (options.mixed_version_banks)
         ",\"mixed_version_banks\":true"
     else
@@ -3298,6 +3327,59 @@ fn bindFactSummaries(options: Options) !?pages.Region {
     return region;
 }
 var fact_summary_grant: Surplus = .{};
+
+/// Typed table rows (ZPM TableBudget.typed_rows): CREATE TABLE and the ALTER
+/// rewrite take versions x packed row words of the definition as their own
+/// pages, charged to the memory ledger; DROP returns them once no snapshot
+/// reads the table. A refused charge fails the statement with 53200.
+/// Each database slot can hold a table and an ALTER copy at once.
+const row_arena_capacity = profile.tables * 2 * 4;
+const RowArena = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
+var row_arena_slots: [row_arena_capacity]RowArena = @splat(.{});
+var row_arenas: Raw.RowArenas = .{ .context = @ptrCast(&row_arena_slots), .acquire = acquireRowArena, .release = releaseRowArena };
+pub var row_arena_refusals: u64 = 0;
+
+fn acquireRowArena(_: *anyopaque, words: usize) ?[]u64 {
+    const bytes = std.math.mul(usize, words, @sizeOf(u64)) catch return null;
+    lockMemory();
+    defer unlockMemory();
+    const entry = for (&row_arena_slots) |*slot| {
+        if (slot.region == null) break slot;
+    } else {
+        row_arena_refusals += 1;
+        return null;
+    };
+    const token = memory_ledger.acquire(bytes) catch {
+        row_arena_refusals += 1;
+        return null;
+    };
+    var region = pages.reserve(bytes) catch {
+        memory_ledger.release(token) catch @panic("lost row arena grant");
+        row_arena_refusals += 1;
+        return null;
+    };
+    const view = region.view(u64, 0, words) catch {
+        region.close();
+        memory_ledger.release(token) catch @panic("lost row arena grant");
+        return null;
+    };
+    entry.* = .{ .region = region, .token = token };
+    return view;
+}
+
+fn releaseRowArena(_: *anyopaque, words: []u64) void {
+    lockMemory();
+    defer unlockMemory();
+    for (&row_arena_slots) |*slot| {
+        const region = &(slot.region orelse continue);
+        if (@intFromPtr(region.bytes.ptr) != @intFromPtr(words.ptr)) continue;
+        region.close();
+        memory_ledger.release(slot.token) catch @panic("lost row arena grant");
+        slot.* = .{};
+        return;
+    }
+    @panic("released row memory the server never mapped");
+}
 fn admitFactSummaries(total_bytes: u64) bool {
     return fact_summary_grant.cover(total_bytes);
 }
@@ -3420,7 +3502,12 @@ fn autoClientCeiling(options: Options) usize {
 
 /// The expanded peak (expandedClientCharge) for any client count.
 fn autoPeak(options: Options, plan: *const StoragePlan, startup: machine_capacity.StartupCharges) !u64 {
-    return expandedClientCharge(options, plan, startup);
+    const peak = try expandedClientCharge(options, plan, startup);
+    if (!plan.typed_rows) return peak;
+    // Typed rows are charged at CREATE TABLE: keep room for every slot.
+    var rows_bytes: u64 = 0;
+    for (plan.budgets) |budget| rows_bytes = try std.math.add(u64, rows_bytes, try std.math.mul(u64, budget.versions, auto_typed_row_bytes));
+    return std.math.add(u64, peak, rows_bytes);
 }
 
 fn autoPeakFor(base: Options, rows: usize, work_rows: usize, workers: usize) ?u64 {
@@ -3601,6 +3688,7 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
     // existing subregion keeps the alignment used by the storage planner.
     const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     try database.bindMemoryFor(shared_tables orelse bytes[0..plan.table_bytes], plan.budgets, plan.refs);
+    if (plan.typed_rows) database.bindRowArenas(&row_arenas);
     if (plan.large_object_layout) |layout| {
         try database.bindLargeObjectPages(try layout.backing(bytes[plan.large_object_start - skip..][0..layout.bytes]));
     }
