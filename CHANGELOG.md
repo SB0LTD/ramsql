@@ -17,6 +17,8 @@ later binary.
   path when the subquery's WHERE mixes integer ranges and text conjuncts.
 - `HAVING <aggregate> <op> <integer>` over a filtered fold is tested on the
   raw aggregate state before a group is finished and projected.
+- A star group block left with few rows after the dimension maps evaluates its
+  arithmetic aggregates (`SUM(a - b)`) row by row instead of over the whole block.
 - Filtered single-table folds keyed by a fact column size their buckets to
   the WHERE's range on that key instead of the column's whole range.
 - `tools/cacheproof_probe.sig` (`sig build ramsql-cacheproof-probe`) loads the
