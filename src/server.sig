@@ -139,6 +139,7 @@ pub const default_timezone_dir: ?[]const u8 = if (@import("builtin").os.tag == .
 // set Store.Connection.dialect themselves; PostgreSQL keeps the default.
 // Every client plus two spare slots can hold a transaction at once.
 const config: sql.Config = storageConfig(.{
+    .product = "RamSQL " ++ @import("ramsql").version,
     .external_storage = true,
     .external_workspace = true,
     .external_results = true,
@@ -3269,6 +3270,181 @@ pub fn describe(requested: Options) !void {
     try writeStorageDetails(out, options, &plan, read_payload);
 }
 
+/// The default OS headroom (a sixteenth of memory, at most a quarter) is a
+/// policy, not a measurement. When only that default keeps a configuration
+/// from starting, the server keeps the minimum headroom instead and says so;
+/// an explicit --os-headroom is never lowered. When the plan still does not
+/// fit, startup fails before any region is mapped, naming the bytes it needs
+/// and the bytes this machine grants.
+const minimum_headroom: u64 = 256 * 1024 * 1024;
+fn ensureStartupFits(options: Options, plan: *const StoragePlan, observed: machine_capacity.Sample) !void {
+    const startup = (try storageCharges(options, plan, threadBytes(options.workers))).rounded;
+    var sample = observed;
+    if (startup > sample.new_region_bytes and options.os_headroom == null) {
+        const floor = @max(minimum_headroom, observed.observation.machine.physical_total / 64);
+        if (floor < observed.plan.headroom_bytes) {
+            const relaxed = try machine_capacity.sample(options.memory_budget, floor, 0);
+            if (startup <= relaxed.new_region_bytes) {
+                lockMemory();
+                defer unlockMemory();
+                memory_headroom = floor;
+                try memory_ledger.resize(relaxed.new_region_bytes);
+                var buffer: [512]u8 = undefined;
+                const line = sig.fmt.bufPrint(&buffer,
+                    "ramsql: warning: startup needs {d}.{d:0>2} GiB; with the default OS headroom of {d}.{d:0>2} GiB this machine grants {d}.{d:0>2} GiB " ++
+                    "({d}.{d:0>2} GiB available). Keeping the minimum headroom of {d}.{d:0>2} GiB instead; set --os-headroom to choose it.\n",
+                    .{ gib(startup) / 100, gib(startup) % 100, gib(observed.plan.headroom_bytes) / 100, gib(observed.plan.headroom_bytes) % 100, gib(observed.new_region_bytes) / 100, gib(observed.new_region_bytes) % 100,
+                        gib(observed.observation.machine.available_physical) / 100, gib(observed.observation.machine.available_physical) % 100, gib(floor) / 100, gib(floor) % 100 }) catch return;
+                sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
+                return;
+            }
+            sample = relaxed;
+        }
+    }
+    if (startup <= sample.new_region_bytes) return;
+    var buffer: [768]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer,
+        "ramsql: startup needs {d}.{d:0>2} GiB ({d} bytes) of memory, but this machine grants {d}.{d:0>2} GiB: {d}.{d:0>2} GiB available, " ++
+        "{d}.{d:0>2} GiB kept for the OS{s}.\n  Lower --table-rows, --work-rows, --result-rows or --max-clients, start with --capacity auto " ++
+        "to size every budget from this machine, or free memory. --machine-capacity prints the plan.\n",
+        .{ gib(startup) / 100, gib(startup) % 100, startup, gib(sample.new_region_bytes) / 100, gib(sample.new_region_bytes) % 100, gib(sample.observation.machine.available_physical) / 100, gib(sample.observation.machine.available_physical) % 100,
+            gib(sample.plan.headroom_bytes) / 100, gib(sample.plan.headroom_bytes) % 100, if (options.memory_budget != null) ", within --memory-budget" else "" }) catch return error.BudgetExceeded;
+    sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
+    return error.BudgetExceeded;
+}
+/// Hundredths of a GiB, for "{d}.{d:0>2} GiB" (no float formatting).
+pub fn gib(bytes: u64) u64 {
+    return @intCast(@as(u128, bytes) * 100 / (1024 * 1024 * 1024));
+}
+
+/// Budgets the operator set explicitly; --capacity auto sizes the rest.
+pub const AutoExplicit = struct { rows: bool = false, work_rows: bool = false, max_clients: bool = false };
+/// The smallest workspace --capacity auto aims to give each reader.
+const useful_work_rows: usize = 32768;
+pub const AutoReport = struct { grant: u64, clients: usize, workers: usize, work_rows: usize, rows: usize, charge: u64 };
+
+/// --capacity auto: size every budget the operator did not set from this
+/// machine's memory plan (memory, cgroup v2 / job limits, CPU affinity). The
+/// grant is the plan's new-region bytes; nine tenths of it may be charged at
+/// the expanded peak (every client admitted, every worker provisioned), the
+/// rest stays for large results, value scratch and surplus grants.
+///   1. Clients: up to the client ceiling, at most 15% of the grant.
+///   2. Execution: the largest --work-rows whose shared and per-worker query
+///      workspaces fit a quarter of the grant with one reader per usable CPU
+///      (fewer readers when even 4,096 work rows do not fit).
+///   3. Storage: the largest uniform --rows (versions 2x) that keeps the
+///      whole charge within nine tenths of the grant.
+/// Every slot gets the same rows, since the schema is not known at startup;
+/// pass --table-rows to weight slots and auto sizes everything else.
+pub fn applyAutoCapacity(options: *Options, explicit: AutoExplicit) !AutoReport {
+    if (options.table_rows != null and !explicit.rows) return error.InvalidServerOptions;
+    const observed = try machine_capacity.sample(options.memory_budget, options.os_headroom, 0);
+    const grant = observed.new_region_bytes;
+    const target = grant / 10 * 9;
+    if (!explicit.max_clients) {
+        const per_client = (try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0)).rounded + @sizeOf(Client);
+        const fit: usize = @intCast(@min(@as(u64, autoClientCeiling(options.*)), grant * 15 / 100 / per_client));
+        options.max_clients = @max(@min(4, autoClientCeiling(options.*)), fit);
+    }
+    const workers_explicit = options.workers != 0;
+    var workers: usize = if (workers_explicit) options.workers else blk: {
+        if (!threads.available or options.protocol != .postgres or options.database_cluster or options.tls_certificate_file != null) break :blk 1;
+        break :blk @max(1, @min(@as(usize, observed.plan.cpu_workers), @min(options.max_clients, max_reactors)));
+    };
+    const small_rows = if (explicit.rows) options.storage_rows else profile.rows;
+    if (!explicit.work_rows) {
+        // Readers each hold a workspace copy: halve them (unless set) until
+        // a quarter of the grant above the smallest plan gives every one at
+        // least useful_work_rows; on a very small grant keep the best found.
+        var chosen_workers = workers;
+        var chosen_rows: usize = 0;
+        var trial = workers;
+        while (true) {
+            const base = autoPeakFor(options.*, small_rows, profile.work_rows, trial) orelse 0;
+            const best = if (base == 0 or base > target) 0 else
+                largestFitting(options.*, small_rows, trial, explicit, .work_rows, profile.work_rows, default_ceiling, @min(base + target / 4, target));
+            if (best > chosen_rows) {
+                chosen_rows = best;
+                chosen_workers = trial;
+            }
+            if (best >= useful_work_rows or workers_explicit or trial == 1) break;
+            trial = @max(1, trial / 2);
+        }
+        workers = chosen_workers;
+        options.work_rows = if (chosen_rows == 0) profile.work_rows else chosen_rows;
+    }
+    if (!explicit.rows) {
+        const best = largestFitting(options.*, 0, workers, explicit, .rows, 4096, 0x3fffffff, target);
+        options.storage_rows = if (best == 0) profile.rows else best;
+        options.storage_versions = null;
+        if (!explicit.work_rows) options.work_rows = @min(options.work_rows, @max(options.storage_rows, profile.work_rows));
+    }
+    if (!workers_explicit) options.workers = workers;
+    const plan = try storagePlan(options.*);
+    const startup = try storageCharges(options.*, &plan, threadBytes(options.workers));
+    return .{ .grant = grant, .clients = options.max_clients, .workers = options.workers, .work_rows = options.work_rows,
+        .rows = plan.max_rows, .charge = try autoPeak(options.*, &plan, startup) };
+}
+
+fn autoClientCeiling(options: Options) usize {
+    const os = @import("builtin").os.tag;
+    const expanded = (os == .linux or os == .windows or os == .macos) and options.protocol == .postgres and
+        options.mysql_port == null and options.mssql_port == null and !options.database_cluster and options.max_prepared_transactions == 0;
+    return if (expanded) capacity else @min(capacity, standard_capacity);
+}
+
+/// The expanded peak (expandedClientCharge) for any client count.
+fn autoPeak(options: Options, plan: *const StoragePlan, startup: machine_capacity.StartupCharges) !u64 {
+    return expandedClientCharge(options, plan, startup);
+}
+
+fn autoPeakFor(base: Options, rows: usize, work_rows: usize, workers: usize) ?u64 {
+    var candidate = base;
+    candidate.workers = workers;
+    candidate.storage_rows = rows;
+    candidate.storage_versions = null;
+    candidate.work_rows = work_rows;
+    const plan = storagePlan(candidate) catch return null;
+    const startup = storageCharges(candidate, &plan, threadBytes(workers)) catch return null;
+    return autoPeak(candidate, &plan, startup) catch null;
+}
+
+/// Largest value in [low, high], rounded down to 1,024, whose expanded peak
+/// fits `limit`; 0 when even `low` does not. The peak grows with rows and
+/// work rows, so a binary search finds it.
+fn largestFitting(base: Options, rows: usize, workers: usize, explicit: AutoExplicit, which: enum { rows, work_rows }, low: usize, high: usize, limit: u64) usize {
+    const Probe = struct {
+        fn fits(o: Options, value: usize, r: usize, w: usize, e: AutoExplicit, k: @TypeOf(which), l: u64) bool {
+            var candidate = o;
+            candidate.workers = w;
+            switch (k) {
+                .work_rows => {
+                    candidate.work_rows = value;
+                    candidate.storage_rows = r;
+                    candidate.storage_versions = null;
+                },
+                .rows => {
+                    candidate.storage_rows = value;
+                    candidate.storage_versions = null;
+                    if (!e.work_rows) candidate.work_rows = @min(candidate.work_rows, @max(value, profile.work_rows));
+                },
+            }
+            const plan = storagePlan(candidate) catch return false;
+            const startup = storageCharges(candidate, &plan, threadBytes(w)) catch return false;
+            const peak = autoPeak(candidate, &plan, startup) catch return false;
+            return peak <= l;
+        }
+    };
+    if (!Probe.fits(base, low, rows, workers, explicit, which, limit)) return 0;
+    var lo = low;
+    var hi = high;
+    while (lo < hi) {
+        const mid = lo + (hi - lo + 1) / 2;
+        if (Probe.fits(base, mid, rows, workers, explicit, which, limit)) lo = mid else hi = mid - 1;
+    }
+    return if (lo >= 1024) lo / 1024 * 1024 else lo;
+}
+
 pub fn describeMachine(requested:Options) !void {
     var options = requested;
     try validateClientLimit(options);
@@ -3755,6 +3931,7 @@ pub fn run(requested: Options) !void {
     const observed = try initializeMemory(options);
     options.workers = try chooseWorkers(options, &plan, observed);
     try validateWorkers(options);
+    try ensureStartupFits(options, &plan, observed);
     if (options.max_clients > standard_capacity) {
         const worker_bytes = threadBytes(options.workers);
         const startup = try storageCharges(options, &plan, worker_bytes);

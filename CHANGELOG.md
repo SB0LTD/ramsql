@@ -9,6 +9,35 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 
 ## Unreleased
 
+## 0.5.0 (in progress)
+
+0.5.0 closes the production readiness gates in
+[compatibility/release-gates.json](compatibility/release-gates.json) before it is
+published as a full release. Landed so far:
+
+- `--capacity auto` sizes rows per table, query workspace rows, clients and
+  read workers from the machine plan (memory, cgroup v2 and Windows job limits,
+  CPU affinity). Explicit options always win. See CAPACITY.md.
+- Startup admission names its numbers. A plan that does not fit fails before
+  mapping anything, with the bytes needed, the bytes available and the options
+  to change, instead of a bare `BudgetExceeded`. When only the default OS
+  headroom stands in the way, the server keeps the minimum headroom and warns;
+  an explicit `--os-headroom` is never lowered. This is the startup failure of
+  [dbMeter run 48012762482](https://github.com/benor1470/dbMeter/actions/runs/48012762482),
+  where engines run earlier left 4.2 GB available and the 3.24 GB plan was
+  refused by 41 MB of default headroom.
+- Identity: `version()` reports `RamSQL 0.5.0 (PostgreSQL 18.7 protocol) on ...`
+  and `server_version` `18.7 (RamSQL 0.5.0)`, the form distribution builds of
+  PostgreSQL use, so libpq, JDBC and pg_dump still read 18.7.
+  `server_version_num` stays 180007.
+- `ramsql.exe` carries the RamSQL shield icon and a version block
+  (Properties > Details).
+- Larger compiled defaults: 65,534 expression nodes per statement (about 16,000
+  three-column VALUES rows), 65,534 bytes of view/partition expansion text,
+  16,384 row locks and 4,096 advisory locks.
+- CAPACITY.md's protocol limits now match the code: 256 named statements and 64
+  portals per session, 65,535 bound parameters, 64 SQL PREPAREs per session.
+
 ## 0.4.9
 
 **Highlights.** In dbMeter's cache-proof qualification, every execution uses fresh

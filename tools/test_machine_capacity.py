@@ -105,6 +105,22 @@ def main():
             finally:
                 for client in held:
                     client.close()
+    # --capacity auto sizes every budget not set explicitly from this machine.
+    def capabilities(*arguments):
+        result=subprocess.run([str(binary),'--capabilities',*arguments],capture_output=True,timeout=60)
+        assert result.returncode==0 and not result.stderr,result
+        return json.loads(result.stdout)
+    auto=capabilities('--capacity','auto')
+    assert auto['rows_per_table']>=4096 and auto['work_rows']>=4096 and auto['clients']>=4 and auto['workers']>=1,auto
+    sized=capabilities('--capacity','auto','--rows','8192','--max-clients','6','--workers','2')
+    assert sized['rows_per_table']==8192 and sized['clients']==6 and sized['workers']==2,sized
+    machine=report('--capacity','auto')
+    assert machine['startup_fits'],machine
+    assert subprocess.run([str(binary),'--capabilities','--capacity','sometimes'],capture_output=True,timeout=15).returncode==2
+    # A plan that cannot fit fails before mapping anything, naming its bytes.
+    refused=subprocess.run([str(binary),'--memory','--insecure-local','--port','0','--rows','100000000',
+        '--os-headroom',str(1<<20)],capture_output=True,timeout=60)
+    assert refused.returncode==1 and b'startup needs ' in refused.stderr and b'--capacity auto' in refused.stderr,refused
     print('PASS machine capacity: native facts, checked plans, preflight, startup and real PG memory admission/reuse')
 
 if __name__=='__main__':

@@ -14,6 +14,14 @@ past a limit fails the statement with a SQLSTATE and changes nothing:
 
 The connection stays usable after any of these errors.
 
+**The quickest start is `--capacity auto`.** It reads this machine's memory
+(physical, cgroup v2 and Windows job limits) and CPU affinity, then sizes
+every budget you did not set yourself: rows per table, query workspace rows,
+clients and read workers. Options you pass explicitly always win, so
+`--capacity auto --table-rows ...` keeps your per-table layout and sizes the
+rest. Add `--capabilities` or `--machine-capacity` to see the plan without
+starting a server; a starting server prints one line with the choice.
+
 Run `ramsql --capabilities` with the runtime options you deploy. It reports
 every value below for that binary and those options without allocating the
 database, opening a WAL or listening. It also reports the bytes each part
@@ -48,7 +56,36 @@ guarantee that every statement fits.
 | `--reactor-spin-us N` | 200 (0..100,000; 0 always sleeps) | How long a parallel reactor keeps probing its sockets after traffic before sleeping (adaptive, see OPERATIONS.md) | startup error |
 | `--no-huge-pages` | huge pages on (Linux) | Back the store (regions of 64 MiB or more whose budget covers them) with transparent huge pages via `MADV_HUGEPAGE`; this flag keeps 4 KiB pages | none |
 | `--reactor-stats` | off | One JSON line of socket/request counters per parallel reactor when it becomes idle (diagnostics, contracts) | none |
-| `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at startup or accept |
+| `--capacity auto\|manual` | manual | `auto` sizes `--rows`, `--work-rows`, `--max-clients` and `--workers` from the machine plan (see below); explicit options win | startup error |
+| `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at accept; at startup a message naming the bytes needed and granted |
+
+### Automatic capacity (`--capacity auto`)
+
+The machine plan grants the server its available memory less an OS
+headroom (`new_region_bytes` in `--machine-capacity`). Auto charges at most
+nine tenths of that grant at the expanded peak, every client admitted and
+every reader provisioned, and keeps the rest for large results, value
+scratch and surplus grants:
+
+1. **Clients:** up to the client ceiling, using at most 15% of the grant.
+2. **Readers and workspace:** one reader per usable CPU, halved until each
+   reader's query workspace can hold at least 32,768 rows within a quarter of
+   the grant above the smallest plan. `--work-rows` is the largest that fits.
+3. **Storage:** the largest uniform `--rows` (versions twice that) that keeps
+   the whole charge inside nine tenths of the grant.
+
+Every table slot gets the same rows because the schema is not known at
+startup. When you know your large tables, pass `--table-rows` and let auto
+size the rest: with a 7.7 GB grant, `--capacity auto --workers 4 --table-rows`
+with one 1,000,000-row fact table chose 98,304 work rows and 60 clients.
+
+**Startup admission.** Before mapping anything the server checks that its
+startup regions fit the grant. The default headroom (a sixteenth of memory,
+at most a quarter) is a policy, not a measurement: when only that default
+stands in the way, the server keeps the minimum headroom (256 MiB or 1/64 of
+memory) and prints a warning. An explicit `--os-headroom` is never lowered.
+Otherwise startup fails with a message naming the bytes needed, the bytes
+available and the options to change.
 
 Write sets: every transaction slot owns `-Dtx-writes` (4,096) entries of 12
 bytes. A transaction that changes more moves into one of `--bulk-write-sets`
@@ -150,9 +187,9 @@ them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 | `-Dsubqueries` | 256 (1..1,024) | Query blocks a statement binds to: the statement, every WITH query, derived table and subquery take one, a UNION branch two (so about 127 branches). A statement may be written in twice as many blocks (512), because identical uncorrelated subqueries share one. One expression still nests at most `-Dexpr-depth` deep: about 63 operands in one AND, OR or arithmetic chain, 31 nested scalar subqueries | 54001 (the message names the limit) |
 | `-Dctes` | 64 (1..1,024) | WITH queries per statement | 54001 |
 | `-Dpredicates` | 8 | Leaf predicates one compact-scan filter holds. WHERE, JOIN ON, MERGE ON and policy conditions take any number; a condition with more leaves uses general evaluation | none (slower) |
-| `-Dexpr-nodes` | 32,768 (max 65,535: node handles are 16 bits) | Expression nodes per statement, all query blocks together; a multi-row VALUES of about 8,000 three-column rows | 54001 |
+| `-Dexpr-nodes` | 65,534 (max: node handles are 16 bits) | Expression nodes per statement, all query blocks together; a multi-row VALUES of about 16,000 three-column rows | 54001 |
 | `-Dexpr-depth` | 64 | Parser nesting depth | 54001 |
-| `-Dexpansion-bytes` | 32,768 | One view definition, and statement text plus every view expansion it reads | 54000 (TextCapacity) |
+| `-Dexpansion-bytes` | 65,534 (max) | One view definition, and statement text plus every view expansion it reads | 54000 (TextCapacity) |
 | `-Dcopy-line-bytes` | max(8,192, a full-width row escaped) | One COPY FROM data row | 54000 |
 | `-Dnumeric-digits` | 64 (1..76) | NUMERIC significant digits; scale is at most 120 | 54000 |
 | `-Djson-depth` | 64 | JSON nesting | 54001 |
@@ -214,9 +251,9 @@ pooled sessions never lock others out of temporary tables.
 | --- | --- | --- | --- |
 | `-Dsavepoints` | 64 | Savepoints per transaction | 53200 |
 | `-Dconstraint-modes` | 32 | SET CONSTRAINTS names per transaction | 54000 |
-| `-Drow-locks` | 1,024 | Row locks of all transactions: FOR UPDATE / SHARE and foreign-key checks (a lookup scans the table) | 53200 (LockCapacity) |
+| `-Drow-locks` | 16,384 | Row locks of all transactions: FOR UPDATE / SHARE and foreign-key checks (a lookup scans the table) | 53200 (LockCapacity) |
 | `-Dshare-holders` | 32 | Holders of one locked row or advisory key, such as concurrent inserts under one parent row | 53200 / 54000 |
-| `-Dadvisory-locks` | 1,024 | Advisory-lock keys of all sessions | 54000 |
+| `-Dadvisory-locks` | 4,096 | Advisory-lock keys of all sessions | 54000 |
 | `-Dcursors` | 128 | Open cursors, all sessions, including PL/pgSQL FOR loops (their rows: `--cursor-rows`) | 54000 |
 | `-Dlisten-channels` | 64 | LISTEN channels per session | 54000 |
 | `-Dnotify-queue` / `-Dnotify-pending` | 1,024 / 256 | Committed notifications not yet read by every listener; uncommitted NOTIFYs | 54000 |
@@ -262,15 +299,15 @@ These are compiled constants with no option:
 | --- | ---: | --- |
 | Identifier bytes | 63 | truncated with a NOTICE |
 | Index entry key and INCLUDE bytes | 2,704 (PostgreSQL's btree limit) | 54000 |
-| PostgreSQL message (packet) | 65,535 bytes; larger frames are drained up to 16 MiB | 54000 |
+| PostgreSQL message (packet) | 65,535 bytes; larger frames are drained (up to 1 GiB) and refused | 54000 |
 | Prepared SQL source | 65,536 bytes | 54000 |
-| Named prepared statements / portals per session | 8 / 8 | 54000 |
-| Bound parameters (PostgreSQL and TDS) | 32 | 54000 |
-| SQL `PREPARE` | 1,024 bytes, 16 declared parameter types | 54000 |
-| Placeholder settings per session | 4, each 64 bytes (also `search_path`) | 54000 |
+| Named prepared statements / portals per session | 256 / 64, sharing an 896 KiB text heap | 54000 |
+| Bound parameters of one statement | 65,535 (the protocol maximum), within the 896 KiB heap and one message | 54000 |
+| SQL `PREPARE` | 64 per session, 65,536 bytes, 100 declared parameter types | 54000 |
+| Placeholder settings per session | 32, each 64 bytes, 8,192 bytes of names and values | 54000 |
 | Notices per statement | 16; more are dropped | none |
 | Error text (message, DETAIL, HINT, CONTEXT) | 2,048 bytes, cut at a character boundary | none |
-| GRANT, REVOKE and DROP name lists | 8 | 54000 |
+| GRANT and REVOKE name lists / DROP name lists | 8 / 64 | 54000 |
 | MERGE WHEN clauses | 8 | 54001 |
 | SET CONSTRAINTS names in one statement | 8 | 54000 |
 | Domain constraints | 16 | 54001 |

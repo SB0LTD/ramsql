@@ -36,6 +36,10 @@ def main():
         assert actual == expected, f"{label}: expected {expected!r}, got {actual!r}"
 
     expect("version", run(["--version"]), stdout=("ramsql " + source_version() + "\n").encode())
+    # The Windows icon/version resource names the same release.
+    resource = (Path(__file__).resolve().parents[1] / "src" / "windows" / "ramsql.rc").read_text(encoding="utf-8")
+    numeric = ",".join((source_version().split("-")[0].split(".") + ["0"])[:4])
+    assert f"FILEVERSION {numeric}" in resource and f'"ProductVersion", "{source_version()}"' in resource, "src/windows/ramsql.rc version"
     help_result = run(["--help"])
     assert help_result.returncode == 0 and not help_result.stderr, help_result
     assert b"ramsql" in help_result.stdout and b"--stdin" in help_result.stdout

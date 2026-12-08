@@ -52,7 +52,7 @@ const sql_options = [_]SqlOption{
     .{ .name = "constraint-modes", .field = "constraint_modes", .help = "SET CONSTRAINTS names per transaction", .default = 32, .min = 1, .max = 1024 },
     .{ .name = "savepoints", .field = "savepoints", .help = "Savepoints per transaction", .default = 64, .min = 1, .max = 4096 },
     .{ .name = "sequences", .field = "sequences", .help = "Sequences, including SERIAL and IDENTITY columns (default 2 x tables, 64..255)", .default = 0, .min = 1, .max = 255 },
-    .{ .name = "expansion-bytes", .field = "expansion_bytes", .help = "View, inheritance and partition expansion text per statement (and one view definition)", .default = 32768, .min = 4096, .max = 65535 },
+    .{ .name = "expansion-bytes", .field = "expansion_bytes", .help = "View, inheritance and partition expansion text per statement (and one view definition)", .default = 65534, .min = 4096, .max = 65534 },
     .{ .name = "copy-line-bytes", .field = "copy_line_bytes", .help = "Longest COPY FROM data row (default fits a full-width row escaped)", .default = 0, .min = 1024, .max = 16777216 },
     .{ .name = "routines", .field = "routines", .help = "Function and procedure versions", .default = 255, .min = 1, .max = 255 },
     .{ .name = "triggers", .field = "triggers", .help = "Trigger versions", .default = 255, .min = 1, .max = 255 },
@@ -72,7 +72,7 @@ const sql_options = [_]SqlOption{
     .{ .name = "notify-queue", .field = "notify_queue", .help = "Committed notifications not yet read by every listener", .default = 1024, .min = 1, .max = 1048576 },
     .{ .name = "notify-pending", .field = "notify_pending", .help = "Uncommitted NOTIFY entries, all transactions", .default = 256, .min = 1, .max = 1048576 },
     .{ .name = "notify-payload-bytes", .field = "notify_payload_bytes", .help = "NOTIFY payload bytes (also bounded by -Dtext-bytes)", .default = 0, .min = 16, .max = 8000 },
-    .{ .name = "advisory-locks", .field = "advisory_locks", .help = "Advisory-lock keys held or awaited, all sessions", .default = 1024, .min = 1, .max = 65535 },
+    .{ .name = "advisory-locks", .field = "advisory_locks", .help = "Advisory-lock keys held or awaited, all sessions", .default = 4096, .min = 1, .max = 65535 },
     .{ .name = "share-holders", .field = "share_holders", .help = "Holders of one locked row or advisory key", .default = 32, .min = 1, .max = 255 },
     .{ .name = "temp-relations", .field = "temp_relations", .help = "Temporary relations per session", .default = 16, .min = 1, .max = 255 },
     .{ .name = "json-depth", .field = "json_depth", .help = "JSON nesting depth", .default = 64, .min = 1, .max = 1024 },
@@ -169,9 +169,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const columns = ctx.option(usize, "columns", "Stored columns per table (1..255)") orelse 8;
     const projection_columns = ctx.option(usize, "projection-columns", "Maximum SELECT result columns") orelse @max(columns, 48);
     const result_rows = ctx.option(usize, "result-rows", "Rows per result batch; materialized queries remain bounded") orelse 8192;
-    const row_locks = ctx.option(usize, "row-locks", "Shared row-lock entries (explicit FOR UPDATE/SHARE and foreign-key checks)") orelse 1024;
+    const row_locks = ctx.option(usize, "row-locks", "Shared row-lock entries (explicit FOR UPDATE/SHARE and foreign-key checks)") orelse 16384;
     const predicates = ctx.option(usize, "predicates", "Leaf predicates one compact-scan filter holds (WHERE takes any number; longer conditions use general evaluation)") orelse 8;
-    const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement (multi-row VALUES, IN lists, the expressions of every query block)") orelse 32768;
+    const expr_nodes = ctx.option(usize, "expr-nodes", "Expression nodes per statement (multi-row VALUES, IN lists, the expressions of every query block)") orelse 65534;
     const relations = ctx.option(usize, "relations", "FROM items per query block") orelse 16;
     const text_bytes = ctx.option(usize, "text-bytes", "Bytes per text value") orelse 128;
     const transaction_bytes = ctx.option(usize, "transaction-bytes", "Minimum change-record encode and recovery buffer bytes (runtime --transaction-bytes)") orelse 1048576;
@@ -244,6 +244,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .source_path = "src/main.sig",
         .output_name = "ramsql",
         .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        // Icon and version block in ramsql.exe (src/windows/ramsql.rc).
+        .win32_resource = if (std.mem.eql(u8, target_os, "windows")) "src/windows/ramsql.rc" else "",
         .optimize = ctx.optimize,
         .target = if (ctx.target.arch_len > 0) &ctx.target else null,
         .imports = &.{
