@@ -123,6 +123,10 @@ pub const Options = struct {
     value_heap_bytes: ?usize = null,
     value_scratch_bytes: ?usize = null,
     max_value_bytes: ?usize = null,
+    /// Exact fact summaries readers may build (at most -Dfact-summaries);
+    /// null selects the compiled count. Each pair is charged to the memory
+    /// budget the first time it is built, not at startup.
+    fact_summaries: ?usize = null,
     work_rows: usize = profile.work_rows,
     result_rows: usize = profile.result_rows,
     memory_budget: ?u64 = null,
@@ -162,6 +166,8 @@ const config: sql.Config = storageConfig(.{
     .work_rows = profile.work_rows,
     .summary_groups = profile.summary_groups,
     .fact_summaries = profile.fact_summaries,
+    // Runtime region, charged per built slot (bindFactSummaries).
+    .external_fact_summaries = true,
     .compact_integral_scans = profile.compact_integral_scans,
     .factorized_aggregates = true,
     .block_presence_filters = true,
@@ -3032,6 +3038,7 @@ fn storagePlan(options: Options) !StoragePlan {
         if (!options.typed_bank_memory_profile or refs == 0 or refs > 0x7fffffff) return error.InvalidServerOptions;
     }
     if (options.storage_rows == 0 or options.storage_rows > 0x3fffffff) return error.InvalidServerOptions;
+    if ((options.fact_summaries orelse 0) > profile.fact_summaries) return error.InvalidServerOptions;
     var budgets: [profile.tables]Raw.TableBudget = undefined;
     var max_rows: usize = 0; var max_versions: usize = 0;
     var typed_banks = false;
@@ -3277,6 +3284,24 @@ pub fn describe(requested: Options) !void {
 /// fit, startup fails before any region is mapped, naming the bytes it needs
 /// and the bytes this machine grants.
 const minimum_headroom: u64 = 256 * 1024 * 1024;
+/// Fact summaries live in one uncharged, lazily touched mapping sized for
+/// the configured pairs; each pair is charged to the memory ledger the first
+/// time a reader builds it (ZPM Config.external_fact_summaries). A refused
+/// charge leaves the query on its ordinary scan.
+fn bindFactSummaries(options: Options) !?pages.Region {
+    const count = options.fact_summaries orelse profile.fact_summaries;
+    const bytes = Raw.factSummaryBytes(count);
+    if (bytes == 0) return null;
+    var region = try pages.reserve(bytes);
+    errdefer region.close();
+    _ = store.database.bindFactSummaryMemory(region.bytes, &admitFactSummaries);
+    return region;
+}
+var fact_summary_grant: Surplus = .{};
+fn admitFactSummaries(total_bytes: u64) bool {
+    return fact_summary_grant.cover(total_bytes);
+}
+
 fn ensureStartupFits(options: Options, plan: *const StoragePlan, observed: machine_capacity.Sample) !void {
     const startup = (try storageCharges(options, plan, threadBytes(options.workers))).rounded;
     var sample = observed;
@@ -3975,6 +4000,12 @@ pub fn run(requested: Options) !void {
     try workspace.reserve(&memory_ledger,plan.workspace_bytes);
     defer workspace.close() catch @panic("lost query workspace ownership");
     try store.database.bindWorkspaceMemory(workspace.memory.bytes, options.work_rows);
+    var fact_memory: ?pages.Region = try bindFactSummaries(options);
+    defer if (fact_memory) |*region| {
+        store.database.unbindFactSummaries();
+        fact_summary_grant.drop();
+        region.close();
+    };
     _ = try Raw.Result.rowBytes(options.result_rows);
     _ = try responseBytes(options.result_rows);
     selected_result_rows = options.result_rows;

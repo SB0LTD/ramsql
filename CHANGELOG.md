@@ -26,6 +26,11 @@ published as a full release. Landed so far:
   [dbMeter run 48012762482](https://github.com/benor1470/dbMeter/actions/runs/48012762482),
   where engines run earlier left 4.2 GB available and the 3.24 GB plan was
   refused by 41 MB of default headroom.
+- Fact summaries moved out of the executable into runtime memory. The hosted
+  image shrank from 1.6 GB of static data to 135 MB, wide builds (64 columns)
+  link again on Windows and Linux, and each summary is charged to the memory
+  budget only when it is built; one the budget cannot cover is skipped and
+  the query scans. `--fact-summaries N` lowers the compiled count at startup.
 - Identity: `version()` reports `RamSQL 0.5.0 (PostgreSQL 18.7 protocol) on ...`
   and `server_version` `18.7 (RamSQL 0.5.0)`, the form distribution builds of
   PostgreSQL use, so libpq, JDBC and pg_dump still read 18.7.

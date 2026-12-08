@@ -57,6 +57,7 @@ guarantee that every statement fits.
 | `--no-huge-pages` | huge pages on (Linux) | Back the store (regions of 64 MiB or more whose budget covers them) with transparent huge pages via `MADV_HUGEPAGE`; this flag keeps 4 KiB pages | none |
 | `--reactor-stats` | off | One JSON line of socket/request counters per parallel reactor when it becomes idle (diagnostics, contracts) | none |
 | `--capacity auto\|manual` | manual | `auto` sizes `--rows`, `--work-rows`, `--max-clients` and `--workers` from the machine plan (see below); explicit options win | startup error |
+| `--fact-summaries N` | `-Dfact-summaries` (32) | Exact fact-table summaries built on first use; slots are reserved address space charged to the memory budget only when built | startup error above the compiled ceiling |
 | `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at accept; at startup a message naming the bytes needed and granted |
 
 ### Automatic capacity (`--capacity auto`)
@@ -288,7 +289,7 @@ that many distinct rows change while the snapshot is open.
 | `-Dtransaction-bytes` | 1 MiB | Smallest default change buffer |
 | `-Dtimezones` | 8 | Cached named time zones (16 KiB each) |
 | `-Dsummary-groups` | 256 | Exact group summaries per supported column. Queries use ordinary execution beyond this budget. |
-| `-Dfact-summaries` | 32 | Exact fact-table summaries and key dictionaries that readers build on first use and keep until the table changes. Each reserves 44 MiB of static address space, resident only once built. 0 compiles the feature out. |
+| `-Dfact-summaries` | 32 | Exact fact-table summaries and key dictionaries that readers build on first use and keep until the table changes. This is the compiled ceiling; `--fact-summaries N` lowers it at startup. Slots live in runtime memory, not in the executable: the server reserves about 44 MiB of address space per slot at startup and charges the memory budget only when a summary is built. A summary the budget cannot cover is skipped and that query scans instead. 0 compiles the feature out. |
 | `-Dcompact-integral-scans` | true | Committed integer projection for narrow scans; needs 64 columns or fewer |
 
 ## Fixed limits
