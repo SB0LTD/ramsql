@@ -191,7 +191,8 @@ To run the PostgreSQL listener under a catalog role, create a `LOGIN` role and
 grant its privileges using the bootstrap connection. Stop the server, then
 restart it on the same WAL with `--auth-catalog-role`, the exact role name in
 `--auth-user`, and that user's SCRAM verifier in `--auth-verifier-file`.
-A user-created role must exist, allow login, and have no finite connection limit.
+A user-created role must exist and allow login; its `CONNECTION LIMIT` and
+`VALID UNTIL` are enforced at login.
 The built-in `ramsql` role is also eligible and retains bootstrap privileges.
 For multiple roles, initialize the same WAL and create each login role using
 the bootstrap connection. Create a verifier for each role, then combine them:
@@ -206,6 +207,14 @@ The list uses exact role names and requires a common SCRAM salt length and
 iteration count. The helper generates a key in the credential file for stable
 failed-authentication challenges across restarts. Protect the whole file like
 the individual verifiers. Changes to the file take effect after restart.
+
+With role binding, passwords set in SQL work as well and take effect at the
+next login: connect as the bootstrap superuser (its password comes from the
+file) and run `CREATE ROLE app LOGIN PASSWORD '...'` over TLS. A SQL-set
+SCRAM password replaces the file's entry for that role; roles without one
+keep the file. `NOLOGIN`, `VALID UNTIL`, `CONNECTION LIMIT` and `ALTER ROLE
+... SET` apply on PostgreSQL, MySQL and TDS alike. Details:
+[role passwords set in SQL](MYSQL_TDS_AUTHENTICATION.md#role-passwords-set-in-sql).
 See [operations](../OPERATIONS.md) for backup, restoration and failure handling.
 
 ## Client and SQL compatibility

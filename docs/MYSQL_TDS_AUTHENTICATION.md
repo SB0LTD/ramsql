@@ -28,7 +28,8 @@ return the same error. With `--auth-credentials-file` or
 `--auth-catalog-role` the session then binds the catalog role exactly as a
 PostgreSQL login does: the role must exist, allow login and hold CONNECT,
 its privileges and row security apply, and its `ALTER ROLE ... SET` defaults
-are installed. Passwords are used as bytes: printable ASCII passwords match
+are installed (see [role passwords set in SQL](#role-passwords-set-in-sql)
+for the role checks). Passwords are used as bytes: printable ASCII passwords match
 what PostgreSQL clients derive; non-ASCII passwords match only if the
 verifier was created from the same unnormalized bytes.
 
@@ -50,8 +51,8 @@ SHA-256 HMAC rounds for the usual iteration count). TLS mode uses one worker.
   `0x01 0x03`), over TLS or plain TCP, as MySQL does.
 - The cache has one fixed entry per catalog object slot, allocated with the
   server (no heap), and is emptied on restart. Each entry is tied to the
-  user's verifier (StoredKey) and its credential generation: a changed
-  verifier never fast-authenticates. A login whose role no longer exists or
+  user's verifier (StoredKey) and the catalog's role generation: a changed
+  password or any role change never fast-authenticates. A login whose role no longer exists or
   lost LOGIN removes the user's entry, so the next plain-TCP login needs TLS
   again.
 - A client that asks for `mysql_native_password` gets an AuthSwitchRequest
@@ -96,10 +97,68 @@ encryption (`Encrypt=strict`); their TDS 7.x encryption expects TLS 1.2,
 which RAMSQL does not offer. Schannel accepts P-256 ECDSA certificates; it
 does not accept Ed25519 server certificates, which RAMSQL does not use.
 
-## Pending
+## Role passwords set in SQL
 
-Role passwords stored in the catalog (`CREATE/ALTER ROLE ... PASSWORD`) are
-not supported yet; credentials come from the files above and change only on
-restart. The verifier source (`scram.Source`) and the fast-authentication
-cache's generation are the plug-in points for catalog-stored verifiers and
-their per-role change counter.
+With role binding (`--auth-credentials-file`, or `--auth-catalog-role` with
+`--auth-verifier-file`) logins on all three protocols also use the passwords
+that `CREATE ROLE ... PASSWORD` and `ALTER ROLE ... PASSWORD` store in
+`pg_authid.rolpassword`. No extra option is needed, and none allows a login
+without a password:
+
+- A role whose `rolpassword` is a SCRAM-SHA-256 secret logs in with that
+  password only. A credentials-file entry for the same role no longer
+  applies.
+- A role without a SQL-set password keeps the configured credentials. The
+  bootstrap superuser (`ramsql`, or the `--auth-user` of a verifier file)
+  is always in this group, so it can still log in to set passwords.
+- Any other role cannot log in: a role created with `LOGIN` but no password
+  and no credentials entry is refused like a wrong password.
+- An `md5` `rolpassword` (`password_encryption = md5`) is refused on every
+  protocol, as PostgreSQL's `scram-sha-256` method refuses it. Set the
+  password again with `password_encryption = scram-sha-256` (the default).
+- `VALID UNTIL` in the past fails like a wrong password. `'infinity'` never
+  expires. A finite `VALID UNTIL` counts as expired if the platform has no
+  wall clock.
+- Changes take effect at the next login, without a restart, and survive a
+  restart with the WAL. A database cluster (`--database-cluster`) does not
+  use SQL-set passwords.
+- A PostgreSQL SCRAM challenge carries the salt and iteration count of the
+  password it checks. SQL-set secrets use PostgreSQL's 16-byte salt and 4096
+  rounds; unknown users get the credentials' stand-in, whose profile is the
+  credentials file's. When the two profiles differ, a client can tell a role
+  with a SQL-set password from an unknown name (PostgreSQL reveals the same
+  for roles with non-default iteration counts).
+
+After the password, every protocol applies PostgreSQL's login checks to the
+role:
+
+| Check | PostgreSQL | MySQL | TDS |
+| --- | --- | --- | --- |
+| No such role, wrong or expired password, md5 secret | `28P01` password authentication failed | 1045 | 18456 |
+| `NOLOGIN` | AuthenticationOk, then FATAL `28000` role "x" is not permitted to log in | 3118 (account is locked) | 18470 (login disabled) |
+| `CONNECTION LIMIT` reached | AuthenticationOk, then FATAL `53300` too many connections for role "x" | 1203 (`max_user_connections`) | 18456 with the reason |
+| No `CONNECT` on the database | FATAL `42501` | 1044 | 4060 |
+
+python-tds stops at once only for 18456 and 18486-18488; it retries a login
+refused with 18470 until its login timeout and then raises `TimeoutError`
+(the refusal is its cause).
+
+`CONNECTION LIMIT` counts the role's open sessions on every listener;
+superusers are exempt, as in PostgreSQL. `ALTER ROLE ... SET` defaults
+apply to MySQL and TDS sessions as well, below what a PostgreSQL startup
+packet sets.
+
+The MySQL fast-authentication cache is keyed by the catalog's role
+generation, which changes with any committed role, membership or role
+setting change. After `ALTER ROLE ... PASSWORD`, a rename, `DROP ROLE` or
+`NOLOGIN`, cached entries no longer match: the next login needs full
+authentication over TLS. The generation restarts with the server, and so
+does the cache.
+
+SQL-set passwords are hashed in the server from the plaintext of the
+statement (or stored as written when the statement gives a SCRAM secret).
+Send such statements over TLS, or compute the verifier on the client and
+give the `SCRAM-SHA-256$...` string. MySQL and TDS cleartext passwords are
+compared byte for byte with the SCRAM secret: printable ASCII passwords
+behave as in PostgreSQL; non-ASCII passwords set in SQL are SASLprep-
+normalized by the server and match only clients sending the same form.

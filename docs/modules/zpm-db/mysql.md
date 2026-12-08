@@ -10,7 +10,7 @@
 | Status | beta (local trust, or caching_sha2_password over TLS) |
 | Formatting (`sig fmt --check`) | `mysql.sig` dirty (measured at `2f060c2`, 2026-10-30; REPO-21) |
 
-> **Authentication update (2026-12-08, RamSQL 0.5.0).** Password logins over TLS against SCRAM-SHA-256 verifiers now exist; see [MySQL and TDS password logins](../../MYSQL_TDS_AUTHENTICATION.md). NET-05 and NET-12 are addressed there. Line references below reflect the older baseline.
+> **Authentication update (2026-12-08, RamSQL 0.5.0).** Password logins over TLS against SCRAM-SHA-256 verifiers now exist; see [MySQL and TDS password logins](../../MYSQL_TDS_AUTHENTICATION.md). NET-05 and NET-12 are addressed there. Role passwords set in SQL (`pg_authid.rolpassword`) are used as well with role binding: see [role passwords set in SQL](../../MYSQL_TDS_AUTHENTICATION.md#role-passwords-set-in-sql). Line references below reflect the older baseline.
 
 ## 1. Purpose and scope
 

@@ -1752,9 +1752,13 @@ var verifier: ?scram.Verifier = null;
 var catalog_verifiers: [config.catalog_objects]scram.Verifier = undefined;
 var catalog_credentials: ?scram.Credentials = null;
 var bind_catalog_role = false;
+/// Role logins also use SQL-set role passwords (pg_authid.rolpassword):
+/// on with role binding, except in a database cluster (logins there are
+/// admitted before a database is chosen).
+var catalog_passwords = false;
 /// Verifiers for MySQL and TDS password logins (the PostgreSQL credentials).
 var password_source: ?scram.Source = null;
-/// caching_sha2_password fast authentication: one entry per credential.
+/// caching_sha2_password fast authentication: one entry per catalog role.
 var fast_auth_entries: [config.catalog_objects]mysql.FastAuthEntry = undefined;
 var fast_auth: mysql.FastAuthCache = .{ .entries = &.{} };
 // Keep large caller-owned buffers out of the executable data image.
@@ -2405,7 +2409,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     if (tls_slots.len != 0 and protocol == .postgres) client.transport = try tls_slots[slot].open(&tls_credentials);
     if (protocol == .mysql) try configureMysqlLogin(&client.session.mysql);
     if (protocol == .mssql) {
-        if (password_source) |source| try client.session.mssql.configureAuthentication(.{ .source = source, .bind_role = bind_catalog_role });
+        if (password_source) |source| try client.session.mssql.configureAuthentication(.{ .source = source, .bind_role = bind_catalog_role, .catalog = catalog_passwords });
         if (tls_slots.len != 0) try client.session.mssql.offerEncryption();
     }
     if (protocol == .postgres) {
@@ -2438,6 +2442,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
                     try client.session.postgres.configureAuthentication(credential, &nonce);
                 }
             }
+            if (catalog_passwords) try client.session.postgres.configureCatalogPasswords();
         }
     }
     @memcpy(client.input[0..initial.len], initial);
@@ -2465,7 +2470,7 @@ fn configureMysqlLogin(session: *MySQL) !void {
         var nonce: [mysql.nonce_bytes]u8 = undefined;
         try entropy.fill(&nonce);
         for (&nonce) |*byte| byte.* = 0x21 + byte.* % 94;
-        try session.configureAuthentication(.{ .source = source, .cache = &fast_auth, .bind_role = bind_catalog_role }, &nonce);
+        try session.configureAuthentication(.{ .source = source, .cache = &fast_auth, .bind_role = bind_catalog_role, .catalog = catalog_passwords }, &nonce);
     }
     if (tls_slots.len != 0) try session.offerTls();
 }
@@ -4179,6 +4184,7 @@ fn configureStore(target: *Store, options: Options) void {
     target.zone_provider = .{ .context = @ptrCast(&zones), .lookup = &Zones.lookup };
     target.entropy = &entropySource;
     target.sleep = &sleepMicroseconds;
+    target.role_sessions = &roleSessions;
     target.database.setLargeObjectFiles(sql.LargeObjectFiles.native(disk.StreamFile));
     if (options.database_cluster) {
         target.prepared_check = &checkClusterPrepared;
@@ -4199,7 +4205,20 @@ fn readCredentialFile(path: []const u8, buffer: []u8) ![]u8 {
     return buffer[0..used];
 }
 
+/// Store.role_sessions: published clients authenticated as `role`
+/// (PostgreSQL's CountUserBackends), for CONNECTION LIMIT. Runs under the
+/// store lock, which every role binding also holds.
+fn roleSessions(role: u32) usize {
+    var count: usize = 0;
+    for (clients) |*client| {
+        if (client.state.load(.acquire) != 2) continue;
+        if (client.connection.engine_session.session_role == role) count += 1;
+    }
+    return count;
+}
+
 fn clearAuthentication() void {
+    catalog_passwords = false;
     fast_auth.clear();
     fast_auth = .{ .entries = &.{} };
     password_source = null;
@@ -4263,6 +4282,7 @@ pub fn run(requested: Options) !void {
     var options = requested;
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
     bind_catalog_role = options.auth_catalog_role or options.auth_credentials_file != null;
+    catalog_passwords = bind_catalog_role and !options.database_cluster;
     if (bind_catalog_role and (options.insecure_local or options.memory or options.create_data or
         (options.auth_verifier_file == null and options.auth_credentials_file == null))) return error.InvalidServerOptions;
     try validateClientLimit(options);

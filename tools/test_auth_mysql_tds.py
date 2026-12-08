@@ -2,7 +2,8 @@
 
 RAMSQL verifies MySQL caching_sha2_password and TDS LOGIN7 passwords against
 the PostgreSQL credential sources (--auth-verifier-file, --auth-credentials-
-file). Clients: PyMySQL and mysql-connector (pure Python) with TLS 1.3,
+file) and, with role binding, SQL-set role passwords (pg_authid.rolpassword)
+on all three protocols. Clients: PyMySQL and mysql-connector (pure Python) with TLS 1.3,
 python-tds over TLS carried in PRELOGIN packets, a TDS 8 strict connection
 (TLS first, ALPN tds/8.0) and independent raw-socket protocol checks.
 python-tds pins TLS 1.2 (pytds.tls.create_context); RAMSQL speaks only TLS
@@ -143,12 +144,12 @@ def pymysql_connect(port, user, password, ca=None, **extra):
     return pymysql.connect(**options, **extra)
 
 
-def mysql_refused(port, user, password, ca, wanted=None):
+def mysql_refused(port, user, password, ca, wanted=None, code=1045):
     import pymysql
     try:
         connection = pymysql_connect(port, user, password, ca)
     except pymysql.err.OperationalError as error:
-        check(error.args[0] == 1045, f"unexpected MySQL refusal {error.args}")
+        check(error.args[0] == code, f"unexpected MySQL refusal {error.args}")
         if wanted is not None:
             check(wanted in str(error.args[1]), f"unexpected MySQL refusal text {error.args}")
         return
@@ -405,11 +406,12 @@ def role_contracts(binary, directory, ca, certificate, key):
         # The reader is cached (fast authentication over plain TCP works) ...
         with pymysql_connect(my, "app_reader", passwords["app_reader"], None) as db:
             check(db.open)
-        # ... until its role loses LOGIN: the cached login fails and its entry goes.
+        # ... until a role changes: the role generation makes the entry stale,
+        # and a full login of the NOLOGIN role is refused as a locked account.
         with pymysql_connect(my, "app_admin", passwords["app_admin"], ca) as db, db.cursor() as cursor:
             cursor.execute("ALTER ROLE app_reader NOLOGIN")
-        mysql_refused(my, "app_reader", passwords["app_reader"], None)
-        mysql_refused(my, "app_reader", passwords["app_reader"], ca)
+        mysql_refused(my, "app_reader", passwords["app_reader"], None, "requires TLS")
+        mysql_refused(my, "app_reader", passwords["app_reader"], ca, "Account is locked", code=3118)
         tds_refused(lambda: pytds_connect(ms, "app_reader", passwords["app_reader"], ca))
         with pymysql_connect(my, "app_admin", passwords["app_admin"], ca) as db, db.cursor() as cursor:
             cursor.execute("ALTER ROLE app_reader LOGIN")
@@ -419,6 +421,178 @@ def role_contracts(binary, directory, ca, certificate, key):
             check(db.open)
         with pymysql_connect(my, "app_reader", passwords["app_reader"], None) as db:
             check(db.open)
+
+
+# ---------------------------------------------------------------- catalog passwords
+
+def mysql_error(port, user, password, ca):
+    """The MySQL error (code, text) of a refused login, None for a login."""
+    import pymysql
+    try:
+        connection = pymysql_connect(port, user, password, ca)
+    except pymysql.err.OperationalError as error:
+        return error.args[0], str(error.args[1])
+    connection.close()
+    return None
+
+
+def postgres_error(port, ca, user, password):
+    """The text of a refused PostgreSQL login, None for a login."""
+    import psycopg
+    try:
+        connection = psycopg.connect(host="127.0.0.1", port=port, user=user, password=password, dbname="ramsql",
+                                     connect_timeout=5, sslmode="verify-ca", sslrootcert=str(ca))
+    except psycopg.OperationalError as error:
+        return str(error)
+    connection.close()
+    return None
+
+
+def tds_error(port, ca, user, password):
+    import pytds
+    try:
+        connection = pytds_connect(port, user, password, ca)
+    except (pytds.Error, OSError) as error:
+        # python-tds retries logins refused with numbers other than 18456 and
+        # 18486-18488 until login_timeout, then raises TimeoutError from the
+        # last refusal.
+        if isinstance(error, TimeoutError) and error.__cause__ is not None:
+            error = error.__cause__
+        # The server's ERROR token: its number and text (pytds keeps them as attributes).
+        return f"{type(error).__name__} {getattr(error, 'msg_no', '')} {getattr(error, 'text', '')} {error}"
+    connection.close()
+    return None
+
+
+def catalog_password_contracts(binary, directory, ca, certificate, key):
+    """SQL-set role passwords (CREATE/ALTER ROLE ... PASSWORD) log in over
+    PostgreSQL (SCRAM), MySQL (full and fast caching_sha2_password) and TDS;
+    the credentials file stays the bootstrap; ALTER ROLE PASSWORD
+    invalidates MySQL fast authentication; NOLOGIN, VALID UNTIL and
+    CONNECTION LIMIT are enforced; ALTER ROLE SET applies; passwords
+    survive a durable restart."""
+    import psycopg
+    from test_postgres_compat import running_ramsql
+
+    wal = directory / "catalog.wal"
+    bootstrap_password = secrets.token_urlsafe(24)
+    bootstrap_verifier = directory / "catalog-bootstrap.verifier"
+    bootstrap_verifier.write_bytes(make_verifier(bootstrap_password.encode(), secrets.token_bytes(32)) + b"\n")
+    bootstrap_verifier.chmod(0o600)
+    with running_ramsql(binary, data_path=wal, create_data=True, auth=("postgres", bootstrap_verifier, bootstrap_password)) as options:
+        with psycopg.connect(**options) as db:
+            db.execute("CREATE ROLE cat_admin LOGIN SUPERUSER")
+            db.execute("CREATE TABLE cat_rows(id INT PRIMARY KEY)")
+            db.execute("INSERT INTO cat_rows VALUES (1)")
+    admin_password = secrets.token_urlsafe(24)
+    admin_verifier = directory / "cat_admin.verifier"
+    admin_verifier.write_bytes(make_verifier(admin_password.encode(), secrets.token_bytes(32)) + b"\n")
+    admin_verifier.chmod(0o600)
+    credentials = directory / "catalog.credentials"
+    command = [sys.executable, str(ROOT / "tools/create_verifier.py"), "--output", str(credentials),
+               "--credential", "cat_admin", str(admin_verifier)]
+    check(subprocess.run(command, capture_output=True, timeout=10).returncode == 0, "could not provision credentials")
+    arguments = ["--data", str(wal), "--auth-credentials-file", str(credentials),
+                 "--tls-cert-der", str(certificate), "--tls-key-raw", str(key)]
+    user_password, changed_password = secrets.token_urlsafe(18), secrets.token_urlsafe(18)
+
+    def admin(port, *statements):
+        with psycopg.connect(host="127.0.0.1", port=port, user="cat_admin", password=admin_password, dbname="ramsql",
+                             connect_timeout=5, sslmode="verify-ca", sslrootcert=str(ca), autocommit=True) as db:
+            for statement in statements:
+                db.execute(statement)
+
+    def logs_in_everywhere(server, user, password):
+        pg, my, ms = server.ports["postgres"], server.ports["mysql"], server.ports["mssql"]
+        with psycopg.connect(host="127.0.0.1", port=pg, user=user, password=password, dbname="ramsql", connect_timeout=5,
+                             sslmode="verify-ca", sslrootcert=str(ca), channel_binding="require") as db:
+            check(db.execute("SELECT session_user").fetchone() == (user,), "PostgreSQL did not bind the SQL-set role")
+            settings = db.execute("SHOW search_path").fetchone()[0]
+        with pymysql_connect(my, user, password, ca) as db, db.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            check(cursor.fetchone() == (user,), "MySQL did not bind the SQL-set role")
+            cursor.execute("SELECT current_setting('search_path')")
+            check(cursor.fetchone()[0] == settings, "ALTER ROLE SET differs over MySQL")
+        with pytds_connect(ms, user, password, ca) as db, db.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            check(cursor.fetchone() == (user,), "TDS did not bind the SQL-set role")
+            cursor.execute("SELECT current_setting('search_path')")
+            check(cursor.fetchone()[0] == settings, "ALTER ROLE SET differs over TDS")
+        return settings
+
+    def refused_everywhere(server, user, password, postgres_text, mysql_code, tds_text):
+        pg, my, ms = server.ports["postgres"], server.ports["mysql"], server.ports["mssql"]
+        text = postgres_error(pg, ca, user, password)
+        check(text is not None and postgres_text in text, f"PostgreSQL refusal for {user}: {text!r}")
+        error = mysql_error(my, user, password, ca)
+        check(error is not None and error[0] == mysql_code, f"MySQL refusal for {user}: {error!r}")
+        text = tds_error(ms, ca, user, password)
+        check(text is not None and tds_text in text, f"TDS refusal for {user}: {text!r}")
+
+    with Server(binary, arguments) as server:
+        pg, my = server.ports["postgres"], server.ports["mysql"]
+        admin(pg, f"CREATE ROLE cat_user LOGIN PASSWORD '{user_password}'",
+              "ALTER ROLE cat_user SET search_path = 'cat_path'",
+              "GRANT SELECT ON cat_rows TO cat_user")
+        # The SQL-set password logs in on every protocol, with the role's settings.
+        check(logs_in_everywhere(server, "cat_user", user_password) == "cat_path", "ALTER ROLE SET was not applied")
+        refused_everywhere(server, "cat_user", "wrong-password", "password authentication failed", 1045, "Login failed")
+        # The bootstrap credentials still work (no catalog password for cat_admin).
+        logs_in_everywhere(server, "cat_admin", admin_password)
+        # caching_sha2_password: the TLS login above filled the cache; fast
+        # authentication now works over plain TCP.
+        check(mysql_error(my, "cat_user", user_password, None) is None, "fast authentication failed")
+        # ALTER ROLE PASSWORD invalidates the cached entry: the old password
+        # and the new one both need a new full (TLS) login.
+        admin(pg, f"ALTER ROLE cat_user PASSWORD '{changed_password}'")
+        error = mysql_error(my, "cat_user", user_password, None)
+        check(error is not None and error[0] == 1045 and "requires TLS" in error[1], f"stale fast authentication: {error!r}")
+        error = mysql_error(my, "cat_user", changed_password, None)
+        check(error is not None and "requires TLS" in error[1], f"new password fast-authenticated before a TLS login: {error!r}")
+        refused_everywhere(server, "cat_user", user_password, "password authentication failed", 1045, "Login failed")
+        logs_in_everywhere(server, "cat_user", changed_password)
+        check(mysql_error(my, "cat_user", changed_password, None) is None, "fast authentication after the change failed")
+        # NOLOGIN: PostgreSQL 28000, MySQL 3118 (account locked), TDS 18470 (disabled).
+        admin(pg, "ALTER ROLE cat_user NOLOGIN")
+        refused_everywhere(server, "cat_user", changed_password, 'role "cat_user" is not permitted to log in', 3118, "disabled")
+        admin(pg, "ALTER ROLE cat_user LOGIN")
+        # VALID UNTIL in the past fails like a wrong password; 'infinity' does not.
+        admin(pg, "ALTER ROLE cat_user VALID UNTIL '2001-01-01 00:00:00+00'")
+        refused_everywhere(server, "cat_user", changed_password, "password authentication failed", 1045, "Login failed")
+        admin(pg, "ALTER ROLE cat_user VALID UNTIL 'infinity'")
+        logs_in_everywhere(server, "cat_user", changed_password)
+        # CONNECTION LIMIT counts live sessions of the role on every protocol.
+        admin(pg, "ALTER ROLE cat_user CONNECTION LIMIT 1")
+        with pymysql_connect(my, "cat_user", changed_password, ca) as held:
+            refused_everywhere(server, "cat_user", changed_password, 'too many connections for role "cat_user"', 1203,
+                               "too many connections")
+            check(held.open)
+        # The held session has closed: one login is admitted again.
+        deadline = time.monotonic() + 10
+        while postgres_error(pg, ca, "cat_user", changed_password) is not None:
+            check(time.monotonic() < deadline, "the closed session still counted against CONNECTION LIMIT")
+            time.sleep(0.1)
+        admin(pg, "ALTER ROLE cat_user CONNECTION LIMIT 0")
+        refused_everywhere(server, "cat_user", changed_password, 'too many connections for role "cat_user"', 1203,
+                           "too many connections")
+        admin(pg, "ALTER ROLE cat_user CONNECTION LIMIT -1")
+        # Superusers are exempt.
+        admin(pg, "ALTER ROLE cat_admin CONNECTION LIMIT 0")
+        logs_in_everywhere(server, "cat_admin", admin_password)
+        # A SQL-set password replaces the credentials file's for that role.
+        new_admin = secrets.token_urlsafe(18)
+        admin(pg, f"ALTER ROLE cat_admin PASSWORD '{new_admin}'")
+        refused_everywhere(server, "cat_admin", admin_password, "password authentication failed", 1045, "Login failed")
+        logs_in_everywhere(server, "cat_admin", new_admin)
+    # Durable restart: the SQL-set passwords and settings are kept; the
+    # fast-authentication cache starts empty.
+    with Server(binary, arguments) as server:
+        error = mysql_error(server.ports["mysql"], "cat_user", changed_password, None)
+        check(error is not None and "requires TLS" in error[1], "fast authentication survived a restart")
+        check(logs_in_everywhere(server, "cat_user", changed_password) == "cat_path", "role settings lost on restart")
+        refused_everywhere(server, "cat_user", user_password, "password authentication failed", 1045, "Login failed")
+        logs_in_everywhere(server, "cat_admin", new_admin)
+        refused_everywhere(server, "cat_admin", admin_password, "password authentication failed", 1045, "Login failed")
 
 
 def postgres_contracts(port, ca, user, password):
@@ -489,8 +663,9 @@ def main():
                 process.stdout.close()
                 process.stderr.close()
         role_contracts(binary, directory, ca, certificate, key)
+        catalog_password_contracts(binary, directory, ca, certificate, key)
     print(json.dumps({"suite": "auth-mysql-tds-live", "pass": True, "assertions": assertions, "clients": sorted(clients_used),
-                      "tls": "TLS 1.3 (P-256 ECDSA)", "password_change_invalidation": "pending catalog-stored passwords"}))
+                      "tls": "TLS 1.3 (P-256 ECDSA)", "password_change_invalidation": "tested"}))
 
 
 if __name__ == "__main__":
