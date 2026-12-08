@@ -1,0 +1,497 @@
+"""Live MySQL and TDS password logins over TLS against SCRAM-SHA-256 verifiers.
+
+RAMSQL verifies MySQL caching_sha2_password and TDS LOGIN7 passwords against
+the PostgreSQL credential sources (--auth-verifier-file, --auth-credentials-
+file). Clients: PyMySQL and mysql-connector (pure Python) with TLS 1.3,
+python-tds over TLS carried in PRELOGIN packets, a TDS 8 strict connection
+(TLS first, ALPN tds/8.0) and independent raw-socket protocol checks.
+python-tds pins TLS 1.2 (pytds.tls.create_context); RAMSQL speaks only TLS
+1.3, so this suite gives python-tds a TLS 1.3 context with the same checks.
+"""
+
+import argparse
+import datetime
+import ipaddress
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / ".sig-cache" / "client-deps"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_auth import make_verifier  # noqa: E402
+
+assertions = 0
+clients_used = set()
+
+
+def check(ok, message="MySQL/TDS authentication contract failed"):
+    global assertions
+    assertions += 1
+    if not ok:
+        raise AssertionError(message)
+
+
+def refused(action, *errors, message="invalid login was accepted"):
+    try:
+        connection = action()
+    except errors:
+        check(True)
+        return
+    try:
+        connection.close()
+    finally:
+        raise AssertionError(message)
+
+
+def identity(directory):
+    """A P-256 CA and leaf (DNS:localhost, IP:127.0.0.1): DER leaf + raw scalar."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "RAMSQL test CA")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
+          .serial_number(1).not_valid_before(now - datetime.timedelta(minutes=5)).not_valid_after(now + datetime.timedelta(days=1))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+          .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+          .sign(ca_key, hashes.SHA256()))
+    key = ec.generate_private_key(ec.SECP256R1())
+    leaf = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")]))
+            .issuer_name(ca_name).public_key(key.public_key()).serial_number(2)
+            .not_valid_before(now - datetime.timedelta(minutes=5)).not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    ca_path, cert_path, key_path = directory / "ca.pem", directory / "leaf.der", directory / "leaf.scalar"
+    ca_path.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    cert_path.write_bytes(leaf.public_bytes(serialization.Encoding.DER))
+    key_path.write_bytes(key.private_numbers().private_value.to_bytes(32, "big"))
+    key_path.chmod(0o600)
+    return ca_path, cert_path, key_path
+
+
+class Server:
+    def __init__(self, binary, arguments):
+        self.process = subprocess.Popen([str(binary), "--serve", "--port", "0", "--mysql-port", "0", "--mssql-port", "0",
+                                         "--workers", "1", *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.errors = []
+        lines = queue.Queue()
+        threading.Thread(target=lambda: [lines.put(line) for line in self.process.stdout], daemon=True).start()
+        threading.Thread(target=lambda: [self.errors.append(line) for line in self.process.stderr], daemon=True).start()
+        self.ports = {}
+        deadline = time.monotonic() + 30
+        while len(self.ports) < 3:
+            try:
+                line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                self.close()
+                raise RuntimeError("RAMSQL did not start: " + "".join(self.errors))
+            match = re.fullmatch(r"RAMSQL (\w+) 127\.0\.0\.1:(\d+)\s*", line)
+            check(match is not None, f"unexpected startup line {line!r}")
+            self.ports[match[1]] = int(match[2])
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        alive = self.process.poll() is None
+        self.close()
+        if exc[0] is None:
+            check(alive, "server crashed during the suite")
+            # Durable startup reports the opened WAL on stderr; nothing else.
+            unexpected = [line for line in self.errors if line.strip() and not line.startswith("ramsql: data file ")]
+            check(not unexpected, "server logged errors: " + "".join(unexpected))
+
+
+# ---------------------------------------------------------------- MySQL
+
+def pymysql_connect(port, user, password, ca=None, **extra):
+    import pymysql
+    clients_used.add("PyMySQL")
+    options = dict(host="127.0.0.1", port=port, user=user, password=password, database="ramsql", connect_timeout=5, autocommit=True)
+    if ca is not None:
+        options["ssl"] = {"ca": str(ca)}
+    else:
+        # PyMySQL otherwise upgrades to unverified TLS when CLIENT_SSL is offered.
+        options["ssl_disabled"] = True
+    return pymysql.connect(**options, **extra)
+
+
+def mysql_refused(port, user, password, ca, wanted=None):
+    import pymysql
+    try:
+        connection = pymysql_connect(port, user, password, ca)
+    except pymysql.err.OperationalError as error:
+        check(error.args[0] == 1045, f"unexpected MySQL refusal {error.args}")
+        if wanted is not None:
+            check(wanted in str(error.args[1]), f"unexpected MySQL refusal text {error.args}")
+        return
+    connection.close()
+    raise AssertionError("MySQL accepted an invalid login")
+
+
+def mysql_raw_full_auth(port, ca, user, password):
+    """An independent caching_sha2_password client: the server asks every
+    cache miss (wrong password, unknown user) for full authentication."""
+    import hashlib
+
+    def packet(sock):
+        header = exact(sock, 4)
+        return header[3], exact(sock, int.from_bytes(header[:3], "little"))
+
+    def send(sock, sequence, payload):
+        sock.sendall(len(payload).to_bytes(3, "little") + bytes([sequence]) + payload)
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        _, greeting = packet(raw)
+        check(greeting[0] == 10 and greeting.endswith(b"caching_sha2_password\0"))
+        nonce = greeting[18:26] + greeting[45:57]
+        flags = int.from_bytes(greeting[27:29], "little") | int.from_bytes(greeting[32:34], "little") << 16
+        check(flags & 0x800 != 0, "CLIENT_SSL was not advertised")
+        client = 0x200 | 0x8000 | 0x80000 | 8 | 0x800
+        send(raw, 1, struct.pack("<IIB23x", client, 1 << 24, 45))
+        context = ssl.create_default_context(cafile=str(ca))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        with context.wrap_socket(raw, server_hostname="127.0.0.1") as sock:
+            stage1 = hashlib.sha256(password).digest()
+            mask = hashlib.sha256(hashlib.sha256(stage1).digest() + nonce).digest()
+            scramble = bytes(a ^ b for a, b in zip(stage1, mask))
+            send(sock, 2, struct.pack("<IIB23x", client, 1 << 24, 45) + user + b"\0" + bytes([32]) + scramble +
+                 b"ramsql\0caching_sha2_password\0")
+            sequence, reply = packet(sock)
+            if reply == b"\x01\x03":
+                sequence, reply = packet(sock)
+                return "fast", reply[0]
+            check(sequence == 3 and reply == b"\x01\x04", f"no full-authentication request: {reply!r}")
+            send(sock, 4, password + b"\0")
+            sequence, reply = packet(sock)
+            check(sequence == 5)
+            return "full", reply[0]
+
+
+def exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        check(bool(chunk), "connection closed early")
+        data += chunk
+    return bytes(data)
+
+
+def mysql_contracts(port, ca, user, password):
+    import pymysql
+
+    # Nothing cached yet: a plain-TCP login is refused before any cleartext.
+    mysql_refused(port, user, password, None, "requires TLS")
+    # Full authentication over TLS 1.3.
+    with pymysql_connect(port, user, password, ca) as db:
+        cipher = db._sock.version()
+        check(cipher == "TLSv1.3", f"MySQL session is not TLS 1.3: {cipher}")
+        with db.cursor() as cursor:
+            cursor.execute("CREATE TABLE my_auth (id INT PRIMARY KEY, label TEXT)")
+            cursor.execute("INSERT INTO my_auth VALUES (%s, %s)", (1, "mysql"))
+            cursor.execute("SELECT id, label FROM my_auth")
+            check(cursor.fetchall() == ((1, "mysql"),))
+    # Fast authentication: the cached digest admits the scramble alone,
+    # over TLS and over plain TCP (no cleartext is ever sent there).
+    with pymysql_connect(port, user, password, ca) as db, db.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM my_auth")
+        check(cursor.fetchone() == (1,))
+    with pymysql_connect(port, user, password, None) as db, db.cursor() as cursor:
+        cursor.execute("SELECT label FROM my_auth")
+        check(cursor.fetchone() == ("mysql",))
+    check(mysql_raw_full_auth(port, ca, user.encode(), password.encode()) == ("fast", 0))
+    # Wrong passwords and unknown users: TLS full authentication, refused.
+    mysql_refused(port, user, "wrong-password", ca)
+    mysql_refused(port, "no_such_user", password, ca)
+    mysql_refused(port, user, "", ca)
+    mysql_refused(port, user, "wrong-password", None, "requires TLS")
+    check(mysql_raw_full_auth(port, ca, user.encode(), b"wrong-password") == ("full", 0xff))
+    check(mysql_raw_full_auth(port, ca, b"no_such_user", password.encode()) == ("full", 0xff))
+    # Still accepted after the refusals (nothing was evicted).
+    with pymysql_connect(port, user, password, None) as db:
+        check(db.open)
+    # mysql-connector (pure Python): AuthSwitch from mysql_native_password.
+    try:
+        import mysql.connector
+    except ImportError:
+        return
+    clients_used.add("mysql-connector-python")
+    # After login, mysql-connector sends SET NAMES ... COLLATE and
+    # SET @@session.autocommit, which the RAMSQL MySQL dialect does not parse
+    # (a separate SQL-compatibility gap); skip those post-login statements.
+    from mysql.connector.connection import MySQLConnection
+    MySQLConnection._post_connection = lambda self: None
+    options = dict(host="127.0.0.1", port=port, user=user, password=password, database="ramsql", use_pure=True,
+                   ssl_ca=str(ca), ssl_verify_cert=True, connection_timeout=5)
+    for plugin in ("caching_sha2_password", "mysql_native_password"):
+        connection = mysql.connector.connect(auth_plugin=plugin, **options)
+        try:
+            cursor = connection.cursor()
+            cursor.execute("SELECT label FROM my_auth WHERE id = 1")
+            check(cursor.fetchall() == [("mysql",)])
+            cursor.close()
+        finally:
+            connection.close()
+    refused(lambda: mysql.connector.connect(**(options | {"password": "wrong-password"})), mysql.connector.Error)
+    refused(lambda: mysql.connector.connect(**(options | {"user": "no_such_user"})), mysql.connector.Error)
+
+
+# ---------------------------------------------------------------- TDS
+
+def tls13_pytds():
+    """python-tds pins TLS 1.2; give it a TLS 1.3 context with the same checks."""
+    import OpenSSL.SSL
+    import pytds.tls
+
+    def create_context(cafile):
+        context = OpenSSL.SSL.Context(OpenSSL.SSL.TLS_METHOD)
+        context.set_min_proto_version(OpenSSL.SSL.TLS1_3_VERSION)
+        context.set_verify(OpenSSL.SSL.VERIFY_PEER, pytds.tls.verify_cb)
+        context.load_verify_locations(cafile=cafile)
+        return context
+
+    pytds.tls.create_context = create_context
+
+
+def pytds_connect(port, user, password, ca=None, **extra):
+    import pytds
+    clients_used.add("python-tds")
+    options = dict(server="127.0.0.1", port=port, user=user, password=password, database="ramsql", login_timeout=5, timeout=10,
+                   autocommit=True)
+    if ca is not None:
+        # Chain verification stays on; pytds' own host check reads DNS SANs only.
+        options |= dict(cafile=str(ca), validate_host=False)
+    return pytds.connect(**options, **extra)
+
+
+def tds_refused(action):
+    import pytds
+    refused(action, pytds.Error, OSError, message="TDS accepted an invalid login")
+
+
+def strict_socket(port, ca):
+    context = ssl.create_default_context(cafile=str(ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols(["tds/8.0"])
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock = context.wrap_socket(raw, server_hostname="localhost")
+    check(sock.version() == "TLSv1.3" and sock.selected_alpn_protocol() == "tds/8.0", "TDS 8 strict did not negotiate ALPN tds/8.0")
+    return sock
+
+
+def tds_contracts(port, ca, user, password):
+    tls13_pytds()
+    with pytds_connect(port, user, password, ca) as db, db.cursor() as cursor:
+        cursor.execute("CREATE TABLE tds_auth (id INT PRIMARY KEY, label TEXT)")
+        cursor.execute("INSERT INTO tds_auth VALUES (%s, %s)", (1, "tds"))
+        cursor.execute("SELECT id, label FROM tds_auth")
+        check(cursor.fetchall() == [(1, "tds")])
+    # ENCRYPT_OFF ("login only") still gets a fully encrypted session.
+    with pytds_connect(port, user, password, ca, enc_login_only=True) as db, db.cursor() as cursor:
+        cursor.execute("SELECT label FROM tds_auth WHERE id = 1")
+        check(cursor.fetchone() == ("tds",))
+    tds_refused(lambda: pytds_connect(port, user, "wrong-password", ca))
+    tds_refused(lambda: pytds_connect(port, "no_such_user", password, ca))
+    tds_refused(lambda: pytds_connect(port, user, "", ca))
+    # Without TLS the client is refused before it sends the password.
+    tds_refused(lambda: pytds_connect(port, user, password))
+    # TDS 8 strict: TLS first, then PRELOGIN and LOGIN7 inside it.
+    with pytds_connect(port, user, password, sock=strict_socket(port, ca)) as db, db.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM tds_auth")
+        check(cursor.fetchone() == (1,))
+    clients_used.add("TDS 8 strict (Python ssl + python-tds)")
+    tds_refused(lambda: pytds_connect(port, user, "wrong-password", sock=strict_socket(port, ca)))
+
+
+# ---------------------------------------------------------------- roles
+
+def role_contracts(binary, directory, ca, certificate, key):
+    import psycopg
+    import pymysql
+    import pytds
+    from test_postgres_compat import running_ramsql
+
+    def credential(name):
+        password = secrets.token_urlsafe(24)
+        path = directory / f"{name}.verifier"
+        path.write_bytes(make_verifier(password.encode(), secrets.token_bytes(32)) + b"\n")
+        path.chmod(0o600)
+        return path, password
+
+    wal = directory / "roles.wal"
+    admin_verifier, admin_password = credential("postgres")
+    with running_ramsql(binary, data_path=wal, create_data=True, auth=("postgres", admin_verifier, admin_password)) as options:
+        with psycopg.connect(**options) as db:
+            for statement in (
+                "CREATE ROLE app_reader LOGIN", "CREATE ROLE app_writer LOGIN", "CREATE ROLE app_admin LOGIN SUPERUSER",
+                "CREATE TABLE role_data(id INT PRIMARY KEY, value TEXT)", "INSERT INTO role_data VALUES (1,'hidden'),(2,'visible')",
+                "GRANT SELECT ON role_data TO app_reader", "GRANT INSERT ON role_data TO app_writer",
+                "ALTER TABLE role_data ENABLE ROW LEVEL SECURITY", "CREATE POLICY visible_rows ON role_data USING (id > 1)",
+            ):
+                db.execute(statement)
+    passwords = {}
+    command = [sys.executable, str(ROOT / "tools/create_verifier.py"), "--output", str(directory / "roles.credentials")]
+    for name in ("app_reader", "app_writer", "app_admin"):
+        path, passwords[name] = credential(name)
+        command += ["--credential", name, str(path)]
+    check(subprocess.run(command, capture_output=True, timeout=10).returncode == 0, "could not provision credentials")
+    tls = ["--tls-cert-der", str(certificate), "--tls-key-raw", str(key)]
+    with Server(binary, ["--data", str(wal), "--auth-credentials-file", str(directory / "roles.credentials"), *tls]) as server:
+        my, ms = server.ports["mysql"], server.ports["mssql"]
+        with pymysql_connect(my, "app_reader", passwords["app_reader"], ca) as db, db.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            check(cursor.fetchone() == ("app_reader",), "MySQL session did not bind the catalog role")
+            cursor.execute("SELECT id, value FROM role_data ORDER BY id")
+            check(cursor.fetchall() == ((2, "visible"),), "row security was not applied to the MySQL role")
+            try:
+                cursor.execute("INSERT INTO role_data VALUES (3, 'denied')")
+            except pymysql.err.MySQLError:
+                check(True)
+            else:
+                raise AssertionError("MySQL reader inserted without the INSERT grant")
+        with pymysql_connect(my, "app_writer", passwords["app_writer"], ca) as db, db.cursor() as cursor:
+            cursor.execute("INSERT INTO role_data VALUES (3, 'writer')")
+            try:
+                cursor.execute("SELECT id FROM role_data")
+            except pymysql.err.MySQLError:
+                check(True)
+            else:
+                raise AssertionError("MySQL writer read without the SELECT grant")
+        with pytds_connect(ms, "app_reader", passwords["app_reader"], ca) as db, db.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            check(cursor.fetchone() == ("app_reader",), "TDS session did not bind the catalog role")
+            cursor.execute("SELECT id FROM role_data ORDER BY id")
+            check(cursor.fetchall() == [(2,), (3,)])
+            try:
+                cursor.execute("INSERT INTO role_data VALUES (4, 'denied')")
+            except pytds.Error:
+                check(True)
+            else:
+                raise AssertionError("TDS reader inserted without the INSERT grant")
+        with pytds_connect(ms, "app_writer", passwords["app_writer"], ca) as db, db.cursor() as cursor:
+            try:
+                cursor.execute("SELECT id FROM role_data")
+            except pytds.Error:
+                check(True)
+            else:
+                raise AssertionError("TDS writer read without the SELECT grant")
+        # The reader is cached (fast authentication over plain TCP works) ...
+        with pymysql_connect(my, "app_reader", passwords["app_reader"], None) as db:
+            check(db.open)
+        # ... until its role loses LOGIN: the cached login fails and its entry goes.
+        with pymysql_connect(my, "app_admin", passwords["app_admin"], ca) as db, db.cursor() as cursor:
+            cursor.execute("ALTER ROLE app_reader NOLOGIN")
+        mysql_refused(my, "app_reader", passwords["app_reader"], None)
+        mysql_refused(my, "app_reader", passwords["app_reader"], ca)
+        tds_refused(lambda: pytds_connect(ms, "app_reader", passwords["app_reader"], ca))
+        with pymysql_connect(my, "app_admin", passwords["app_admin"], ca) as db, db.cursor() as cursor:
+            cursor.execute("ALTER ROLE app_reader LOGIN")
+        # The entry was dropped: plain TCP needs a new TLS login first.
+        mysql_refused(my, "app_reader", passwords["app_reader"], None, "requires TLS")
+        with pymysql_connect(my, "app_reader", passwords["app_reader"], ca) as db:
+            check(db.open)
+        with pymysql_connect(my, "app_reader", passwords["app_reader"], None) as db:
+            check(db.open)
+
+
+def postgres_contracts(port, ca, user, password):
+    """The TLS-required PostgreSQL listener is unchanged beside MySQL/TDS."""
+    import psycopg
+    clients_used.add("psycopg")
+    options = dict(host="127.0.0.1", port=port, user=user, password=password, dbname="ramsql", connect_timeout=5)
+    with psycopg.connect(**options, sslmode="verify-ca", sslrootcert=str(ca), channel_binding="require") as db:
+        check(db.pgconn.ssl_in_use and db.execute("SELECT count(*) FROM my_auth").fetchone() == (1,))
+    refused(lambda: psycopg.connect(**options, sslmode="disable"), psycopg.OperationalError)
+
+
+def capability_contracts(binary, verifier, certificate, key):
+    def capabilities(*arguments):
+        result = subprocess.run([str(binary), "--capabilities", *arguments], capture_output=True, timeout=20)
+        check(result.returncode == 0, result.stderr.decode(errors="replace"))
+        return json.loads(result.stdout)
+
+    check(capabilities()["mysql_tds_authentication"] is False)
+    tls = ["--tls-cert-der", str(certificate), "--tls-key-raw", str(key)]
+    check(capabilities("--auth-verifier-file", str(verifier), "--mysql-port", "0", *tls)["mysql_tds_authentication"] is True)
+
+
+def startup_contracts(binary, verifier, certificate, key):
+    def fails(arguments, wanted):
+        result = subprocess.run([str(binary), "--serve", "--memory", "--port", "0", *arguments], capture_output=True, timeout=20)
+        check(result.returncode != 0 and not result.stdout and wanted in result.stderr, f"unsafe startup accepted: {arguments}")
+
+    # Passwords never cross plain TCP: authenticated MySQL/TDS require TLS.
+    fails(["--auth-verifier-file", str(verifier), "--mysql-port", "0"], b"AuthenticationRequiresTls")
+    fails(["--auth-verifier-file", str(verifier), "--mssql-port", "0"], b"AuthenticationRequiresTls")
+    fails(["--auth-verifier-file", str(verifier), "--protocol", "mysql"], b"AuthenticationRequiresTls")
+    fails(["--insecure-local", "--mysql-port", "0", "--tls-cert-der", str(certificate), "--tls-key-raw", str(key)], b"InvalidServerOptions")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=ROOT / "sig-out" / "bin" / ("ramsql.exe" if os.name == "nt" else "ramsql"))
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    with tempfile.TemporaryDirectory(prefix="ramsql-auth-mysql-tds-") as temporary:
+        directory = Path(temporary)
+        ca, certificate, key = identity(directory)
+        password = secrets.token_urlsafe(24)
+        verifier = directory / "app.verifier"
+        verifier.write_bytes(make_verifier(password.encode(), secrets.token_bytes(32)) + b"\n")
+        verifier.chmod(0o600)
+        startup_contracts(binary, verifier, certificate, key)
+        capability_contracts(binary, verifier, certificate, key)
+        arguments = ["--memory", "--auth-user", "app", "--auth-verifier-file", str(verifier),
+                     "--tls-cert-der", str(certificate), "--tls-key-raw", str(key)]
+        with Server(binary, arguments) as server:
+            mysql_contracts(server.ports["mysql"], ca, "app", password)
+            tds_contracts(server.ports["mssql"], ca, "app", password)
+            postgres_contracts(server.ports["postgres"], ca, "app", password)
+        # --protocol mysql / mssql as the primary listener.
+        for protocol, run in (("mysql", mysql_contracts), ("mssql", tds_contracts)):
+            command = [str(binary), "--serve", "--protocol", protocol, "--port", "0", "--workers", "1", *arguments]
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                line = process.stdout.readline()
+                match = re.fullmatch(rf"RAMSQL {protocol} 127\.0\.0\.1:(\d+)\s*", line)
+                check(match is not None, f"--protocol {protocol} did not start: {line!r}")
+                run(int(match[1]), ca, "app", password)
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+                process.stdout.close()
+                process.stderr.close()
+        role_contracts(binary, directory, ca, certificate, key)
+    print(json.dumps({"suite": "auth-mysql-tds-live", "pass": True, "assertions": assertions, "clients": sorted(clients_used),
+                      "tls": "TLS 1.3 (P-256 ECDSA)", "password_change_invalidation": "pending catalog-stored passwords"}))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,8 @@
-//! Owns one caller-backed TLS transport for negotiated PostgreSQL SSLRequest.
+//! Owns one caller-backed TLS transport per client slot: PostgreSQL after
+//! SSLRequest, MySQL after its SSLRequest packet, and TDS either inside
+//! PRELOGIN packets (TDS 7.x: the handshake records travel as PRELOGIN
+//! payloads, then TLS records go directly on the socket) or from the first
+//! byte (TDS 8 strict, ALPN "tds/8.0").
 const std = @import("std");
 const sig = @import("sig");
 const pg = @import("postgres");
@@ -45,6 +49,20 @@ fn readFile(path: []const u8, buffer: []u8) !usize {
     return reader.interface.readSliceShort(buffer);
 }
 
+/// How a connection reaches its TLS handshake.
+pub const Framing = enum {
+    /// PostgreSQL: SSLRequest prefix, "S", then TLS.
+    postgres,
+    /// MySQL after SSLRequest; TDS 8 strict: TLS records from the start.
+    direct,
+    /// TDS 7.x: handshake records wrapped in PRELOGIN packets.
+    tds_prelogin,
+};
+
+const tds_alpn = "tds/8.0";
+const tds_header_bytes = 8;
+const tds_prelogin_packet = 4096;
+
 pub const Slot = struct {
     transport: Transport,
     receive: [tls.record_capacity]u8,
@@ -52,13 +70,24 @@ pub const Slot = struct {
     hello: [32768]u8,
     flight: [flight_bytes]u8,
     plain: [record_plaintext_bytes]u8,
+    wrap: [tds_prelogin_packet]u8,
 
     pub fn open(self: *Slot, credentials: *const Credentials) !*Transport {
+        return self.openFramed(credentials, .postgres, false);
+    }
+
+    /// `tds_alpn`: offer (not require) ALPN "tds/8.0" (TDS 8 strict).
+    pub fn openFramed(self: *Slot, credentials: *const Credentials, framing: Framing, alpn: bool) !*Transport {
+        const buffers: tls.Buffers = .{ .receive = &self.receive, .send = &self.send, .hello = &self.hello, .flight = &self.flight };
         self.transport = .{
-            .stream = try tls.Stream.init(&credentials.identity, .{
-                .receive = &self.receive, .send = &self.send, .hello = &self.hello, .flight = &self.flight,
-            }),
+            .stream = if (alpn)
+                try tls.Stream.initWithAlpn(&credentials.identity, buffers, .{ .protocol = tds_alpn })
+            else
+                try tls.Stream.init(&credentials.identity, buffers),
             .plain = &self.plain,
+            .wrap = &self.wrap,
+            .framing = framing,
+            .phase = if (framing == .postgres) .ssl_request else .handshake,
         };
         return &self.transport;
     }
@@ -69,7 +98,18 @@ const Phase = enum { ssl_request, gss_decline, ssl_response, handshake, open };
 pub const Transport = struct {
     stream: tls.Stream,
     plain: []u8,
+    wrap: []u8 = &.{},
+    framing: Framing = .postgres,
     phase: Phase = .ssl_request,
+    /// TDS PRELOGIN unwrapping: header bytes collected, payload bytes left
+    /// in the current packet, and whether the client went to raw records.
+    tds_header: [tds_header_bytes]u8 = undefined,
+    tds_header_used: usize = 0,
+    tds_payload_left: usize = 0,
+    tds_raw: bool = false,
+    wrap_start: usize = 0,
+    wrap_end: usize = 0,
+    wrap_packet_id: u8 = 1,
     prefix: [8]u8 = undefined,
     prefix_used: usize = 0,
     gss_declined: bool = false,
@@ -89,7 +129,54 @@ pub const Transport = struct {
     }
 
     pub fn needsWrite(self: *const Transport) bool {
-        return self.phase == .ssl_response or self.phase == .gss_decline or self.stream.output().len != 0;
+        return self.phase == .ssl_response or self.phase == .gss_decline or self.stream.output().len != 0 or
+            self.wrap_start != self.wrap_end;
+    }
+
+    /// Bytes that arrived in plaintext before the switch (the start of the
+    /// client's handshake) enter the TLS input as if just received.
+    pub fn inject(self: *Transport, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        const space = self.stream.input();
+        if (bytes.len > space.len) return error.TlsInputFull;
+        @memcpy(space[0..bytes.len], bytes);
+        try self.stream.received(self.unwrap(space[0..bytes.len]));
+    }
+
+    /// Strip TDS PRELOGIN headers in place while the handshake is wrapped.
+    /// A packet boundary that does not start with 0x12 means the client
+    /// sends TLS records directly from here on (pytds sends its TLS 1.3
+    /// Finished that way); from then on bytes pass through unchanged.
+    fn unwrap(self: *Transport, bytes: []u8) usize {
+        if (self.framing != .tds_prelogin or self.tds_raw) return bytes.len;
+        var kept: usize = 0;
+        var index: usize = 0;
+        while (index < bytes.len) {
+            if (self.tds_payload_left != 0) {
+                const count = @min(self.tds_payload_left, bytes.len - index);
+                std.mem.copyForwards(u8, bytes[kept..][0..count], bytes[index..][0..count]);
+                kept += count;
+                index += count;
+                self.tds_payload_left -= count;
+                continue;
+            }
+            if (self.tds_header_used == 0 and bytes[index] != 0x12) {
+                self.tds_raw = true;
+                const count = bytes.len - index;
+                std.mem.copyForwards(u8, bytes[kept..][0..count], bytes[index..][0..count]);
+                return kept + count;
+            }
+            self.tds_header[self.tds_header_used] = bytes[index];
+            self.tds_header_used += 1;
+            index += 1;
+            if (self.tds_header_used == tds_header_bytes) {
+                self.tds_header_used = 0;
+                const length = @as(usize, self.tds_header[2]) * 256 + self.tds_header[3];
+                // A malformed length ends the handshake as a TLS error.
+                self.tds_payload_left = length -| tds_header_bytes;
+            }
+        }
+        return kept;
     }
 
     pub fn receive(self: *Transport, socket: tcp.Socket) !bool {
@@ -98,6 +185,11 @@ pub const Transport = struct {
         if (space.len == 0) return error.TlsInputFull;
         const count = try tcp.recv(socket, space) orelse return false;
         if (count == 0) return error.EndOfStream;
+        if (self.framing == .tds_prelogin) {
+            const kept = self.unwrap(space[0..count]);
+            if (kept != 0) try self.stream.received(kept);
+            return true;
+        }
         if (self.phase == .ssl_request) {
             self.prefix_used += count;
             if (self.prefix_used == self.prefix.len) {
@@ -170,6 +262,32 @@ pub const Transport = struct {
                 self.phase = .ssl_request;
                 self.gss_declined = true;
                 self.prefix_used = 0;
+            }
+            result.sent = true;
+            return result;
+        }
+        if (self.framing == .tds_prelogin and self.phase != .open and self.wrap_start == self.wrap_end) {
+            // Handshake records leave inside PRELOGIN packets; the last
+            // packet of the pending flight carries END OF MESSAGE.
+            const pending = self.stream.output();
+            if (pending.len != 0) {
+                const count = @min(pending.len, self.wrap.len - tds_header_bytes);
+                const length = count + tds_header_bytes;
+                self.wrap[0..tds_header_bytes].* = .{ 0x12, @intFromBool(count == pending.len), @intCast(length >> 8), @truncate(length), 0, 0, self.wrap_packet_id, 0 };
+                self.wrap_packet_id +%= 1;
+                @memcpy(self.wrap[tds_header_bytes..][0..count], pending[0..count]);
+                try self.stream.sent(count);
+                self.wrap_start = 0;
+                self.wrap_end = length;
+            }
+        }
+        if (self.wrap_start != self.wrap_end) {
+            const count = try tcp.send(socket, self.wrap[self.wrap_start..self.wrap_end]) orelse return result;
+            if (count == 0) return error.SendFailed;
+            self.wrap_start += count;
+            if (self.wrap_start == self.wrap_end) {
+                self.wrap_start = 0;
+                self.wrap_end = 0;
             }
             result.sent = true;
             return result;

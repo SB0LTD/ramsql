@@ -336,6 +336,7 @@ These are compiled constants with no option:
 | Array dimensions | 6 (as PostgreSQL) | 54000 |
 | Reactor input buffer per connection | 65,536 bytes | backpressure |
 | MySQL / TDS request | 65,536 bytes | request refused |
+| MySQL fast-authentication cache | one entry per catalog object slot (static) | least recently filled entry replaced |
 | `--stdin` line | 4,096 bytes | error |
 
 ## Memory per connection

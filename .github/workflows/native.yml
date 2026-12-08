@@ -221,6 +221,9 @@ jobs:
       - name: Test SCRAM authentication with independent clients
         if: matrix.lane == 'clients'
         run: python tools/test_auth.py
+      - name: Test MySQL and TDS password logins over TLS
+        if: matrix.lane == 'clients'
+        run: python tools/test_auth_mysql_tds.py
       - name: Test shared-store writes and durable restart
         if: matrix.lane == 'clients' && env.QUICK == 'true'
         run: python tools/test_workers.py --smoke

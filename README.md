@@ -141,8 +141,8 @@ PostgreSQL is the reference protocol and semantics.
 | Interface | Tested with | Scope |
 | --- | --- | --- |
 | PostgreSQL v3 (default) | psycopg 3, libpq, JDBC | SCRAM, TLS 1.3 preview, simple/extended queries, prepared statements, portals, COPY subset, cancellation |
-| MySQL protocol 10 | PyMySQL | Local trust, text queries, experimental |
-| SQL Server TDS 7.2–7.4 | python-tds | Local trust, SQL batches, bounded RPC, experimental |
+| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust or caching_sha2_password over TLS 1.3, text queries, experimental |
+| SQL Server TDS 7.2–7.4 | python-tds | Local trust or encrypted SQL logins (TDS 7 or TDS 8 strict), SQL batches, bounded RPC, experimental |
 | Embedded Sig | `Database(Config)` | Caller-owned storage and results |
 
 The SQL subset covers typed CRUD with RETURNING, primary keys, defaults and generated

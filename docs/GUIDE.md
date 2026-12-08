@@ -175,10 +175,12 @@ psql "host=localhost hostaddr=127.0.0.1 user=postgres dbname=ramsql \
 The certificate must cover the client hostname. Protect the private scalar
 with filesystem permissions. TLS auto-selection uses one worker. Encrypted
 cancellation needs a free client slot. The preview currently excludes the
-shared read cache, cluster mode and secondary protocol listeners. See the
+shared read cache and cluster mode. See the
 [TLS configuration and tested scope](POSTGRES_REQUIRED_TLS.md).
 
-MySQL and TDS require explicit insecure-local mode. Durable single-database
+MySQL and TDS use either explicit insecure-local mode (empty passwords) or,
+with TLS and the SCRAM credential options, password logins verified against
+the same verifiers: [MySQL and TDS password logins](MYSQL_TDS_AUTHENTICATION.md). Durable single-database
 PostgreSQL mode supports opt-in checkpoint publication and WAL rotation.
 [Checkpoint setup, scope and recovery](../OPERATIONS.md#live-checkpoint-generations)
 
@@ -220,8 +222,8 @@ unmodified plain/custom dumps and restores in both directions.
 | Interface | Independently tested client | Current scope |
 | --- | --- | --- |
 | PostgreSQL v3, default | psycopg 3/libpq | SCRAM; simple/extended queries, prepared statements, portals, text/binary values, COPY subset and cancellation |
-| MySQL protocol 10 | PyMySQL | Empty-password local trust; COM_QUERY, INIT_DB, PING; text results; no binary prepared statements |
-| TDS 7.2–7.4 | python-tds | Empty-password local trust; SQL batches, typed results, transaction manager and bounded sp_executesql RPC |
+| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust, or caching_sha2_password over TLS 1.3 against SCRAM verifiers; COM_QUERY, INIT_DB, PING; text results; no binary prepared statements |
+| TDS 7.2–7.4 | python-tds | Local trust, or encrypted SQL logins (TLS in PRELOGIN or TDS 8 strict) against SCRAM verifiers; SQL batches, typed results, transaction manager and bounded sp_executesql RPC |
 | Embedded Sig | `Database(Config)` | Caller-owned results/storage; serialized calls and interleaved READ COMMITTED transactions |
 
 ```sh
@@ -229,7 +231,8 @@ unmodified plain/custom dumps and restores in both directions.
 ```
 
 This serves PostgreSQL:5432, MySQL:3306 and TDS:1433 from one store. MySQL/TDS
-use database `ramsql` and an empty password; usernames do not create roles.
+use database `ramsql`; in insecure-local mode the password is empty and usernames
+do not create roles. With credentials and TLS, logins bind catalog roles.
 There is no Oracle, SQLite, DB2 or other dialect endpoint in this beta.
 
 Implemented SQL includes typed CRUD/RETURNING, primary keys, defaults/generated

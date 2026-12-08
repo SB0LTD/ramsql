@@ -164,6 +164,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const pg_module = try ctx.addModule("postgres", pg_path);
     try ctx.addImport(pg_module, "scram", scram_path);
     try ctx.addImport(pg_module, "sql", sql_path);
+    // MySQL and TDS password logins verify against SCRAM verifiers.
+    const mysql_module = try ctx.addModule("mysql", mysql_path);
+    try ctx.addImport(mysql_module, "scram", scram_path);
+    const tds_module = try ctx.addModule("tds", tds_path);
+    try ctx.addImport(tds_module, "scram", scram_path);
     const client_ceiling = ctx.option(usize, "hosted-client-ceiling", "Experimental hosted PostgreSQL client ceiling (60 or 128)") orelse 60;
     const clients = ctx.option(usize, "clients", "Default runtime connection budget (bounded by the compiled ceiling)") orelse 16;
     const rows = ctx.option(usize, "rows", "Rows per table") orelse 4096;

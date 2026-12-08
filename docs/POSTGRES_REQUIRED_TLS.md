@@ -29,8 +29,11 @@ When a TLS session has closed and its worker is releasing the slot, the acceptor
 can wait one poll interval for that release. The Linux CI test fills a four-slot
 listener and checks immediate authenticated reconnects with two and four workers.
 Encrypted cancellation in multi-worker mode is processed by the acceptor
-independently of SQL worker availability. Additional protocol listeners,
-cluster mode, and the optional shared read cache are outside this TLS preview.
+independently of SQL worker availability. Cluster mode and the optional shared
+read cache are outside this TLS preview. MySQL and TDS listeners
+(`--mysql-port`, `--mssql-port`, `--protocol mysql|mssql`) share the
+certificate, key and slots and negotiate TLS in-band; see
+[MySQL and TDS password logins](MYSQL_TDS_AUTHENTICATION.md).
 
 With both TLS options omitted, the existing PostgreSQL negotiation and plaintext
 policy apply. The release stage and production-readiness flags stay unchanged.

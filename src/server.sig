@@ -530,7 +530,7 @@ const capacity = profile.client_ceiling;
 const input_capacity = 65536;
 const output_capacity = @max(PG.responseCapacity(), @max(MySQL.responseCapacity(), TDS.responseCapacity())) + 32768;
 const Session = union(Protocol) { postgres: PG, mysql: MySQL, mssql: TDS };
-const Reply = struct { consumed: usize, written: usize, close: bool, blocked: bool, cancel: ?pg.Cancel = null };
+const Reply = struct { consumed: usize, written: usize, close: bool, blocked: bool, cancel: ?pg.Cancel = null, start_tls: bool = false };
 // One execution context per reactor, reused only by its owning native thread.
 // Results remain client-owned; the complete codec call ends before reuse.
 const Reader=struct {
@@ -638,6 +638,8 @@ const Client = struct {
     output_region: owned_pages.Region = .{},
     startup_region: owned_pages.Region = .{},
     transport: ?*postgres_tls.Transport = null,
+    /// A MySQL/TDS switch to TLS waiting for plaintext output to drain.
+    upgrade: ?postgres_tls.Framing = null,
     database_binding: ?ClusterRegistry.Binding = null,
     reader:?*Reader=null,
     read_deadline:?i64=null,
@@ -841,6 +843,16 @@ const Client = struct {
 
     fn dispatch(self: *Client) !void {
         if (self.blocked or self.output_sent != 0 or self.closing or (self.input_len == 0 and !self.connection.copyBlocked() and !self.queuedSimpleQuery())) return;
+        if (self.upgrade != null) return;
+        if (self.protocol == .mssql and self.transport == null and tls_slots.len != 0 and
+            self.session.mssql.awaitingPrelogin() and self.input[self.input_start] == 0x16)
+        {
+            // TDS 8 strict: a TLS ClientHello (ALPN tds/8.0) comes first.
+            try self.session.mssql.enterStrict();
+            self.upgrade = .direct;
+            try self.attachUpgrade();
+            return;
+        }
         // Cancellation is control traffic and must not queue behind SQL held
         // by another reactor. An established session cannot send startup frames.
         if (parallel and self.transport == null and self.protocol == .postgres and !self.session.postgres.startup) {
@@ -890,11 +902,11 @@ const Client = struct {
             },
             .mysql => |*session| blk: {
                 const r = try session.handle(&self.connection, input, output);
-                break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked };
+                break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .start_tls = r.start_tls };
             },
             .mssql => |*session| blk: {
                 const r = try session.handle(&self.connection, input, output);
-                break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked };
+                break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .start_tls = r.start_tls };
             },
         };
         notification_sequence.store(store.database.notificationSequence(), .release);
@@ -924,6 +936,29 @@ const Client = struct {
         } else if (reply.written == 0 and self.input_len == self.input.len) return error.RequestTooLarge;
         self.output_len += reply.written;
         self.closing = reply.close;
+        if (reply.start_tls and !reply.close) {
+            if (tls_slots.len == 0 or self.transport != null) return error.InvalidReply;
+            // MySQL SSLRequest: TLS records follow directly. TDS PRELOGIN:
+            // the response leaves in plaintext, then the handshake is
+            // carried in PRELOGIN packets.
+            self.upgrade = if (self.protocol == .mssql) .tds_prelogin else .direct;
+            if (self.output_len == 0) try self.attachUpgrade();
+        }
+    }
+
+    /// Switch this MySQL/TDS connection to TLS once its plaintext output
+    /// has drained. Input that already arrived is the client's handshake.
+    fn attachUpgrade(self: *Client) !void {
+        const framing = self.upgrade orelse return;
+        self.upgrade = null;
+        const slot = (@intFromPtr(self) - @intFromPtr(clients.ptr)) / @sizeOf(Client);
+        const transport = try tls_slots[slot].openFramed(&tls_credentials, framing, self.protocol == .mssql);
+        self.transport = transport;
+        try transport.inject(self.input[self.input_start..][0..self.input_len]);
+        std.crypto.secureZero(u8, self.input[self.input_start..][0..self.input_len]);
+        self.input_start = 0;
+        self.input_len = 0;
+        try self.pullTls(transport);
     }
 
     /// Called without the gate after this client's commit was staged. A
@@ -1341,6 +1376,7 @@ const Client = struct {
             self.close();
             return;
         }
+        if (self.upgrade != null) return self.attachUpgrade();
         // ReadyForQuery enters the idle read phase only once output drains.
         self.armIdleTimeoutAfterFlush();
         self.admitLocalProjection();
@@ -1365,7 +1401,7 @@ const Client = struct {
         }
         const established = transport.established();
         self.input_len += try transport.pull(self.input[self.input_len..]);
-        if (!established and transport.established()) {
+        if (!established and transport.established() and self.protocol == .postgres) {
             // The same leaf was sent by this completed TLS exchange. The
             // PostgreSQL codec must see the binding before any startup bytes.
             try self.session.postgres.configureChannelBinding(tls_credentials.endpoint(), false);
@@ -1716,6 +1752,11 @@ var verifier: ?scram.Verifier = null;
 var catalog_verifiers: [config.catalog_objects]scram.Verifier = undefined;
 var catalog_credentials: ?scram.Credentials = null;
 var bind_catalog_role = false;
+/// Verifiers for MySQL and TDS password logins (the PostgreSQL credentials).
+var password_source: ?scram.Source = null;
+/// caching_sha2_password fast authentication: one entry per credential.
+var fast_auth_entries: [config.catalog_objects]mysql.FastAuthEntry = undefined;
+var fast_auth: mysql.FastAuthCache = .{ .entries = &.{} };
 // Keep large caller-owned buffers out of the executable data image.
 // run initializes free-slot metadata; accept initializes every live field.
 var clients: []Client = &.{};
@@ -2318,6 +2359,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.output_region = .{};
     client.startup_region = .{};
     client.transport = null;
+    client.upgrade = null;
     client.database_binding = null;
     client.notify_seen = 0;
     client.result_rows_high = 0;
@@ -2360,7 +2402,12 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     // emit a PostgreSQL resource error instead of silently resetting TCP.
     errdefer {client.socket=tcp.invalid_socket;client.close();}
     try provisionClient(client);
-    if (tls_slots.len != 0) client.transport = try tls_slots[slot].open(&tls_credentials);
+    if (tls_slots.len != 0 and protocol == .postgres) client.transport = try tls_slots[slot].open(&tls_credentials);
+    if (protocol == .mysql) try configureMysqlLogin(&client.session.mysql);
+    if (protocol == .mssql) {
+        if (password_source) |source| try client.session.mssql.configureAuthentication(.{ .source = source, .bind_role = bind_catalog_role });
+        if (tls_slots.len != 0) try client.session.mssql.offerEncryption();
+    }
     if (protocol == .postgres) {
         if (cluster_options.database_cluster) {
             try client.startup_region.reserve(&memory_ledger, pg.routed_startup_capacity);
@@ -2409,6 +2456,18 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
         .mssql => |*session| try session.begin(client.output),
     };
     if (!defer_ready) publishClient(client);
+}
+
+/// caching_sha2_password with a fresh 20-byte nonce (no zero bytes) and
+/// CLIENT_SSL when TLS is configured.
+fn configureMysqlLogin(session: *MySQL) !void {
+    if (password_source) |source| {
+        var nonce: [mysql.nonce_bytes]u8 = undefined;
+        try entropy.fill(&nonce);
+        for (&nonce) |*byte| byte.* = 0x21 + byte.* % 94;
+        try session.configureAuthentication(.{ .source = source, .cache = &fast_auth, .bind_role = bind_catalog_role }, &nonce);
+    }
+    if (tls_slots.len != 0) try session.offerTls();
 }
 
 fn publishClient(client: *Client) void {
@@ -2848,7 +2907,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         try reactor.thread.start(&Reactor.entry, reactor);
         started += 1;
     }
-    if (tls_slots.len != 0) return runTlsAcceptor(listeners[0], options.max_clients);
+    if (tls_slots.len != 0) return runTlsAcceptor(listeners, protocols, options.max_clients);
     while (!reactor_stop.load(.acquire)) {
         for (listeners,protocols) |listener,protocol| try acceptConnections(listener,protocol,options.max_clients,capacity,null);
         const now = sig.os.clockMonotonicNs();
@@ -2867,13 +2926,38 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
     if (reactor_failed.load(.acquire)) return error.ReactorFailed;
 }
 
-fn runTlsAcceptor(listener: tcp.Socket, max_clients: usize) !void {
+fn runTlsAcceptor(listeners: []const tcp.Socket, protocols: []const Protocol, max_clients: usize) !void {
     var pending: TlsAdmissions = @splat(null);
+    // PostgreSQL negotiates TLS here before a reactor sees it; MySQL and TDS
+    // connections go to their reactor at once and switch to TLS in-band.
+    var primary = tcp.invalid_socket;
+    var others: [3]tcp.Socket = @splat(tcp.invalid_socket);
+    var other_protocols: [3]Protocol = @splat(.postgres);
+    var other_count: usize = 0;
+    for (listeners, protocols) |listener, protocol| {
+        if (listener == tcp.invalid_socket) continue;
+        if (protocol == .postgres and primary == tcp.invalid_socket) {
+            primary = listener;
+        } else {
+            others[other_count] = listener;
+            other_protocols[other_count] = protocol;
+            other_count += 1;
+        }
+    }
+    if (primary == tcp.invalid_socket) {
+        primary = others[other_count - 1];
+        other_count -= 1;
+    }
+    const primary_protocol = for (listeners, protocols) |listener, protocol| {
+        if (listener == primary) break protocol;
+    } else .postgres;
     while (!reactor_stop.load(.acquire)) {
-        try acceptConnections(listener, .postgres, max_clients, capacity, &pending);
-        var sockets: [capacity]tcp.Socket = @splat(tcp.invalid_socket);
-        var readable: [capacity]bool = @splat(false);
-        var writable: [capacity]bool = @splat(false);
+        try acceptConnections(primary, primary_protocol, max_clients, capacity, if (primary_protocol == .postgres) &pending else null);
+        for (others[0..other_count], other_protocols[0..other_count]) |listener, protocol|
+            try acceptConnections(listener, protocol, max_clients, capacity, if (protocol == .postgres) &pending else null);
+        var sockets: [capacity + 3]tcp.Socket = @splat(tcp.invalid_socket);
+        var readable: [capacity + 3]bool = @splat(false);
+        var writable: [capacity + 3]bool = @splat(false);
         const now = monotonicClock();
         var buffered = false;
         for (pending[0..max_clients], 0..) |*deadline, slot| {
@@ -2896,7 +2980,12 @@ fn runTlsAcceptor(listener: tcp.Socket, max_clients: usize) !void {
             const transport = client.transport.?;
             if (transport.more and !transport.needsWrite()) buffered = true;
         }
-        _ = try waitServer(listener, sockets[0..max_clients], readable[0..max_clients], writable[0..max_clients], if (buffered) 0 else 10);
+        for (others[0..other_count], 0..) |listener, index| {
+            sockets[max_clients + index] = listener;
+            readable[max_clients + index] = true;
+        }
+        const waited = max_clients + other_count;
+        _ = try waitServer(primary, sockets[0..waited], readable[0..waited], writable[0..waited], if (buffered) 0 else 10);
         for (pending[0..max_clients], 0..) |*deadline, slot| {
             if (deadline.* == null) continue;
             const client = &clients[slot];
@@ -3061,8 +3150,7 @@ fn storagePlan(options: Options) !StoragePlan {
         options.protocol != .postgres or options.mysql_port != null or options.mssql_port != null or
         options.max_prepared_transactions != 0)) return error.InvalidServerOptions;
     if ((options.tls_certificate_file == null) != (options.tls_key_file == null)) return error.InvalidServerOptions;
-    if (options.tls_certificate_file != null and (options.protocol != .postgres or options.database_cluster or
-        options.mysql_port != null or options.mssql_port != null or options.insecure_local or
+    if (options.tls_certificate_file != null and (options.database_cluster or options.insecure_local or
         options.read_cache_bytes != 0 or
         (options.auth_verifier_file == null and options.auth_credentials_file == null))) return error.InvalidServerOptions;
     if (options.database_cluster and (options.memory or options.protocol != .postgres or
@@ -3279,8 +3367,9 @@ pub fn describe(requested: Options) !void {
     const admission_charge = (try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0)).rounded;
     var buffer: [4096]u8 = undefined;
     const message = try sig.fmt.bufPrint(&buffer,
-        "{{\"schema\":1,\"version\":\"{s}\",\"release_stage\":\"beta\",\"production_ready\":false,\"default_protocol\":\"postgres\",\"bind\":\"127.0.0.1\",\"tls\":{s},\"roles\":false,\"isolation\":\"read_committed\",\"workers\":{d},\"sql_execution_workers\":{d},\"exclusive_sql_workers\":1,\"parallel_simple_reads\":{s},\"native_workers_available\":{s},\"libc_linked\":{s},\"cpu_model\":\"{s}\",\"build_mode\":\"{s}\",\"rows_per_table\":{d},\"versions_per_table\":{d},\"tables\":{d},\"columns\":{d},\"projection_columns\":{d},\"result_rows\":{d},\"work_rows\":{d},\"text_bytes\":{d},\"name_bytes\":{d},\"clients\":{d},\"compiled_clients\":{d},\"transaction_bytes\":{d},\"tx_writes\":{d},\"row_locks\":{d},\"predicates\":{d},\"expr_nodes\":{d},\"expr_depth\":{d},\"relations\":{d},\"subqueries\":{d},\"ctes\":{d},\"savepoints\":{d},\"sequences\":{d},\"numeric_digits\":{d},\"json_depth\":{d},\"copy_line_bytes\":{d},\"pg_packet_bytes\":{d},\"pg_prepared_sql_bytes\":{d},\"pg_statements\":{d},\"pg_portals\":{d},\"pg_parameters\":{d},\"input_bytes\":{d},\"output_bytes_per_client\":{d},\"backing_bytes\":{d},\"query_workspace_bytes\":{d},\"result_bytes_per_client\":{d},\"client_metadata_bytes\":{d},\"summary_groups\":{d},\"compact_integral_scans\":{s},\"wal_checkpointing\":false,\"mysql_tds_authentication\":false,\"group_commit\":{s},\"admission_bytes_per_client\":{d}}}\n",
+        "{{\"schema\":1,\"version\":\"{s}\",\"release_stage\":\"beta\",\"production_ready\":false,\"default_protocol\":\"postgres\",\"bind\":\"127.0.0.1\",\"tls\":{s},\"roles\":false,\"isolation\":\"read_committed\",\"workers\":{d},\"sql_execution_workers\":{d},\"exclusive_sql_workers\":1,\"parallel_simple_reads\":{s},\"native_workers_available\":{s},\"libc_linked\":{s},\"cpu_model\":\"{s}\",\"build_mode\":\"{s}\",\"rows_per_table\":{d},\"versions_per_table\":{d},\"tables\":{d},\"columns\":{d},\"projection_columns\":{d},\"result_rows\":{d},\"work_rows\":{d},\"text_bytes\":{d},\"name_bytes\":{d},\"clients\":{d},\"compiled_clients\":{d},\"transaction_bytes\":{d},\"tx_writes\":{d},\"row_locks\":{d},\"predicates\":{d},\"expr_nodes\":{d},\"expr_depth\":{d},\"relations\":{d},\"subqueries\":{d},\"ctes\":{d},\"savepoints\":{d},\"sequences\":{d},\"numeric_digits\":{d},\"json_depth\":{d},\"copy_line_bytes\":{d},\"pg_packet_bytes\":{d},\"pg_prepared_sql_bytes\":{d},\"pg_statements\":{d},\"pg_portals\":{d},\"pg_parameters\":{d},\"input_bytes\":{d},\"output_bytes_per_client\":{d},\"backing_bytes\":{d},\"query_workspace_bytes\":{d},\"result_bytes_per_client\":{d},\"client_metadata_bytes\":{d},\"summary_groups\":{d},\"compact_integral_scans\":{s},\"wal_checkpointing\":false,\"mysql_tds_authentication\":{s},\"group_commit\":{s},\"admission_bytes_per_client\":{d}}}\n",
         .{ @import("ramsql").version, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, plan.transaction_bytes, plan.write_entries, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans) "true" else "false",
+            if (passwordProtocols(options) and options.tls_certificate_file != null and (options.auth_verifier_file != null or options.auth_credentials_file != null)) "true" else "false",
             if (options.workers > 1 and !options.memory and !options.database_cluster) "true" else "false", admission_charge });
     const out = sig.io.File.stdout();
     try out.writeStreamingAll(.{}, message[0..message.len-2]);
@@ -4111,6 +4200,9 @@ fn readCredentialFile(path: []const u8, buffer: []u8) ![]u8 {
 }
 
 fn clearAuthentication() void {
+    fast_auth.clear();
+    fast_auth = .{ .entries = &.{} };
+    password_source = null;
     std.crypto.secureZero(u8, std.mem.asBytes(&catalog_verifiers));
     std.crypto.secureZero(u8, std.mem.asBytes(&catalog_credentials));
     std.crypto.secureZero(u8, std.mem.asBytes(&verifier));
@@ -4144,12 +4236,24 @@ fn loadAuthentication(options: Options) !void {
         return;
     }
     if (options.auth_credentials_file == null and options.auth_verifier_file == null) return error.AuthenticationRequired;
-    if (options.protocol != .postgres or options.mysql_port != null or options.mssql_port != null) return error.AuthenticationUnsupportedForProtocol;
-    if (options.auth_credentials_file) |path| return loadCatalogCredentials(path);
-    var source_buffer: [513]u8 = undefined;
-    defer std.crypto.secureZero(u8, &source_buffer);
-    const source = try readCredentialFile(options.auth_verifier_file.?, &source_buffer);
-    verifier = try scram.Verifier.parse(options.auth_user orelse "postgres", std.mem.trimEnd(u8, source, "\r\n"));
+    // MySQL and TDS passwords arrive in cleartext (MySQL full
+    // authentication, TDS LOGIN7): they are accepted only over TLS.
+    if (passwordProtocols(options) and options.tls_certificate_file == null) return error.AuthenticationRequiresTls;
+    if (options.auth_credentials_file) |path| {
+        try loadCatalogCredentials(path);
+        password_source = scram.Source.fromCredentials(&catalog_credentials.?);
+    } else {
+        var source_buffer: [513]u8 = undefined;
+        defer std.crypto.secureZero(u8, &source_buffer);
+        const source = try readCredentialFile(options.auth_verifier_file.?, &source_buffer);
+        verifier = try scram.Verifier.parse(options.auth_user orelse "postgres", std.mem.trimEnd(u8, source, "\r\n"));
+        password_source = scram.Source.fromVerifier(&verifier.?);
+    }
+    fast_auth = mysql.FastAuthCache.init(&fast_auth_entries);
+}
+
+fn passwordProtocols(options: Options) bool {
+    return options.protocol != .postgres or options.mysql_port != null or options.mssql_port != null;
 }
 
 pub fn run(requested: Options) !void {
