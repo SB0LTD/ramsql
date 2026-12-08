@@ -175,7 +175,7 @@ and AArch64), plus native SB0.
 
 ## Documentation
 
-| | |
+| Document | Covers |
 | --- | --- |
 | [User guide](docs/GUIDE.md) | Install, run, secure, size and evaluate: the complete reference |
 | [Capacity](CAPACITY.md) | Every limit, default and memory option |
