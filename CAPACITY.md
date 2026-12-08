@@ -201,7 +201,7 @@ them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 | `-Dexpr-nodes` | 65,534 (max: node handles are 16 bits) | Expression nodes per statement, all query blocks together; a multi-row VALUES of about 16,000 three-column rows | 54001 |
 | `-Dexpr-depth` | 64 | Parser nesting depth | 54001 |
 | `-Dexpansion-bytes` | 65,534 (max) | One view definition, and statement text plus every view expansion it reads | 54000 (TextCapacity) |
-| `-Dcopy-line-bytes` | max(8,192, a full-width row escaped) | One COPY FROM data row | 54000 |
+| `-Dcopy-line-bytes` | max(8,192, a full-width row escaped) | COPY FROM row bytes each connection holds inline. A longer row borrows pages for itself and its decoded fields (3 x the row, doubling as rows grow), charged to `--memory-budget` and returned when the COPY ends | 53200 when the budget cannot cover the row |
 | `-Dnumeric-digits` | 64 (1..76) | NUMERIC significant digits; scale is at most 120 | 54000 |
 | `-Djson-depth` | 64 | JSON nesting | 54001 |
 | `-Djsonpath-nodes` / `-Djsonpath-items` | 512 / 512 | One jsonpath and its evaluation | 54001 / 54000 |

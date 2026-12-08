@@ -89,8 +89,17 @@ def main():
         cur.execute("UPDATE longs SET note = %s WHERE id = %s", (long_note + '!', 4))
         cur.execute("SELECT note, length(doc::text) FROM longs WHERE id = %s", (4,))
         assert cur.fetchone() == (long_note + '!', 3011)
+        # COPY FROM and COPY TO carry values longer than a cell.
+        with cur.copy("COPY longs (id, note, doc) FROM STDIN") as copy:
+            for row in range(5, 25):
+                copy.write_row((row, 'c' * (1000 * row), '{"n": "' + 'z' * (500 * row) + '"}'))
+        cur.execute("SELECT count(*), sum(length(note)), sum(length(doc::text)) FROM longs WHERE id >= 5")
+        assert cur.fetchone() == (20, sum(1000 * r for r in range(5, 25)), sum(500 * r + 9 for r in range(5, 25)))
+        with cur.copy("COPY (SELECT id, note FROM longs WHERE id >= 5 ORDER BY id) TO STDOUT") as copy:
+            copied = [row for row in copy.rows()]
+        assert len(copied) == 20 and all(len(note) == 1000 * int(row_id) for row_id, note in copied), [len(n) for _, n in copied]
         cur.execute("DROP TABLE longs")
-        assertions += 5
+        assertions += 8
         # 600 cycles: more than the server's row arenas (tables x 2 x 4).
         for cycle in range(600):
             cur.execute("CREATE TABLE cycle (id BIGINT PRIMARY KEY, label TEXT, at TIMESTAMP)")

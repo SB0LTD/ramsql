@@ -701,6 +701,8 @@ const Client = struct {
 
     fn close(self: *Client) void {
         if (mapped_local_plans.len != 0) self.localPlan().clear();
+        // A connection closed during COPY FROM returns its row buffers.
+        if (self.protocol == .postgres) self.session.postgres.releaseCopyLines();
         self.surplus.drop();
         const active = self.state.load(.acquire) == 2;
         if (active) lockStore();
@@ -1810,7 +1812,7 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
 
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
-var memory_slots:[capacity*3+max_reactors*3+4+row_arena_capacity]resource_budget.Slot=undefined;
+var memory_slots:[capacity*3+max_reactors*3+4+row_arena_capacity+capacity]resource_budget.Slot=undefined;
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
@@ -2331,6 +2333,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
         .postgres => {
             client.session = .{ .postgres = undefined };
             client.session.postgres.initInPlace();
+            client.session.postgres.copy_lines = copy_lines;
         },
         .mysql => {
             client.session = .{ .mysql = undefined };
@@ -3337,6 +3340,57 @@ const row_arena_capacity = profile.tables * 2 * 4;
 const RowArena = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
 var row_arena_slots: [row_arena_capacity]RowArena = @splat(.{});
 var row_arenas: Raw.RowArenas = .{ .context = @ptrCast(&row_arena_slots), .acquire = acquireRowArena, .release = releaseRowArena };
+
+/// COPY FROM rows longer than the session's inline line buffers
+/// (-Dcopy-line-bytes): the session borrows pages for the row and its
+/// decoded fields, charged to the memory ledger, and returns them when
+/// the COPY ends. A refused charge fails the COPY with 53200. At most one
+/// block per client.
+const CopyLineBlock = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
+var copy_line_slots: [capacity]CopyLineBlock = @splat(.{});
+const copy_lines: pg.CopyLines = .{ .context = @ptrCast(&copy_line_slots), .acquire = acquireCopyLines, .release = releaseCopyLines };
+pub var copy_line_refusals: u64 = 0;
+
+fn acquireCopyLines(_: *anyopaque, bytes: usize) ?[]u8 {
+    lockMemory();
+    defer unlockMemory();
+    const entry = for (&copy_line_slots) |*slot| {
+        if (slot.region == null) break slot;
+    } else {
+        copy_line_refusals += 1;
+        return null;
+    };
+    const token = memory_ledger.acquire(bytes) catch {
+        copy_line_refusals += 1;
+        return null;
+    };
+    var region = pages.reserve(bytes) catch {
+        memory_ledger.release(token) catch @panic("lost COPY line grant");
+        copy_line_refusals += 1;
+        return null;
+    };
+    const view = region.view(u8, 0, bytes) catch {
+        region.close();
+        memory_ledger.release(token) catch @panic("lost COPY line grant");
+        return null;
+    };
+    entry.* = .{ .region = region, .token = token };
+    return view;
+}
+
+fn releaseCopyLines(_: *anyopaque, bytes: []u8) void {
+    lockMemory();
+    defer unlockMemory();
+    for (&copy_line_slots) |*slot| {
+        const region = &(slot.region orelse continue);
+        if (@intFromPtr(region.bytes.ptr) != @intFromPtr(bytes.ptr)) continue;
+        region.close();
+        memory_ledger.release(slot.token) catch @panic("lost COPY line grant");
+        slot.* = .{};
+        return;
+    }
+    @panic("released COPY line memory the server never mapped");
+}
 pub var row_arena_refusals: u64 = 0;
 
 fn acquireRowArena(_: *anyopaque, words: usize) ?[]u64 {

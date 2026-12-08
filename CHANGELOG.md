@@ -36,7 +36,12 @@ published as a full release. Landed so far:
 - Long values work in more places. Bound parameters longer than a cell's inline
   bytes (psycopg, JDBC) no longer fail `INSERT` with 54000; `jsonb::text` and
   `jsonb::json` of long documents and `COPY ... TO STDOUT` of long values no
-  longer fail. An index entry over 2704 bytes now gives PostgreSQL's
+  longer fail. `COPY ... FROM STDIN` loads long values, and a row longer than
+  the connection's inline COPY buffers borrows memory for itself from the
+  memory budget for the length of the COPY (53200 only when the budget cannot
+  cover it). String, JSON and XML functions (`concat`, `format`, `encode`,
+  `to_json`, `jsonb_build_object`, `jsonb_set`, `json_agg`, `xmlelement` and
+  more) build results of any length. An index entry over 2704 bytes now gives PostgreSQL's
   `index row size N exceeds btree version 4 maximum 2704` instead of a
   misleading "out of index entries".
 - Fact summaries moved out of the executable into runtime memory. The hosted
