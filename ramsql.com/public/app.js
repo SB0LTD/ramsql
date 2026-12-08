@@ -27,35 +27,39 @@
   });
   document.querySelectorAll('[data-count]').forEach(function (n) { cio.observe(n); });
 
-  /* benchmark data: all "measured" values come from the retained reports in /benchmarks */
+  /* benchmark data: every value is copied from the dbMeter CI run in its `href` (queries/s, medians of three 60 s trials) */
   var fmt = function (n) { return n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(n < 10 ? 1 : 0); };
   var DATA = {
-    irdb: {
+    cacheproof: {
       scale: 'log',
-      note: 'Source: production-20261026 report. Native single-worker SQL API calls, shuffled 1,000,000-row fixture, median of 10 trials per engine, IRDB 1.10.821. Bars use a logarithmic scale. Sort and grouped workloads show the narrowest leads.',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/47993573496',
+      note: 'RamSQL 0.4.9, 14 BI query templates at random, fresh parameters and an independently verified answer for every execution. IRDB with its subquery cache on, PostgreSQL 18.3, same runner. Logarithmic bars.',
       rows: [
-        ['Uniform key lookup', [['RamSQL', 1425601.8, 'us'], ['IRDB', 2920.3, 'them']], '488\u00d7'],
-        ['Range page', [['RamSQL', 166535.4, 'us'], ['IRDB', 93.2, 'them']], '1,786\u00d7'],
-        ['Mixed 50/50 read-write', [['RamSQL', 1412210.8, 'us'], ['IRDB', 148.5, 'them']], '9,509\u00d7'],
-        ['Filtered SUM', [['RamSQL', 5830.4, 'us'], ['IRDB', 1167.4, 'them']], '4.99\u00d7'],
-        ['Grouped aggregate', [['RamSQL', 1251.4, 'us'], ['IRDB', 628.0, 'them']], '1.99\u00d7'],
-        ['Top-k sort', [['RamSQL', 50.7, 'us'], ['IRDB', 18.4, 'them']], '2.76\u00d7']
+        ['Mix, 1M rows, 1 client', [['RamSQL', 655.8, 'us'], ['IRDB', 203.1, 'them'], ['PostgreSQL', 12.1, 'them']], '3.23\u00d7'],
+        ['Mix, 1M rows, 8 clients', [['RamSQL', 1293.5, 'us'], ['IRDB', 309.1, 'them'], ['PostgreSQL', 18.5, 'them']], '4.18\u00d7'],
+        ['48 clients on 4 vCPUs', [['RamSQL', 1291.9, 'us'], ['IRDB', 326.0, 'them'], ['PostgreSQL', 43.8, 'them']], '3.96\u00d7'],
+        ['Skewed data, 8 clients', [['RamSQL', 1272.8, 'us'], ['IRDB', 283.9, 'them'], ['PostgreSQL', 16.6, 'them']], '4.48\u00d7'],
+        ['4M rows, 8 clients', [['RamSQL', 238.1, 'us'], ['IRDB', 97.7, 'them'], ['PostgreSQL', 5.6, 'them']], '2.44\u00d7']
       ]
     },
-    pg: {
-      scale: 'lin',
-      note: 'Source: dbMeter reviewer suite, repeated native trials. 100,000 rows, 8 clients, stock PostgreSQL JDBC 42.7.4, PostgreSQL 18.3, IRDB 1.10.821, medians of three trials, zero errors. Primary-key lookups are close to PostgreSQL; the lead is modest and varies between trials.',
+    bi: {
+      scale: 'log',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/47901464317',
+      note: 'RamSQL 0.4.8 on the reviewers\u2019 original BI queries, 8 clients, every result checked, no application read cache. IRDB with its result cache enabled. Logarithmic bars.',
       rows: [
-        ['Filtered scan', [['RamSQL', 37611, 'us'], ['PostgreSQL 18.3', 2313, 'them'], ['IRDB', 6729, 'them']], '16\u00d7 PG'],
-        ['Top-N sort', [['RamSQL', 2931, 'us'], ['PostgreSQL 18.3', 1090, 'them'], ['IRDB', 998, 'them']], '2.7\u00d7 PG'],
-        ['Primary-key lookup', [['RamSQL', 162494, 'us'], ['PostgreSQL 18.3', 144244, 'them'], ['IRDB', 6887, 'them']], '1.13\u00d7 PG']
+        ['Full 19-query BI mix', [['RamSQL', 2485.04, 'us'], ['IRDB', 86.44, 'them'], ['PostgreSQL', 3.25, 'them']], '28.7\u00d7'],
+        ['Sales mix, 1M rows', [['RamSQL', 6141.6, 'us'], ['IRDB', 434.89, 'them'], ['PostgreSQL', 7.36, 'them']], '14.1\u00d7'],
+        ['Sales mix, 5M rows', [['RamSQL', 691.85, 'us'], ['IRDB', 85.3, 'them'], ['PostgreSQL', 1.51, 'them']], '8.1\u00d7']
       ]
     },
-    target: {
+    scale: {
       scale: 'log',
-      note: 'Hatched bars are roadmap TARGETS, not results. Solid bars are measured. Source: dbMeter million-row sales subset, 8 clients, single trial. We publish this gap because it is the next thing we are closing.',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/47901464317',
+      note: 'RamSQL 0.4.8, size-scaling cases at 1,000,000 rows, 8 clients over JDBC, every result checked. Logarithmic bars.',
       rows: [
-        ['Million-row analytic mix, 8 clients (queries/s)', [['PostgreSQL 18.3', 27.1, 'them'], ['RamSQL today', 43.6, 'us'], ['IRDB', 1053.6, 'them'], ['RamSQL target', 1053.6, 'tgt']], 'target: match or beat IRDB']
+        ['Primary-key lookup', [['RamSQL', 880195.02, 'us'], ['PostgreSQL', 169228.55, 'them'], ['IRDB', 1450.55, 'them']], '5.2\u00d7'],
+        ['Filtered scan', [['RamSQL', 4101.34, 'us'], ['IRDB', 695.79, 'them'], ['PostgreSQL', 72.23, 'them']], '5.9\u00d7'],
+        ['Top-N sort', [['RamSQL', 4706.78, 'us'], ['IRDB', 37.87, 'them'], ['PostgreSQL', 32.9, 'them']], '124\u00d7']
       ]
     }
   };
@@ -73,7 +77,10 @@
       html += '</div>';
     });
     chart.innerHTML = html;
-    noteEl.textContent = d.note;
+    noteEl.textContent = d.note + ' ';
+    var src = document.createElement('a');
+    src.href = d.href; src.textContent = 'CI evidence ↗';
+    noteEl.appendChild(src);
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
         chart.querySelectorAll('.fill').forEach(function (f, i) {
@@ -85,7 +92,7 @@
   }
   var started = false;
   new IntersectionObserver(function (es, o) {
-    if (es[0].isIntersecting && !started) { started = true; render('irdb'); o.disconnect(); }
+    if (es[0].isIntersecting && !started) { started = true; render('cacheproof'); o.disconnect(); }
   }, { threshold: 0.25 }).observe(chart);
   document.querySelectorAll('.tab').forEach(function (t) {
     t.addEventListener('click', function () {
@@ -99,12 +106,9 @@
   /* terminal typing */
   var out = document.getElementById('term-out');
   var script = [
-    ['<span class="m">$</span> psql -h 127.0.0.1 -p 5432 ramsql\n', 0],
-    ['<span class="t">ramsql=&gt;</span> <span class="k">SELECT</span> region, <span class="k">SUM</span>(amount)\n        <span class="k">FROM</span> sales <span class="k">WHERE</span> year = <span class="s">2026</span>\n        <span class="k">GROUP BY</span> region;\n', 1],
-    ['<span class="m"> region | sum\n--------+-----------\n EMEA   | 48210930\n APAC   | 51877204\n AMER   | 63390118\n(3 rows)</span>\n\n', 0],
-    ['<span class="t">ramsql=&gt;</span> <span class="k">SELECT</span> * <span class="k">FROM</span> accounts <span class="k">WHERE</span> id = <span class="s">731042</span>;\n', 1],
-    ['<span class="m"> id     | owner  | balance\n--------+--------+---------\n 731042 | acme   | 1204.50\n(1 row)</span>\n\n', 0],
-    ['<span class="t">ramsql=&gt;</span> <span class="caret"></span>', 0]
+    ['<span class="m">$</span> ramsql --machine-capacity --memory-budget 8589934592 \\\n    --os-headroom 1073741824 --table-rows 1000000,131072,... \\\n    --work-rows 262144 --max-clients 56 --workers 4\n', 1],
+    ['<span class="m">{ ...excerpt</span>\n  <span class="k">"available_physical"</span>: <span class="s">15559868416</span>,\n  <span class="k">"process_budget_bytes"</span>: <span class="s">8589934592</span>,\n  <span class="k">"backing_bytes"</span>: <span class="s">5752162320</span>,\n  <span class="k">"query_workspace_bytes"</span>: <span class="s">1019215872</span>,\n  <span class="k">"client_metadata_bytes"</span>: <span class="s">77701120</span>,\n  <span class="k">"startup_region_bytes"</span>: <span class="s">6885781504</span>,\n  <span class="k">"startup_fits"</span>: <span class="t">true</span>,\n  <span class="k">"pressure"</span>: <span class="t">false</span>,\n  <span class="k">"read_workers"</span>: <span class="s">4</span>\n<span class="m">}</span>\n\n', 0],
+    ['<span class="m"># 6.9 GB charged at startup, inside an 8 GiB grant it never exceeds.</span>\n<span class="m">$</span> <span class="caret"></span>', 0]
   ];
   function type() {
     var i = 0, html = '';
