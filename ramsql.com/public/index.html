@@ -19,19 +19,19 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://ramsql.com/">
 <meta property="og:title" content="RamSQL | SQL at the speed of memory">
-<meta property="og:description" content="In-memory SQL in allocator-free Sig: 4.18x IRDB and 70x PostgreSQL on the 8-client BI mix, a fresh, verified answer for every execution, measured in public CI.">
-<meta property="og:image" content="https://ramsql.com/og-image.jpg">
-<meta property="og:image:secure_url" content="https://ramsql.com/og-image.jpg">
+<meta property="og:description" content="In-memory SQL with zero heap allocators, written in Sig: the memory plan is fixed before the first row. 4.18x IRDB and 70x PostgreSQL with a fresh, verified answer every execution, measured in public CI.">
+<meta property="og:image" content="https://ramsql.com/og-image.jpg?v=0.4.9">
+<meta property="og:image:secure_url" content="https://ramsql.com/og-image.jpg?v=0.4.9">
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="RamSQL logo with the headline: SQL at the speed of memory">
+<meta property="og:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, 4.18x IRDB cache-proof, 28.7x IRDB result cache">
 
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="RamSQL | SQL at the speed of memory">
-<meta name="twitter:description" content="In-memory SQL in allocator-free Sig: 4.18x IRDB and 70x PostgreSQL on the 8-client BI mix, a fresh, verified answer for every execution, measured in public CI.">
-<meta name="twitter:image" content="https://ramsql.com/og-image.jpg">
-<meta name="twitter:image:alt" content="RamSQL logo with the headline: SQL at the speed of memory">
+<meta name="twitter:description" content="In-memory SQL with zero heap allocators, written in Sig: the memory plan is fixed before the first row. 4.18x IRDB and 70x PostgreSQL with a fresh, verified answer every execution, measured in public CI.">
+<meta name="twitter:image" content="https://ramsql.com/og-image.jpg?v=0.4.9">
+<meta name="twitter:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, 4.18x IRDB cache-proof, 28.7x IRDB result cache">
 
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
@@ -44,7 +44,7 @@
 {"@context":"https://schema.org","@graph":[
 {"@type":"Organization","@id":"https://ramsql.com/#org","name":"SB0 LTD","url":"https://ramsql.com/","logo":"https://ramsql.com/android-chrome-512x512.png","email":"licensing@ramsql.com"},
 {"@type":"WebSite","@id":"https://ramsql.com/#site","url":"https://ramsql.com/","name":"RamSQL","publisher":{"@id":"https://ramsql.com/#org"},"inLanguage":"en"},
-{"@type":"SoftwareApplication","name":"RamSQL","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, Linux, macOS","description":"In-memory SQL server written in Sig with PostgreSQL wire protocol compatibility, MVCC snapshot isolation and durable write-ahead logging.","url":"https://ramsql.com/","image":"https://ramsql.com/og-image.jpg","publisher":{"@id":"https://ramsql.com/#org"},"softwareVersion":"0.4.9","offers":{"@type":"Offer","price":"0","priceCurrency":"USD","description":"Free for personal and research use. Commercial use requires a license from SB0 LTD."}}
+{"@type":"SoftwareApplication","name":"RamSQL","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, Linux, macOS","description":"In-memory SQL server written in Sig with PostgreSQL wire protocol compatibility, MVCC snapshot isolation and durable write-ahead logging.","url":"https://ramsql.com/","image":"https://ramsql.com/og-image.jpg?v=0.4.9","publisher":{"@id":"https://ramsql.com/#org"},"softwareVersion":"0.4.9","offers":{"@type":"Offer","price":"0","priceCurrency":"USD","description":"Free for personal and research use. Commercial use requires a license from SB0 LTD."}}
 ]}
 </script><link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -58,9 +58,8 @@
 <header class="nav" id="nav">
   <a class="brand" href="#top"><img src="/img/chip.png" alt="RamSQL" width="44" height="22"><span>RamSQL</span></a>
   <nav>
+    <a href="#capacity">Zero allocators</a>
     <a href="#performance">Performance</a>
-    <a href="#efficiency">Why it's faster</a>
-    <a href="#capacity">Capacity</a>
     <a href="/benchmarks">Benchmarks</a>
     <a href="#license">Licensing</a>
     <a class="btn btn-sm" href="mailto:licensing@ramsql.com">Contact</a>
@@ -72,75 +71,35 @@
   <div class="hero-inner">
     <p class="eyebrow reveal"><span class="dot"></span> RamSQL 0.4.9 &middot; Pure Sig &middot; Zero allocators</p>
     <h1 class="reveal d1">SQL at the speed<br>of <span class="grad">memory.</span></h1>
-    <p class="lede reveal d2">An in-memory SQL server written entirely in allocator-free Sig. It speaks the PostgreSQL wire protocol, and every number on this page links to the public CI run that measured it.</p>
+    <p class="lede reveal d2">An in-memory SQL server with no heap allocator. Its footprint is planned before the first row, so it never pauses, fragments or outgrows the memory you grant. PostgreSQL wire protocol.</p>
     <div class="cta reveal d3">
-      <a class="btn btn-primary" href="#performance">See the evidence</a>
-      <a class="btn btn-ghost" href="/benchmarks">All benchmark results</a>
+      <a class="btn btn-primary" href="#capacity">How it works</a>
+      <a class="btn btn-ghost" href="/benchmarks">Benchmarks</a>
     </div>
     <div class="hero-stats reveal d4">
-      <div><b data-count="4.18" data-dec="2" data-suffix="&times;">0</b><span>vs IRDB, with a fresh, verified answer for every execution. BI mix, 8 clients. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/47993573496">CI&nbsp;&#8599;</a></span></div>
-      <div><b data-count="28.7" data-dec="1" data-suffix="&times;">0</b><span>vs IRDB with its result cache, on the full 19-query BI mix. 8 clients. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/47901464317">CI&nbsp;&#8599;</a></span></div>
-      <div><b data-count="880" data-suffix="K">0</b><span>primary-key reads/s at 1M rows, 8 clients: 5.2&times; PostgreSQL 18.3. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/47901464317">CI&nbsp;&#8599;</a></span></div>
+      <div><b>0</b><span>heap allocators, garbage collectors or C libraries in the runtime. <a class="ref" href="https://github.com/SB0LTD/ramsql/blob/main/CAPACITY.md">How&nbsp;&#8599;</a></span></div>
+      <div><b data-count="4.18" data-dec="2" data-suffix="&times;">0</b><span>vs IRDB, a fresh, verified answer every execution. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/47993573496">CI&nbsp;&#8599;</a></span></div>
+      <div><b data-count="28.7" data-dec="1" data-suffix="&times;">0</b><span>vs IRDB with its result cache, 19-query BI mix. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/47901464317">CI&nbsp;&#8599;</a></span></div>
     </div>
   </div>
   <div class="hero-visual reveal d2">
     <div class="glow"></div>
     <img class="shield" src="/img/shield.jpg" alt="RamSQL by SB0 shield emblem" width="520" height="520">
   </div>
-  <a class="scroll" href="#performance" aria-label="Scroll"><i></i></a>
-</section>
-
-<section class="logos reveal">
-  <p>Measured on the same GitHub Actions runner against</p>
-  <div class="vs"><span>PostgreSQL 18.3</span><span>IRDB 1.10.821, subquery cache on</span><span>IRDB 1.10.821, result cache on</span></div>
-</section>
-
-<section id="performance" class="section">
-  <div class="head reveal">
-    <p class="eyebrow">Performance</p>
-    <h2>Faster where it counts. Checkable everywhere.</h2>
-    <p class="sub">Queries per second, median of three 60-second trials per engine, every answer verified. A single wrong answer voids the run.</p>
-  </div>
-
-  <div class="tabs reveal" role="tablist">
-    <button class="tab active" data-tab="cacheproof" role="tab">Cache-proof BI &middot; 0.4.9</button>
-    <button class="tab" data-tab="bi" role="tab">Reviewer BI queries &middot; 0.4.8</button>
-    <button class="tab" data-tab="scale" role="tab">1M-row point &amp; scan &middot; 0.4.8</button>
-  </div>
-
-  <div class="panel reveal" id="chart"></div>
-  <p class="foot reveal" id="chart-note"></p>
-  <p class="foot reveal"><a href="/benchmarks">Every suite, client count and template &rarr;</a></p>
-  <table class="sr"><caption>Cache-proof BI mix, queries per second, RamSQL 0.4.9 vs IRDB 1.10.821 and PostgreSQL 18.3 (dbMeter run 47993573496)</caption><tr><th>Suite</th><th>RamSQL</th><th>IRDB</th><th>PostgreSQL</th></tr><tr><td>Mix, 1 client</td><td>655.8</td><td>203.1</td><td>12.1</td></tr><tr><td>Mix, 8 clients</td><td>1,293.5</td><td>309.1</td><td>18.5</td></tr><tr><td>4M rows, 8 clients</td><td>238.1</td><td>97.7</td><td>5.6</td></tr><tr><td>48 clients</td><td>1,291.9</td><td>326.0</td><td>43.8</td></tr><tr><td>Skewed data, 8 clients</td><td>1,272.8</td><td>283.9</td><td>16.6</td></tr></table>
-</section>
-
-<section id="efficiency" class="section band">
-  <div class="head reveal">
-    <p class="eyebrow">Why it's faster</p>
-    <h2>Efficient by construction.</h2>
-    <p class="sub">General-purpose databases pay at run time for decisions they cannot make in advance: allocating, paging, re-reading rows. RamSQL makes those decisions before the first query.</p>
-  </div>
-  <div class="grid">
-    <div class="feat reveal"><div class="ic">&#8709;</div><h3>Zero heap, zero GC</h3><p>No malloc, no free, no garbage collector on any path. Storage, workspaces and client buffers are laid out once: nothing fragments and nothing pauses.</p></div>
-    <div class="feat reveal d1"><div class="ic">&#9638;</div><h3>Columns where scans need them</h3><p>Committed rows keep a compact column projection with zone maps. Filters and folds read only the columns they use and skip blocks that cannot match.</p></div>
-    <div class="feat reveal d2"><div class="ic">&#10038;</div><h3>One scan per star query</h3><p>A fact table joined to filtered dimensions groups in one parallel fact scan, with dimension maps and key-range pushdown in place of row-by-row joins.</p></div>
-    <div class="feat reveal d3"><div class="ic">&#931;</div><h3>Exact totals, kept current</h3><p>Writers maintain exact per-group summaries on commit, so eligible aggregates read totals instead of rows, at the snapshot each statement sees.</p></div>
-    <div class="feat reveal d4"><div class="ic">&#8644;</div><h3>Every core, on budget</h3><p>Large reads split across idle helper workers under a fixed CPU budget. A saturated server keeps each scan on its own worker instead of thrashing.</p></div>
-    <div class="feat reveal d5"><div class="ic">&#8734;</div><h3>Snapshots, not locks</h3><p>MVCC snapshots give every reader a consistent view without row locks, and a read gate keeps memory from being reclaimed under a running query.</p></div>
-  </div>
+  <a class="scroll" href="#capacity" aria-label="Scroll"><i></i></a>
 </section>
 
 <section id="capacity" class="section">
   <div class="head reveal">
-    <p class="eyebrow">Capacity planning &middot; Sig</p>
-    <h2>Know your footprint before the first row.</h2>
-    <p class="sub">RamSQL is written in Sig, a systems language with no hidden allocation: every buffer has a declared size. So the server can state exactly what a configuration needs before it touches memory, and it never grows past what you granted.</p>
+    <p class="eyebrow">Allocator-free &middot; Capacity planning</p>
+    <h2>Know your footprint <span class="grad">before the first row.</span></h2>
+    <p class="sub">Written in Sig, where every buffer has a declared size. RamSQL computes its exact memory plan before it starts, then never asks the OS for more.</p>
   </div>
   <div class="split">
     <ol class="steps reveal">
-      <li><b>Measure the machine.</b> <code>--machine-capacity</code> reads physical memory, cgroup&nbsp;v2 and Windows job limits and CPU affinity, then proposes storage and execution shares inside your budget and headroom.</li>
-      <li><b>Size the workload.</b> <code>--table-rows</code>, <code>--work-rows</code>, <code>--result-rows</code> and <code>--max-clients</code> set each budget at launch. <code>--capabilities</code> prints the exact backing bytes without allocating anything.</li>
-      <li><b>Run inside the budget.</b> One byte ledger charges storage, workspaces, workers and client buffers. A client that would not fit gets SQLSTATE <code>53200</code> before any memory is overcommitted.</li>
+      <li><b>Measure.</b> <code>--machine-capacity</code> reads RAM, cgroup and job limits and CPU affinity, and proposes a plan inside your budget.</li>
+      <li><b>Size.</b> <code>--table-rows</code>, <code>--work-rows</code> and <code>--max-clients</code> fix every region at launch.</li>
+      <li><b>Run.</b> One byte ledger admits every client. One that would not fit gets SQLSTATE <code>53200</code>: no OOM kill, no swap storm.</li>
       <li class="refs"><a href="https://github.com/SB0LTD/ramsql/blob/main/CAPACITY.md">Capacity guide &#8599;</a> <a href="https://github.com/SB0LTD/ramsql#inspect-capacity-before-loading">Inspect capacity &#8599;</a></li>
     </ol>
     <div class="term reveal" id="term" aria-label="Capacity report from RamSQL 0.4.9">
@@ -148,39 +107,44 @@
       <pre id="term-out"></pre>
     </div>
   </div>
+  <div class="pills reveal">
+    <span>No GC pauses</span><span>No fragmentation</span><span>No surprise growth</span><span>Predictable p99</span>
+  </div>
 </section>
 
-<section id="honesty" class="section band">
+<section id="performance" class="section band">
   <div class="head reveal">
-    <p class="eyebrow">Evidence</p>
-    <h2>Every number is reproducible.</h2>
-    <p class="sub">dbMeter, the reviewers' harness, runs every engine on the same GitHub Actions runner. Raw reports, binary hashes and frozen inputs stay public.</p>
+    <p class="eyebrow">Performance</p>
+    <h2>Measured in public. Every answer checked.</h2>
+    <p class="sub">Queries/s, median of three 60 s trials, same GitHub runner as PostgreSQL 18.3 and IRDB 1.10.821. One wrong answer voids the run.</p>
   </div>
-  <div class="cards">
-    <article class="card reveal"><h3>A wrong answer scores zero</h3><p>Every execution is checked against an independently computed result. One wrong answer from RamSQL voids the whole run.</p></article>
-    <article class="card reveal d1"><h3>No cache can help</h3><p>Cache-proof suites draw fresh parameters for every execution, from pools never reused against the same server process.</p></article>
-    <article class="card reveal d2"><h3>The strongest reference</h3><p>IRDB runs as its reviewers configured it. Every ratio is against the faster of IRDB and PostgreSQL 18.3.</p></article>
-    <article class="card card-warn reveal d3"><h3>Where we are still climbing</h3><p>Concurrent durable writes: beside eight readers, PostgreSQL completed 3,838 updates/s to RamSQL's 74. It is next on our list.</p></article>
+
+  <div class="tabs reveal" role="tablist">
+    <button class="tab active" data-tab="cacheproof" role="tab">Cache-proof BI &middot; 0.4.9</button>
+    <button class="tab" data-tab="bi" role="tab">Reviewer BI &middot; 0.4.8</button>
+    <button class="tab" data-tab="scale" role="tab">Point &amp; scan &middot; 0.4.8</button>
   </div>
-  <p class="foot reveal"><a href="/benchmarks">Cache-proof results</a> &middot; <a href="https://github.com/benor1470/dbMeter/actions">Qualification runs</a> &middot; <a href="https://github.com/SB0LTD/ramsql/tree/main/benchmarks">Reports and raw data</a></p>
+
+  <div class="panel reveal" id="chart"></div>
+  <p class="foot reveal" id="chart-note"></p>
+  <table class="sr"><caption>Cache-proof BI mix, queries per second, RamSQL 0.4.9 vs IRDB 1.10.821 and PostgreSQL 18.3 (dbMeter run 47993573496)</caption><tr><th>Suite</th><th>RamSQL</th><th>IRDB</th><th>PostgreSQL</th></tr><tr><td>Mix, 1 client</td><td>655.8</td><td>203.1</td><td>12.1</td></tr><tr><td>Mix, 8 clients</td><td>1,293.5</td><td>309.1</td><td>18.5</td></tr><tr><td>4M rows, 8 clients</td><td>238.1</td><td>97.7</td><td>5.6</td></tr><tr><td>48 clients</td><td>1,291.9</td><td>326.0</td><td>43.8</td></tr><tr><td>Skewed data, 8 clients</td><td>1,272.8</td><td>283.9</td><td>16.6</td></tr></table>
 </section>
 
-<section id="engine" class="section">
+<section id="efficiency" class="section">
   <div class="head reveal">
-    <p class="eyebrow">Engine</p>
-    <h2>A database with nothing to waste.</h2>
+    <p class="eyebrow">Why it's faster</p>
+    <h2>Decided before the first query.</h2>
   </div>
   <div class="grid">
-    <div class="feat reveal"><div class="ic">&#9889;</div><h3>Pure Sig</h3><p>The whole runtime is Sig. No C libraries, no SQLite, no language runtime to load.</p></div>
-    <div class="feat reveal d1"><div class="ic">&#128274;</div><h3>Durable by design</h3><p>Flush-before-publication WAL, exclusive writer locking and fail-closed recovery.</p></div>
-    <div class="feat reveal d2"><div class="ic">&#128273;</div><h3>SCRAM auth</h3><p>PostgreSQL SCRAM credentials are required by default on the server.</p></div>
-    <div class="feat reveal d3"><div class="ic">&#9878;</div><h3>Atomic statements</h3><p>Statement atomicity and resource ownership on every error path.</p></div>
-    <div class="feat reveal d4"><div class="ic">&#128230;</div><h3>Bounded memory</h3><p>Explicit capacity profiles. Inspect capacity before loading, no surprise growth.</p></div>
-    <div class="feat reveal d5"><div class="ic">&#128260;</div><h3>Offline backup</h3><p>Validated backups that never overwrite a destination.</p></div>
+    <div class="feat reveal"><div class="ic">&#9638;</div><h3>Columns with zone maps</h3><p>Scans read only the columns they use and skip blocks that cannot match.</p></div>
+    <div class="feat reveal d1"><div class="ic">&#10038;</div><h3>One scan per star query</h3><p>Fact and filtered dimensions group in one parallel pass, not row-by-row joins.</p></div>
+    <div class="feat reveal d2"><div class="ic">&#931;</div><h3>Exact totals, kept current</h3><p>Commits update per-group summaries, so aggregates read totals, not rows.</p></div>
   </div>
+  <p class="foot reveal">Also: MVCC snapshots, durable WAL, SCRAM auth, atomic statements, validated backups.
+    Still climbing: concurrent durable writes (74 vs PostgreSQL's 3,838 updates/s, <a href="https://github.com/benor1470/dbMeter/actions/runs/47993573496">CI&nbsp;&#8599;</a>).</p>
 </section>
 
-<section id="license" class="section">
+<section id="license" class="section band">
   <div class="head reveal">
     <p class="eyebrow">Licensing</p>
     <h2>Free to learn on. Licensed to ship.</h2>

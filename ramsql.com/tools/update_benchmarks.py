@@ -5,7 +5,9 @@ Without a commit, walks the branch back to the newest run whose suites are all
 valid evidence and were all measured in that same run (no reference results
 reused from another VM), so a broken or mixed run never replaces a good one.
 Copies cacheproof/latest/<suite>.json at that commit and writes data/index.json
-with the run, the results commit and the update time. Then deploy with
+with the run, the results commit and the update time. Then redraw the
+social cards (tools/: `PW_CHANNEL=msedge node build-assets.mjs og`, which also
+rewrites the /benchmarks preview meta tags) and deploy with
 `firebase deploy --only hosting`.
 """
 import json
