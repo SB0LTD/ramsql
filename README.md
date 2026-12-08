@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SB0LTD/ramsql/releases"><img alt="Latest prerelease" src="https://img.shields.io/github/v/release/SB0LTD/ramsql?include_prereleases&label=release&color=7b5cff&style=flat-square"></a>
+  <a href="https://github.com/SB0LTD/ramsql/releases"><img alt="Release 0.4.9 prerelease" src="https://img.shields.io/badge/release-0.4.9%20prerelease-7b5cff?style=flat-square"></a>
   <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof: 4.18x IRDB" src="https://img.shields.io/badge/cache--proof-4.18%C3%97%20IRDB-3dffa8?style=flat-square"></a>
   <img alt="Heap allocators: 0" src="https://img.shields.io/badge/heap%20allocators-0-38e8ff?style=flat-square">
   <img alt="Written in Sig" src="https://img.shields.io/badge/written%20in-Sig-ff4ecd?style=flat-square">
@@ -11,9 +11,12 @@
 </p>
 
 <p align="center">
-
-**[Website](https://ramsql.com)** · **[Benchmarks](https://ramsql.com/benchmarks)** · **[User guide](docs/GUIDE.md)** · **[Capacity](CAPACITY.md)** · **[SQL reference](SQL_REFERENCE.md)** · **[Changelog](CHANGELOG.md)**
-
+  <a href="https://ramsql.com"><b>Website</b></a> &middot;
+  <a href="https://ramsql.com/benchmarks"><b>Benchmarks</b></a> &middot;
+  <a href="https://github.com/SB0LTD/ramsql/blob/main/docs/GUIDE.md"><b>User guide</b></a> &middot;
+  <a href="https://github.com/SB0LTD/ramsql/blob/main/CAPACITY.md"><b>Capacity</b></a> &middot;
+  <a href="https://github.com/SB0LTD/ramsql/blob/main/SQL_REFERENCE.md"><b>SQL reference</b></a> &middot;
+  <a href="https://github.com/SB0LTD/ramsql/blob/main/CHANGELOG.md"><b>Changelog</b></a>
 </p>
 
 **RamSQL is an in-memory SQL server written entirely in Sig, with no heap allocator,
