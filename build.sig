@@ -79,6 +79,8 @@ const sql_options = [_]SqlOption{
     .{ .name = "numeric-digits", .field = "numeric_digits", .help = "NUMERIC significant digits (1..76)", .default = 64, .min = 1, .max = 76 },
     .{ .name = "jsonpath-nodes", .field = "jsonpath_nodes", .help = "Nodes of one parsed jsonpath", .default = 512, .min = 16, .max = 65534 },
     .{ .name = "jsonpath-items", .field = "jsonpath_items", .help = "Items one jsonpath evaluation holds at once", .default = 512, .min = 16, .max = 65535 },
+    .{ .name = "workspace-row-cells", .field = "workspace_row_cells", .help = "Cells per row that --work-rows counts (0: -Dcolumns); rows take their own width, wider ones take proportionally more", .default = 32, .min = 0, .max = 255 },
+    .{ .name = "rollup-columns", .field = "rollup_columns", .help = "GROUP BY synopses per table: its first N key columns (memory per table: N x summary-groups x its columns)", .default = 16, .min = 1, .max = 255 },
     .{ .name = "pool-reserve-divisor", .field = "pool_reserve_divisor", .help = "Fair share of row locks, advisory locks and cursors: 1/N kept for other sessions (0 disables)", .default = 4, .min = 0, .max = 64 },
 };
 

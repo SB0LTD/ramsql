@@ -235,6 +235,8 @@ const config: sql.Config = storageConfig(.{
     .jsonpath_nodes = profile.jsonpath_nodes,
     .jsonpath_items = profile.jsonpath_items,
     .pool_reserve_divisor = profile.pool_reserve_divisor,
+    .workspace_row_cells = profile.workspace_row_cells,
+    .rollup_columns = profile.rollup_columns,
 });
 comptime {
     if (profile.sequences < profile.tables) @compileError("-Dsequences must be at least -Dtables (SERIAL / IDENTITY per table)");
@@ -1812,10 +1814,19 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
 
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
-var memory_slots:[capacity*3+max_reactors*3+4+row_arena_capacity+capacity]resource_budget.Slot=undefined;
+var memory_slots:[capacity*4+max_reactors*3+4+row_arena_capacity+capacity]resource_budget.Slot=undefined;
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
+/// Reactor stack (main.sig hands it to ZPM worker_thread). ZPM's default
+/// (4 MiB optimized, 16 MiB Debug) fits 48 projected cells of 128 text bytes;
+/// SQL frames hold whole rows and per-column arrays, so a wider or longer row
+/// shape scales it by whichever grows more. 255 columns need it: a reactor
+/// overflowed 4 MiB on its first statement. A reservation, committed as touched.
+pub const worker_stack_bytes: usize = threads.default_stack_bytes * @max(
+    @max(1, (config.projection_columns + 47) / 48),
+    @max(1, (config.projection_columns * (config.text_bytes + 16) + 6911) / 6912),
+);
 // Each reactor: its native stack (ZPM worker_thread.stack_bytes, 16 MiB in
 // Debug and 4 MiB optimized) plus the 1 MiB margin the former fixed 5 MiB
 // grant carried above the 4 MiB stack.
@@ -3197,7 +3208,7 @@ fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StorageP
         .{ if (options.typed_bank_memory_profile) "true" else "false", plan.refs, plan.refs * @sizeOf(u32), read_payload, options.max_prepared_transactions, Store.prepared_capacity - 1, if (options.database_cluster) "true" else "false", cluster_capacity, if (profile.compact_version_stamps) "true" else "false", @sizeOf(Raw.StorageVersion), @as(u8, if (options.packed_hash_load_75) 75 else 50) }));
     for (plan.budgets, 0..) |budget, index| {
         if (index != 0) try out.writeStreamingAll(.{}, ",");
-        const scan = config.compact_integral_scans and config.columns <= 64 and !budget.omit_compact_scan;
+        const scan = config.compact_integral_scans and !budget.omit_compact_scan;
         try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
             "{{\"rows\":{d},\"versions\":{d},\"integral_row_words\":{d},\"committed_scan_projection\":{s},\"secondary_hashes\":{d}}}",
             .{ budget.rows, budget.versions, budget.integral_row_words, if (scan) "true" else "false", budget.secondary_hashes orelse config.external_indexes }));
@@ -3269,7 +3280,7 @@ pub fn describe(requested: Options) !void {
     var buffer: [4096]u8 = undefined;
     const message = try sig.fmt.bufPrint(&buffer,
         "{{\"schema\":1,\"version\":\"{s}\",\"release_stage\":\"beta\",\"production_ready\":false,\"default_protocol\":\"postgres\",\"bind\":\"127.0.0.1\",\"tls\":{s},\"roles\":false,\"isolation\":\"read_committed\",\"workers\":{d},\"sql_execution_workers\":{d},\"exclusive_sql_workers\":1,\"parallel_simple_reads\":{s},\"native_workers_available\":{s},\"libc_linked\":{s},\"cpu_model\":\"{s}\",\"build_mode\":\"{s}\",\"rows_per_table\":{d},\"versions_per_table\":{d},\"tables\":{d},\"columns\":{d},\"projection_columns\":{d},\"result_rows\":{d},\"work_rows\":{d},\"text_bytes\":{d},\"name_bytes\":{d},\"clients\":{d},\"compiled_clients\":{d},\"transaction_bytes\":{d},\"tx_writes\":{d},\"row_locks\":{d},\"predicates\":{d},\"expr_nodes\":{d},\"expr_depth\":{d},\"relations\":{d},\"subqueries\":{d},\"ctes\":{d},\"savepoints\":{d},\"sequences\":{d},\"numeric_digits\":{d},\"json_depth\":{d},\"copy_line_bytes\":{d},\"pg_packet_bytes\":{d},\"pg_prepared_sql_bytes\":{d},\"pg_statements\":{d},\"pg_portals\":{d},\"pg_parameters\":{d},\"input_bytes\":{d},\"output_bytes_per_client\":{d},\"backing_bytes\":{d},\"query_workspace_bytes\":{d},\"result_bytes_per_client\":{d},\"client_metadata_bytes\":{d},\"summary_groups\":{d},\"compact_integral_scans\":{s},\"wal_checkpointing\":false,\"mysql_tds_authentication\":false,\"group_commit\":{s},\"admission_bytes_per_client\":{d}}}\n",
-        .{ @import("ramsql").version, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, plan.transaction_bytes, plan.write_entries, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans and config.columns <= 64) "true" else "false",
+        .{ @import("ramsql").version, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, plan.transaction_bytes, plan.write_entries, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans) "true" else "false",
             if (options.workers > 1 and !options.memory and !options.database_cluster) "true" else "false", admission_charge });
     const out = sig.io.File.stdout();
     try out.writeStreamingAll(.{}, message[0..message.len-2]);
@@ -3391,6 +3402,58 @@ fn releaseCopyLines(_: *anyopaque, bytes: []u8) void {
     }
     @panic("released COPY line memory the server never mapped");
 }
+/// Streamed ORDER BY results (ZPM ResultOrderMemory): a statement whose
+/// ordered rows exceed --work-rows collects its matching row slots (4 bytes
+/// each) in pages charged to the memory ledger, sorts them and streams the
+/// rows in result batches; the pages return when the scan ends. A refused
+/// charge leaves the statement on its bounded path (work_rows). One scan
+/// per connection, so one block per client.
+const ResultOrderBlock = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
+var result_order_slots: [capacity]ResultOrderBlock = @splat(.{});
+const result_order_memory: Raw.ResultOrderMemory = .{ .context = @ptrCast(&result_order_slots), .acquire = acquireResultOrder, .release = releaseResultOrder };
+pub var result_order_refusals: u64 = 0;
+
+fn acquireResultOrder(_: ?*anyopaque, count: usize) ?[]u32 {
+    const bytes = std.math.mul(usize, count, @sizeOf(u32)) catch return null;
+    lockMemory();
+    defer unlockMemory();
+    const entry = for (&result_order_slots) |*slot| {
+        if (slot.region == null) break slot;
+    } else {
+        result_order_refusals += 1;
+        return null;
+    };
+    const token = memory_ledger.acquire(bytes) catch {
+        result_order_refusals += 1;
+        return null;
+    };
+    var region = pages.reserve(bytes) catch {
+        memory_ledger.release(token) catch @panic("lost result order grant");
+        result_order_refusals += 1;
+        return null;
+    };
+    const view = region.view(u32, 0, count) catch {
+        region.close();
+        memory_ledger.release(token) catch @panic("lost result order grant");
+        return null;
+    };
+    entry.* = .{ .region = region, .token = token };
+    return view;
+}
+
+fn releaseResultOrder(_: ?*anyopaque, entries: []u32) void {
+    lockMemory();
+    defer unlockMemory();
+    for (&result_order_slots) |*slot| {
+        const region = &(slot.region orelse continue);
+        if (@intFromPtr(region.bytes.ptr) != @intFromPtr(entries.ptr)) continue;
+        region.close();
+        memory_ledger.release(slot.token) catch @panic("lost result order grant");
+        slot.* = .{};
+        return;
+    }
+    @panic("released result order memory the server never mapped");
+}
 pub var row_arena_refusals: u64 = 0;
 
 fn acquireRowArena(_: *anyopaque, words: usize) ?[]u64 {
@@ -3482,7 +3545,7 @@ pub fn gib(bytes: u64) u64 {
 pub const AutoExplicit = struct { rows: bool = false, work_rows: bool = false, max_clients: bool = false };
 /// The smallest workspace --capacity auto aims to give each reader.
 const useful_work_rows: usize = 32768;
-pub const AutoReport = struct { grant: u64, clients: usize, workers: usize, work_rows: usize, rows: usize, charge: u64 };
+pub const AutoReport = struct { grant: u64, clients: usize, workers: usize, work_rows: usize, rows: usize, value_heap: usize = 0, charge: u64 };
 
 /// --capacity auto: size every budget the operator did not set from this
 /// machine's memory plan (memory, cgroup v2 / job limits, CPU affinity). The
@@ -3493,7 +3556,9 @@ pub const AutoReport = struct { grant: u64, clients: usize, workers: usize, work
 ///   2. Execution: the largest --work-rows whose shared and per-worker query
 ///      workspaces fit a quarter of the grant with one reader per usable CPU
 ///      (fewer readers when even 4,096 work rows do not fit).
-///   3. Storage: the largest uniform --rows (versions 2x) that keeps the
+///   3. Values: an eighth of the grant (at least the 64 MiB default) for
+///      the heap of stored values longer than -Dtext-bytes.
+///   4. Storage: the largest uniform --rows (versions 2x) that keeps the
 ///      whole charge within nine tenths of the grant.
 /// Every slot gets the same rows, since the schema is not known at startup;
 /// pass --table-rows to weight slots and auto sizes everything else.
@@ -3534,6 +3599,10 @@ pub fn applyAutoCapacity(options: *Options, explicit: AutoExplicit) !AutoReport 
         workers = chosen_workers;
         options.work_rows = if (chosen_rows == 0) profile.work_rows else chosen_rows;
     }
+    if (options.value_heap_bytes == null and config.text_bytes >= @sizeOf(usize)) {
+        const share: usize = @intCast(@min(target / 8, 1 << 40));
+        options.value_heap_bytes = @max(default_value_heap_bytes, std.mem.alignBackward(usize, share, 1 << 20));
+    }
     if (!explicit.rows) {
         const best = largestFitting(options.*, 0, workers, explicit, .rows, 4096, 0x3fffffff, target);
         options.storage_rows = if (best == 0) profile.rows else best;
@@ -3544,7 +3613,7 @@ pub fn applyAutoCapacity(options: *Options, explicit: AutoExplicit) !AutoReport 
     const plan = try storagePlan(options.*);
     const startup = try storageCharges(options.*, &plan, threadBytes(options.workers));
     return .{ .grant = grant, .clients = options.max_clients, .workers = options.workers, .work_rows = options.work_rows,
-        .rows = plan.max_rows, .charge = try autoPeak(options.*, &plan, startup) };
+        .rows = plan.max_rows, .value_heap = plan.values.heap, .charge = try autoPeak(options.*, &plan, startup) };
 }
 
 fn autoClientCeiling(options: Options) usize {
@@ -3743,6 +3812,7 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
     const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     try database.bindMemoryFor(shared_tables orelse bytes[0..plan.table_bytes], plan.budgets, plan.refs);
     if (plan.typed_rows) database.bindRowArenas(&row_arenas);
+    if (comptime @hasDecl(Raw, "bindResultOrderMemory")) database.bindResultOrderMemory(&result_order_memory);
     if (plan.large_object_layout) |layout| {
         try database.bindLargeObjectPages(try layout.backing(bytes[plan.large_object_start - skip..][0..layout.bytes]));
     }

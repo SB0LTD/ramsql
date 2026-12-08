@@ -3,9 +3,13 @@ const std = @import("std");
 const ram = @import("ramsql");
 const sig = @import("sig");
 const server = @import("server.sig");
+const threads = @import("worker_thread");
 const io = sig.io;
 const fmt = sig.fmt;
 const process = sig.process;
+
+/// ZPM worker_thread reads this: every reactor runs SQL on its own stack.
+pub const worker_stack_bytes: usize = server.worker_stack_bytes;
 
 // All-zero backing (.bss in every build mode; `undefined` would be 0xaa
 // bytes in Debug), given defaults once by initDatabase (ZPM
@@ -369,7 +373,7 @@ fn run(init: std.process.Init.Minimal) !u8 {
         const chosen = try server.applyAutoCapacity(&options, explicit);
         if (mode == .serve) {
             var line: [384]u8 = undefined;
-            io.File.stderr().writeStreamingAll(.{}, try fmt.bufPrint(&line, "ramsql: capacity auto: {d} rows per table, {d} work rows, {d} clients, {d} workers; peak {d}.{d:0>2} of {d}.{d:0>2} GiB granted\n", .{ chosen.rows, chosen.work_rows, chosen.clients, chosen.workers, server.gib(chosen.charge) / 100, server.gib(chosen.charge) % 100, server.gib(chosen.grant) / 100, server.gib(chosen.grant) % 100 })) catch {};
+            io.File.stderr().writeStreamingAll(.{}, try fmt.bufPrint(&line, "ramsql: capacity auto: {d} rows per table, {d} work rows, {d} clients, {d} workers, {d} MiB value heap; peak {d}.{d:0>2} of {d}.{d:0>2} GiB granted\n", .{ chosen.rows, chosen.work_rows, chosen.clients, chosen.workers, chosen.value_heap >> 20,server.gib(chosen.charge) / 100, server.gib(chosen.charge) % 100, server.gib(chosen.grant) / 100, server.gib(chosen.grant) % 100 })) catch {};
         }
     } else if (!work_rows_set) {
         var largest = options.storage_rows;
@@ -397,7 +401,7 @@ fn run(init: std.process.Init.Minimal) !u8 {
         return 0;
     }
     switch (mode) {
-        .help => try write("ramsql beta (controlled testing; not production)\nUsage: ramsql [--serve|--demo|--stdin|--version|--capabilities|--machine-capacity|--help]\nServer: --protocol postgres|mysql|mssql --port N --mysql-port N --mssql-port N\n        --postgres-compat 16|18 (tooling profile; default 18)\n        --max-clients N --workers auto|N (automatic PostgreSQL read workers by default) --idle-ms N --max-query-work N (0: unlimited); default loopback PostgreSQL:5432\n        --reactor-spin-us N (spin-before-sleep bound after socket traffic, default 200, 0: always sleep)\n        --reactor-stats (one JSON line of socket/request counters per reactor when it becomes idle)\n        --no-huge-pages (Linux: keep the store on 4 KiB pages instead of transparent huge pages)\nMachine: --machine-capacity (JSON native resources and byte plan; opens no database/listeners)\n         --capacity auto (size rows, work rows, clients and workers from this machine; explicit options win)\n         --memory-budget BYTES --os-headroom BYTES (also apply to server region admission)\nRead cache: --read-cache-bytes BYTES (opt-in for parallel PostgreSQL autocommit read results)\nInspect: --capabilities (JSON; accepts runtime capacity options; opens no files/listeners)\nCapacity: --rows N --versions N --work-rows N --result-rows N (--work-rows defaults to the largest table's rows)\n          --tx-writes N --bulk-write-sets N --transaction-bytes BYTES (largest transaction; defaults follow --versions)\n          --cursor-rows N (shared cursor rows; defaults to 2 x --result-rows)\n          --fact-summaries N (exact fact-table summaries built on first use; default and ceiling = -Dfact-summaries)\n          --value-heap-bytes BYTES --value-scratch-bytes BYTES --max-value-bytes BYTES (values longer than -Dtext-bytes; a 0 heap keeps them at -Dtext-bytes)\n          --large-object-pages N (opt-in sparse PostgreSQL page capacity)\n          --table-rows n,n,... --table-versions n,n,... (one budget per table slot)\n          --row-storage typed|dense (typed: rows sized by each table's schema, charged at CREATE TABLE; default where available)\n          --table-integral-words n,n,... (experimental build, 0 selects dense storage)\n          --mixed-version-banks (typed rows with mixed scalars, text and binary values)\n          --typed-bank-memory-profile [--query-refs N] (typed slots omit optional scan/hash regions)\n          --packed-hash-load-75 (opt-in for typed-bank row and key hashes)\nPrepared transactions: --max-prepared-transactions N (PostgreSQL durable mode; default 0)\nStorage: --data WAL_PATH (default ramsql.wal; must exist) | --memory\n         --create-data (first start: create a missing WAL; without it a missing WAL fails startup)\n         --database-cluster (durable PostgreSQL, one reactor, four databases)\nBackup: --data EXISTING_WAL --backup-to NEW_PATH (offline)\nCheckpoint: --data EXISTING_WAL --bootstrap-checkpoint --checkpoint-stem STEM --checkpoint-id HEX32\n            --checkpoint-stem STEM --checkpoint-id HEX32 [--checkpoint-every COMMITS]\nAuth: --auth-user USER --auth-verifier-file PATH (PostgreSQL SCRAM verifier)\n      --auth-catalog-role binds USER to an eligible role in an existing durable database\n      --auth-credentials-file PATH authenticates multiple catalog roles in an existing durable database\nTLS: --tls-cert-der PATH --tls-key-raw PATH (authenticated PostgreSQL, auto uses one worker)\nTime zones: --timezone-dir ZONEINFO_DIR (default /usr/share/zoneinfo on Linux/macOS)\n      --insecure-local explicitly enables unauthenticated loopback testing\n--stdin: one SQL statement per line. --demo: run the example and exit.\n"),
+        .help => try write("ramsql beta (controlled testing; not production)\nUsage: ramsql [--serve|--demo|--stdin|--version|--capabilities|--machine-capacity|--help]\nServer: --protocol postgres|mysql|mssql --port N --mysql-port N --mssql-port N\n        --postgres-compat 16|18 (tooling profile; default 18)\n        --max-clients N --workers auto|N (automatic PostgreSQL read workers by default) --idle-ms N --max-query-work N (0: unlimited); default loopback PostgreSQL:5432\n        --reactor-spin-us N (spin-before-sleep bound after socket traffic, default 200, 0: always sleep)\n        --reactor-stats (one JSON line of socket/request counters per reactor when it becomes idle)\n        --no-huge-pages (Linux: keep the store on 4 KiB pages instead of transparent huge pages)\nMachine: --machine-capacity (JSON native resources and byte plan; opens no database/listeners)\n         --capacity auto (size rows, work rows, clients, workers and the value heap from this machine; explicit options win)\n         --memory-budget BYTES --os-headroom BYTES (also apply to server region admission)\nRead cache: --read-cache-bytes BYTES (opt-in for parallel PostgreSQL autocommit read results)\nInspect: --capabilities (JSON; accepts runtime capacity options; opens no files/listeners)\nCapacity: --rows N --versions N --work-rows N --result-rows N (--work-rows defaults to the largest table's rows)\n          --tx-writes N --bulk-write-sets N --transaction-bytes BYTES (largest transaction; defaults follow --versions)\n          --cursor-rows N (shared cursor rows; defaults to 2 x --result-rows)\n          --fact-summaries N (exact fact-table summaries built on first use; default and ceiling = -Dfact-summaries)\n          --value-heap-bytes BYTES --value-scratch-bytes BYTES --max-value-bytes BYTES (values longer than -Dtext-bytes; a 0 heap keeps them at -Dtext-bytes)\n          --large-object-pages N (opt-in sparse PostgreSQL page capacity)\n          --table-rows n,n,... --table-versions n,n,... (one budget per table slot)\n          --row-storage typed|dense (typed: rows sized by each table's schema, charged at CREATE TABLE; default where available)\n          --table-integral-words n,n,... (experimental build, 0 selects dense storage)\n          --mixed-version-banks (typed rows with mixed scalars, text and binary values)\n          --typed-bank-memory-profile [--query-refs N] (typed slots omit optional scan/hash regions)\n          --packed-hash-load-75 (opt-in for typed-bank row and key hashes)\nPrepared transactions: --max-prepared-transactions N (PostgreSQL durable mode; default 0)\nStorage: --data WAL_PATH (default ramsql.wal; must exist) | --memory\n         --create-data (first start: create a missing WAL; without it a missing WAL fails startup)\n         --database-cluster (durable PostgreSQL, one reactor, four databases)\nBackup: --data EXISTING_WAL --backup-to NEW_PATH (offline)\nCheckpoint: --data EXISTING_WAL --bootstrap-checkpoint --checkpoint-stem STEM --checkpoint-id HEX32\n            --checkpoint-stem STEM --checkpoint-id HEX32 [--checkpoint-every COMMITS]\nAuth: --auth-user USER --auth-verifier-file PATH (PostgreSQL SCRAM verifier)\n      --auth-catalog-role binds USER to an eligible role in an existing durable database\n      --auth-credentials-file PATH authenticates multiple catalog roles in an existing durable database\nTLS: --tls-cert-der PATH --tls-key-raw PATH (authenticated PostgreSQL, auto uses one worker)\nTime zones: --timezone-dir ZONEINFO_DIR (default /usr/share/zoneinfo on Linux/macOS)\n      --insecure-local explicitly enables unauthenticated loopback testing\n--stdin: one SQL statement per line. --demo: run the example and exit.\n"),
         .version => try write("ramsql " ++ ram.version ++ "\n"),
         .capabilities => try server.describe(options),
         .machine_capacity => try server.describeMachine(options),
@@ -408,10 +412,40 @@ fn run(init: std.process.Init.Minimal) !u8 {
     return 0;
 }
 
+/// The executable's own stack (Sig's 16 MiB default). The CLI and
+/// single-reactor paths run SQL on it, so a build whose rows need a larger
+/// reactor stack runs `run` on a worker thread of that size instead.
+const main_stack_bytes: usize = 16 * 1024 * 1024;
+
+const MainRun = struct {
+    init: std.process.Init.Minimal,
+    status: u8 = 0,
+    err: ?anyerror = null,
+
+    fn entry(raw: ?*anyopaque) void {
+        const self: *MainRun = @ptrCast(@alignCast(raw.?));
+        self.status = run(self.init) catch |err| {
+            self.err = err;
+            return;
+        };
+    }
+};
+
 pub fn main(init: std.process.Init.Minimal) void {
-    const status = run(init) catch |err| {
+    var outcome: MainRun = .{ .init = init };
+    if (worker_stack_bytes > main_stack_bytes and threads.available) {
+        var thread: threads.Thread = .{};
+        if (thread.start(&MainRun.entry, &outcome)) {
+            thread.join() catch |err| {
+                outcome.err = err;
+            };
+        } else |err| {
+            outcome.err = err;
+        }
+    } else MainRun.entry(&outcome);
+    if (outcome.err) |err| {
         report(@errorName(err));
         process.exit(if (err == error.UnknownArgument or err == error.InvalidCharacter or err == error.Overflow or err == error.InvalidServerOptions) 2 else 1);
-    };
-    process.exit(status);
+    }
+    process.exit(outcome.status);
 }

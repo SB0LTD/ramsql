@@ -65,7 +65,7 @@ guarantee that every statement fits.
 | `--reactor-spin-us N` | 200 (0..100,000; 0 always sleeps) | How long a parallel reactor keeps probing its sockets after traffic before sleeping (adaptive, see OPERATIONS.md) | startup error |
 | `--no-huge-pages` | huge pages on (Linux) | Back the store (regions of 64 MiB or more whose budget covers them) with transparent huge pages via `MADV_HUGEPAGE`; this flag keeps 4 KiB pages | none |
 | `--reactor-stats` | off | One JSON line of socket/request counters per parallel reactor when it becomes idle (diagnostics, contracts) | none |
-| `--capacity auto\|manual` | manual | `auto` sizes `--rows`, `--work-rows`, `--max-clients` and `--workers` from the machine plan (see below); explicit options win | startup error |
+| `--capacity auto\|manual` | manual | `auto` sizes `--rows`, `--work-rows`, `--max-clients`, `--workers` and `--value-heap-bytes` from the machine plan (see below); explicit options win | startup error |
 | `--row-storage typed\|dense` | typed where the build has typed banks | `typed` packs each table's rows by its schema and charges them at CREATE TABLE; `dense` reserves rows of the compiled width for every slot at startup. Fixed banks (`--table-integral-words`) and shared table maps use dense | startup error |
 | `--fact-summaries N` | `-Dfact-summaries` (32) | Exact fact-table summaries built on first use; slots are reserved address space charged to the memory budget only when built | startup error above the compiled ceiling |
 | `--memory-budget`, `--os-headroom` | machine plan | Region admission | 53200 at accept; at startup a message naming the bytes needed and granted |
@@ -82,7 +82,10 @@ scratch and surplus grants:
 2. **Readers and workspace:** one reader per usable CPU, halved until each
    reader's query workspace can hold at least 32,768 rows within a quarter of
    the grant above the smallest plan. `--work-rows` is the largest that fits.
-3. **Storage:** the largest uniform `--rows` (versions twice that) that keeps
+3. **Values:** an eighth of the grant (at least the 64 MiB default) becomes
+   the value heap for stored values longer than `-Dtext-bytes`, unless
+   `--value-heap-bytes` is set.
+4. **Storage:** the largest uniform `--rows` (versions twice that) that keeps
    the whole charge inside nine tenths of the grant.
 
 Every table slot gets the same rows because the schema is not known at
@@ -299,8 +302,10 @@ that many distinct rows change while the snapshot is open.
 | `-Dtransaction-bytes` | 1 MiB | Smallest default change buffer |
 | `-Dtimezones` | 8 | Cached named time zones (16 KiB each) |
 | `-Dsummary-groups` | 256 | Exact group summaries per supported column. Queries use ordinary execution beyond this budget. |
+| `-Drollup-columns` | 16 | Key columns per table that keep those group summaries: the first N of a supported type. Each takes `-Dsummary-groups` groups of one summary per column of its table, in memory charged with the table's rows (typed rows) or the storage plan (dense), sized by the table's own column count |
+| `-Dworkspace-row-cells` | 32 | Row width `--work-rows` counts. Rows take their own width in the query workspace, so a workspace of N work rows holds N rows of up to 32 columns and proportionally fewer wider ones, instead of reserving the widest compiled row for each |
 | `-Dfact-summaries` | 32 | Exact fact-table summaries and key dictionaries that readers build on first use and keep until the table changes. This is the compiled ceiling; `--fact-summaries N` lowers it at startup. Slots live in runtime memory, not in the executable: the server reserves about 44 MiB of address space per slot at startup and charges the memory budget only when a summary is built. A summary the budget cannot cover is skipped and that query scans instead. 0 compiles the feature out. |
-| `-Dcompact-integral-scans` | true | Committed integer projection for narrow scans; needs 64 columns or fewer |
+| `-Dcompact-integral-scans` | true | Committed integer projection for narrow scans (any column count) |
 
 ## Fixed limits
 
@@ -324,6 +329,7 @@ These are compiled constants with no option:
 | Domain constraints | 16 | 54001 |
 | LIST partition bound values | 4; RANGE keys are one column | 54000 |
 | JSON_TABLE nesting | 8 | 54001 |
+| GROUPING SETS, ROLLUP and CUBE keys | 64 (a plain GROUP BY takes up to `-Dcolumns` keys; PostgreSQL's GROUPING() takes 31) | 54001 |
 | COLLATE names / catalog qualifiers in one statement | 16 / 8 | 54001 |
 | An IN list that still uses an index | 16 values; longer lists scan | none (slower) |
 | Large-object descriptors per transaction | 64 | 54000 |
@@ -362,14 +368,29 @@ query workspace and its value scratch, 50,691,568 bytes for the hosted
 profile at the default `--work-rows` (40,200,752 before `-Dsubqueries`,
 `-Dctes` and `-Dexpr-nodes` were raised; Build options has the cost of each).
 
-Eligible PostgreSQL direct column projections from one physical table stream
-through owned result batches, retaining one MVCC statement snapshot through
-Simple Query responses or text/binary extended portals. Completion, Close,
-rollback, cancellation, timeout and disconnect release the scan; stalled peers
-also release SQL resources before output drains. One scan per connection is
-supported. Filters, sorts, joins, expression projections, SQL cursors and COPY TO
-retain their existing materialized paths and `--result-rows` limit (54000 beyond,
-never truncated). See the ZPM SQL_RESULT_STREAMING.md scope and CI evidence.
+Each reactor runs SQL on its own stack, sized by the build: 4 MiB (16 MiB in
+Debug) times the larger of `-Dprojection-columns / 48` and the projected row
+bytes over those of 48 cells of 128 text bytes, rounded up (24 MiB at 255
+columns). It is a reservation that the OS commits as pages are touched, and
+`--memory-budget` counts it in full. When it is larger than the executable's
+16 MiB main stack, the CLI and startup also run on a thread of that size.
+
+Results larger than `--result-rows` stream in result batches from one MVCC
+statement snapshot, through Simple Query responses, text/binary extended
+portals and COPY TO (simple and extended, text and binary). This covers every
+single-table SELECT without row locks: any WHERE, any target expressions,
+LIMIT, and ORDER BY. An ordered statement whose rows exceed `--work-rows`
+collects its matching row slots (4 bytes each) in pages charged to
+`--memory-budget`, sorts them, and streams the rows; the pages return when the
+scan ends, and a refused charge leaves the statement on its bounded path.
+Each batch re-binds the statement at the scan's snapshot, so views, row
+security, privileges and parameters apply exactly as on the first batch.
+Completion, Close, rollback, cancellation, timeout and disconnect release the
+scan; stalled peers also release SQL resources before output drains. One scan
+per connection. OFFSET, joins, aggregates, DISTINCT, window functions,
+set-returning functions, locking reads and SQL cursors (DECLARE copies its rows
+into the shared cursor pool, `--cursor-rows`) keep their materialized paths and
+the `--work-rows` / `--result-rows` limits (54000 beyond, never truncated).
 
 ## Fundamental limits of the fixed-memory design
 
@@ -387,7 +408,10 @@ These cannot reach native values by raising an option:
 - **Routines, triggers, rules, casts, schemas and sequences** are at most
   255 each, because write-set entries store a one-byte slot.
 - **Result materialization**: see above.
-- **NUMERIC**: 76 significant digits at most (PostgreSQL: 131,072).
+- **Columns** (`-Dcolumns`): at most 255 per table, for the same reason
+  (PostgreSQL: 1,600). The catalog keeps a row for every table slot x
+  column, so the compiled image grows with both: about 81 MiB at 32 x 9,
+  231 MiB at 32 x 255, 199 MiB at 255 x 64 and 596 MiB at 255 x 255.
 
 ## Typed row storage
 
