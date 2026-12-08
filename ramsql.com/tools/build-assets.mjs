@@ -1,5 +1,7 @@
 // Generates OG/Twitter image, icons, optimized images and manifest screenshots with Playwright.
 // Usage: cd ramsql.com/tools && npm i && npx playwright install chromium && node build-assets.mjs
+//   node build-assets.mjs og   only the two social cards (home + /benchmarks); run after update_benchmarks.py.
+//   PW_CHANNEL=msedge uses an installed Edge instead of Playwright's Chromium.
 import { chromium } from 'playwright';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -28,25 +30,60 @@ const port = server.address().port;
 const url = (p) => `http://127.0.0.1:${port}${p}`;
 const out = (...p) => { const f = path.join(pub, ...p); fs.mkdirSync(path.dirname(f), { recursive: true }); return f; };
 
-const browser = await chromium.launch();
+const only = process.argv[2];
+const browser = await chromium.launch(process.env.PW_CHANNEL ? { channel: process.env.PW_CHANNEL } : {});
 
-async function shot(tplName, file, { w, h, scale = 1, type = 'png', quality, transparent = false, query = '' }) {
+async function shot(tplName, file, { w, h, scale = 1, type = 'png', quality, transparent = false, query = '', ready = false }) {
   const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: scale });
   const page = await ctx.newPage();
   await page.goto(url(`/__tpl/${tplName}${query}`));
   await page.evaluate(() => document.fonts.ready);
+  if (ready) await page.waitForSelector('body[data-ready]');
   await page.waitForTimeout(400);
+  const summary = await page.evaluate(() => window.ogSummary);
   await page.screenshot({ path: out(file), type, quality, omitBackground: transparent });
   await ctx.close();
   console.log('wrote', file, Math.round(fs.statSync(out(file)).size / 1024) + 'KB');
+  return summary;
 }
 
 // Optimized site images (originals stay in assets/)
+if (only !== 'og') {
 await shot('opt-shield.html', 'img/shield.jpg', { w: 640, h: 640, type: 'jpeg', quality: 86 });
 await shot('opt-chip.html', 'img/chip.png', { w: 600, h: 300, transparent: true });
+}
 
-// Social card: 1200x630 JPEG. WhatsApp ignores images over ~300KB, so keep it small.
-await shot('og.html', 'og-image.jpg', { w: 1200, h: 630, type: 'jpeg', quality: 82 });
+// Social cards: 1200x630 JPEG. WhatsApp ignores images over ~300KB, so keep them small.
+// The /benchmarks card is drawn from public/benchmarks/data; its file name carries the run, so chat
+// apps that cache previews by image URL fetch the new one, and the page's meta tags are rewritten.
+async function socialCards() {
+  await shot('og.html', 'og-image.jpg', { w: 1200, h: 630, type: 'jpeg', quality: 82 });
+  // README banner (GitHub renders it at up to 1280 px wide; 2x for high-density screens).
+  await shot('readme-banner.html', 'img/readme-banner.jpg', { w: 1280, h: 400, scale: 2, type: 'jpeg', quality: 84 });
+  const index = JSON.parse(fs.readFileSync(path.join(pub, 'benchmarks/data/index.json'), 'utf8'));
+  const run = (index.run_url || 'local').split('/').pop();
+  const file = `og-benchmarks-${run}.jpg`;
+  for (const old of fs.readdirSync(pub)) if (/^og-benchmarks-.*\.jpg$/.test(old) && old !== file) fs.unlinkSync(path.join(pub, old));
+  const s = await shot('og-bench.html', file, { w: 1200, h: 630, type: 'jpeg', quality: 84, ready: true });
+  const description = `RamSQL ${s.version} vs the fastest of IRDB and PostgreSQL, a fresh verified answer every execution: ` +
+    s.lines.map(l => `${l.label} ${l.x}×`).join(', ') + `. Public CI run ${run}.`;
+  const alt = `RamSQL ${s.version} cache-proof benchmark results: ` + s.lines.map(l => `${l.label} ${l.x}x`).join(', ');
+  const html = path.join(pub, 'benchmarks/index.html');
+  let page = fs.readFileSync(html, 'utf8');
+  const set = (attr, key, value) => {
+    const re = new RegExp(`(<meta ${attr}="${key}" content=")[^"]*(")`);
+    if (!re.test(page)) throw new Error(`benchmarks/index.html has no ${key} meta tag`);
+    page = page.replace(re, `$1${value.replace(/"/g, '&quot;')}$2`);
+  };
+  const image = `https://ramsql.com/${file}`;
+  set('property', 'og:image', image); set('property', 'og:image:secure_url', image); set('name', 'twitter:image', image);
+  set('property', 'og:description', description); set('name', 'twitter:description', description);
+  set('property', 'og:image:alt', alt); set('name', 'twitter:image:alt', alt);
+  fs.writeFileSync(html, page);
+  console.log('benchmarks meta ->', file, '|', description);
+}
+await socialCards();
+if (only === 'og') { await browser.close(); server.close(); process.exit(0); }
 
 // Icons
 await shot('icon.html', 'icons/maskable-512.png', { w: 512, h: 512, query: '?pad=0.64' });

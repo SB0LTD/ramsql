@@ -1,0 +1,63 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<style>
+*{margin:0;box-sizing:border-box}
+body{width:1200px;height:630px;overflow:hidden;background:#05060a;color:#f4f6fb;font-family:Inter,sans-serif;position:relative}
+.bg{position:absolute;inset:0;background:radial-gradient(700px 420px at 100% 0%,rgba(123,92,255,.45),transparent 70%),radial-gradient(600px 380px at 0% 100%,rgba(56,232,255,.18),transparent 70%)}
+.grid{position:absolute;inset:0;background-image:radial-gradient(rgba(150,160,200,.16) 2px,transparent 2px);background-size:40px 40px;-webkit-mask-image:linear-gradient(180deg,#000,transparent 85%)}
+.w{position:absolute;inset:44px 64px 40px}
+.top{display:flex;justify-content:space-between;align-items:center;font:500 19px 'JetBrains Mono',monospace;letter-spacing:.12em;text-transform:uppercase}
+.top .tag{color:#38e8ff;display:flex;align-items:center;gap:14px}
+.top .tag img{width:52px;height:26px}
+.top .url{color:#8b93a7;letter-spacing:0;text-transform:none;font-size:22px}
+h1{margin-top:24px;font-size:60px;line-height:1.02;font-weight:800;letter-spacing:-.04em}
+.g{background:linear-gradient(100deg,#38e8ff,#7b5cff 55%,#ff4ecd);-webkit-background-clip:text;color:transparent}
+.sub{margin-top:10px;font-size:21px;color:#a3abbf}
+.rows{margin-top:26px;display:grid;gap:13px}
+.row{display:grid;grid-template-columns:250px 1fr 120px;align-items:center;gap:22px}
+.row .n{font-size:20px;font-weight:600}
+.row .n small{display:block;font:500 14px 'JetBrains Mono',monospace;color:#8b93a7;margin-top:2px}
+.bars{display:grid;gap:5px}
+.bar{height:12px;border-radius:6px;background:rgba(255,255,255,.12)}
+.bar.us{background:linear-gradient(90deg,#7b5cff,#38e8ff);box-shadow:0 0 18px rgba(56,232,255,.35)}
+.x{font-size:34px;font-weight:800;letter-spacing:-.03em;color:#3dffa8;text-align:right}
+.foot{position:absolute;left:0;right:0;bottom:0;font:500 15px 'JetBrains Mono',monospace;color:#6b7387}
+</style></head><body>
+<div class="bg"></div><div class="grid"></div>
+<div class="w">
+  <div class="top"><div class="tag"><img src="/img/chip.png" alt="">RamSQL <span id="ver"></span> &middot; Cache-proof benchmarks</div><div class="url">ramsql.com/benchmarks</div></div>
+  <h1 id="h"></h1>
+  <p class="sub">A fresh, verified answer for every execution. No cache can help.</p>
+  <div class="rows" id="rows"></div>
+  <div class="foot" id="foot"></div>
+</div>
+<script>
+const NAMES = { postgres: 'PostgreSQL', irdb: 'IRDB', 'irdb-nocache': 'IRDB' };
+const PICK = [['mix', 8, 'BI mix'], ['concurrency', 48, '48 clients'], ['skew', 8, 'Skewed data'], ['scale', 8, '4M rows'], ['mix', 1, 'Single client']];
+const n = v => v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1);
+(async () => {
+  const index = await (await fetch('/benchmarks/data/index.json')).json();
+  const suites = {};
+  for (const s of index.suites) suites[s] = await (await fetch(`/benchmarks/data/${s}.json`)).json();
+  const lines = [];
+  for (const [suite, clients, label] of PICK) {
+    const row = suites[suite]?.rows.find(r => r.clients === clients);
+    if (!row || row.ratio_to_fastest === undefined) continue;
+    const us = row.engines.ramsql.median_qps;
+    const [refKey, ref] = Object.entries(row.engines).filter(([k]) => k !== 'ramsql').sort((a, b) => b[1].median_qps - a[1].median_qps)[0];
+    lines.push({ label, clients, us, ref: ref.median_qps, refName: NAMES[refKey] || refKey, x: row.ratio_to_fastest });
+  }
+  const first = lines[0], any = suites[index.suites[0]];
+  document.getElementById('ver').textContent = any.ramsql_version;
+  document.getElementById('h').innerHTML = `<span class="g">${first.x.toFixed(2)}&times;</span> faster than ${first.refName}`;
+  document.getElementById('rows').innerHTML = lines.map(l => `<div class="row"><div class="n">${l.label}<small>${n(l.us)} vs ${n(l.ref)} q/s &middot; ${l.refName}</small></div>
+    <div class="bars"><div class="bar us" style="width:100%"></div><div class="bar" style="width:${Math.max(1.5, 100 * l.ref / l.us).toFixed(1)}%"></div></div><div class="x">${l.x.toFixed(2)}&times;</div></div>`).join('');
+  const run = (index.run_url || '').split('/').pop();
+  const day = new Date(index.published.replace(' UTC', 'Z').replace(' ', 'T')).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  document.getElementById('foot').textContent = `Same GitHub runner · PostgreSQL ${(String(any.postgres_image).match(/[0-9][0-9.]*/) || ['?'])[0]} · IRDB with cache · 3 × 60 s trials · run ${run} · ${day}`;
+  window.ogSummary = { run, version: any.ramsql_version, lines: lines.map(l => ({ label: l.label, clients: l.clients, x: +l.x.toFixed(2) })) };
+  await document.fonts.ready;
+  document.body.dataset.ready = '1';
+})();
+</script>
+</body></html>

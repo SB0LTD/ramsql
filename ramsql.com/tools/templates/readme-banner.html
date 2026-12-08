@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;700;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+*{margin:0;box-sizing:border-box}
+body{width:1280px;height:400px;overflow:hidden;background:#05060a;color:#f4f6fb;font-family:Inter,sans-serif;position:relative;border-radius:0}
+.bg{position:absolute;inset:0;background:radial-gradient(520px 380px at 86% 50%,rgba(123,92,255,.55),transparent 70%),radial-gradient(460px 300px at 66% 100%,rgba(56,232,255,.22),transparent 70%)}
+.grid{position:absolute;inset:0;background-image:radial-gradient(rgba(150,160,200,.2) 2px,transparent 2px);background-size:36px 36px;-webkit-mask-image:linear-gradient(90deg,transparent 25%,#000 90%)}
+.shield{position:absolute;right:90px;top:50%;transform:translateY(-50%);width:330px;height:330px;-webkit-mask-image:radial-gradient(closest-side,#000 68%,transparent 100%);mix-blend-mode:screen;filter:drop-shadow(0 0 50px rgba(56,232,255,.4))}
+.l{position:absolute;left:72px;top:0;bottom:0;width:760px;display:flex;flex-direction:column;justify-content:center}
+.tag{font:500 18px 'JetBrains Mono',monospace;letter-spacing:.14em;text-transform:uppercase;color:#38e8ff;margin-bottom:20px}
+h1{font-size:76px;line-height:1;font-weight:800;letter-spacing:-.045em}
+.g{background:linear-gradient(100deg,#38e8ff,#7b5cff 55%,#ff4ecd);-webkit-background-clip:text;color:transparent}
+p{margin-top:22px;font-size:22px;color:#a3abbf;line-height:1.4}
+</style></head><body>
+<div class="bg"></div><div class="grid"></div>
+<img class="shield" src="/img/shield.jpg" alt="">
+<div class="l"><div class="tag">RamSQL &middot; Pure Sig &middot; Zero allocators</div><h1>SQL at the speed of <span class="g">memory.</span></h1>
+<p>An in-memory SQL server that plans its footprint<br>before the first row. PostgreSQL wire protocol.</p></div>
+</body></html>

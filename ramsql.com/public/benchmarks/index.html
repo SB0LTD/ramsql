@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cache-proof benchmarks | RamSQL</title>
+<meta name="description" content="RamSQL against PostgreSQL and IRDB with a new, verified answer for every execution: the latest cache-proof qualification, measured in public GitHub Actions.">
+<meta name="theme-color" content="#05060a">
+<link rel="canonical" href="https://ramsql.com/benchmarks">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="RamSQL">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="RamSQL cache-proof benchmarks">
+<meta property="og:description" content="RamSQL 0.4.9 vs the fastest of IRDB and PostgreSQL, a fresh verified answer every execution: BI mix 4.18×, 48 clients 3.96×, Skewed data 4.48×, 4M rows 2.44×, Single client 3.23×. Public CI run 47993573496.">
+<meta property="og:url" content="https://ramsql.com/benchmarks">
+<meta property="og:image" content="https://ramsql.com/og-benchmarks-47993573496.jpg">
+<meta property="og:image:secure_url" content="https://ramsql.com/og-benchmarks-47993573496.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="RamSQL 0.4.9 cache-proof benchmark results: BI mix 4.18x, 48 clients 3.96x, Skewed data 4.48x, 4M rows 2.44x, Single client 3.23x">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="RamSQL cache-proof benchmarks">
+<meta name="twitter:description" content="RamSQL 0.4.9 vs the fastest of IRDB and PostgreSQL, a fresh verified answer every execution: BI mix 4.18×, 48 clients 3.96×, Skewed data 4.48×, 4M rows 2.44×, Single client 3.23×. Public CI run 47993573496.">
+<meta name="twitter:image" content="https://ramsql.com/og-benchmarks-47993573496.jpg">
+<meta name="twitter:image:alt" content="RamSQL 0.4.9 cache-proof benchmark results: BI mix 4.18x, 48 clients 3.96x, Skewed data 4.48x, 4M rows 2.44x, Single client 3.23x">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/benchmarks/bench.css">
+</head>
+<body>
+<header class="nav solid">
+  <a class="brand" href="/"><img src="/img/chip.png" alt="RamSQL" width="44" height="22"><span>RamSQL</span></a>
+  <nav>
+    <a href="/#performance">Performance</a>
+    <a href="/benchmarks" aria-current="page">Benchmarks</a>
+    <a href="/#engine">Engine</a>
+    <a href="/#license">Licensing</a>
+    <a class="btn btn-sm" href="mailto:licensing@ramsql.com">Contact</a>
+  </nav>
+</header>
+
+<main class="bench">
+  <section class="bench-head">
+    <p class="eyebrow"><span class="dot"></span>Cache-proof qualification</p>
+    <h1>A new, verified answer<br><span class="grad">for every execution.</span></h1>
+    <p class="lede">RamSQL against PostgreSQL and IRDB on a BI star schema. Each execution picks one of 14 query templates at random,
+      with parameters drawn fresh from a pool never reused against the same server, and every answer is checked against an
+      independently computed fingerprint, so no engine can answer from a cache. Ratios compare RamSQL with the faster of
+      PostgreSQL and IRDB as their reviewers configured it.</p>
+    <p class="asof" id="as-of"></p>
+  </section>
+
+  <section class="tiles" id="tiles" aria-label="RamSQL compared with the fastest reference"></section>
+  <div id="suites"><p class="loading">Loading the latest results…</p></div>
+
+  <p class="foot">Measured by <a href="https://github.com/benor1470/dbMeter">dbMeter</a> in public GitHub Actions: medians of
+    three 60-second trials per client count, all engines on the same runner. p99 in milliseconds. Green marks a margin of at
+    least 2×. The query templates are in <a href="https://github.com/benor1470/dbMeter/blob/main/ci/cacheproof.py">ci/cacheproof.py</a>;
+    raw results on the <a href="https://github.com/benor1470/dbMeter/tree/benchmark-results/cacheproof">benchmark-results branch</a>.</p>
+</main>
+
+<footer>
+  <div><img src="/img/chip.png" alt="" width="36" height="18"> <span>RamSQL &middot; by SB0 LTD</span></div>
+  <p>Benchmarks are finite, single-host measurements on recorded hardware and versions; results do not generalize to every workload. RamSQL is alpha software, proprietary to SB0 LTD and not open source. See the <a href="https://github.com/SB0LTD/ramsql/blob/main/LICENSE">license</a>.</p>
+  <p>&copy; 2026 SB0 LTD</p>
+</footer>
+<script src="/benchmarks/bench.js"></script>
+</body>
+</html>

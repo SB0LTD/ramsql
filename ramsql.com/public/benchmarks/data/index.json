@@ -1,0 +1,12 @@
+{
+  "suites": [
+    "mix",
+    "scale",
+    "concurrency",
+    "skew",
+    "writes"
+  ],
+  "results_commit": "d4f54f487891255dd888cfc8b90758a167a1d47d",
+  "run_url": "https://github.com/benor1470/dbMeter/actions/runs/47993573496",
+  "published": "2026-12-08 08:31 UTC"
+}
