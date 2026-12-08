@@ -33,7 +33,7 @@
     cacheproof: {
       scale: 'log',
       href: 'https://github.com/benor1470/dbMeter/actions/runs/47993573496',
-      note: 'RamSQL 0.4.9, 14 BI query templates at random, fresh parameters and an independently verified answer for every execution. IRDB with its subquery cache on, PostgreSQL 18.3, same runner. Logarithmic bars.',
+      note: 'RamSQL 0.4.9. 14 BI templates, fresh parameters and a verified answer every execution. IRDB subquery cache on. Log scale.',
       rows: [
         ['Mix, 1M rows, 1 client', [['RamSQL', 655.8, 'us'], ['IRDB', 203.1, 'them'], ['PostgreSQL', 12.1, 'them']], '3.23\u00d7'],
         ['Mix, 1M rows, 8 clients', [['RamSQL', 1293.5, 'us'], ['IRDB', 309.1, 'them'], ['PostgreSQL', 18.5, 'them']], '4.18\u00d7'],
@@ -45,7 +45,7 @@
     bi: {
       scale: 'log',
       href: 'https://github.com/benor1470/dbMeter/actions/runs/47901464317',
-      note: 'RamSQL 0.4.8 on the reviewers\u2019 original BI queries, 8 clients, every result checked, no application read cache. IRDB with its result cache enabled. Logarithmic bars.',
+      note: 'RamSQL 0.4.8 on the reviewers’ BI queries, 8 clients, every result checked. IRDB result cache on. Log scale.',
       rows: [
         ['Full 19-query BI mix', [['RamSQL', 2485.04, 'us'], ['IRDB', 86.44, 'them'], ['PostgreSQL', 3.25, 'them']], '28.7\u00d7'],
         ['Sales mix, 1M rows', [['RamSQL', 6141.6, 'us'], ['IRDB', 434.89, 'them'], ['PostgreSQL', 7.36, 'them']], '14.1\u00d7'],
@@ -55,7 +55,7 @@
     scale: {
       scale: 'log',
       href: 'https://github.com/benor1470/dbMeter/actions/runs/47901464317',
-      note: 'RamSQL 0.4.8, size-scaling cases at 1,000,000 rows, 8 clients over JDBC, every result checked. Logarithmic bars.',
+      note: 'RamSQL 0.4.8, 1M rows, 8 JDBC clients, every result checked. Log scale.',
       rows: [
         ['Primary-key lookup', [['RamSQL', 880195.02, 'us'], ['PostgreSQL', 169228.55, 'them'], ['IRDB', 1450.55, 'them']], '5.2\u00d7'],
         ['Filtered scan', [['RamSQL', 4101.34, 'us'], ['IRDB', 695.79, 'them'], ['PostgreSQL', 72.23, 'them']], '5.9\u00d7'],
