@@ -7,7 +7,8 @@ Live PostgreSQL checks against the default (typed) row storage:
   the server has row arenas succeed;
 - a table whose rows the memory budget cannot hold fails CREATE with 53200
   and a smaller table still fits afterwards;
-- a durable database restarts with typed tables, including after ALTER.
+- a durable database restarts with typed tables, including after ALTER and
+  with arrays longer than a cell.
 """
 import argparse
 from contextlib import contextmanager
@@ -134,10 +135,20 @@ def main():
         with server(args.binary, '--data', wal, '--create-data') as port, connect(port) as conn, conn.cursor() as cur:
             kinds(cur)
             cur.execute("ALTER TABLE kinds ALTER COLUMN day TYPE TIMESTAMP")
+            cur.execute("CREATE TABLE lists (id INT PRIMARY KEY, tags TEXT[], nums INT[])")
+            cur.execute("INSERT INTO lists VALUES (1, %s, %s)", (['t' * 400] * 6, list(range(500))))
+            cur.execute("UPDATE lists SET tags = array_append(tags, %s) WHERE id = 1", ('u' * 300,))
             cur.execute("CREATE TABLE gone (id INT)")
             cur.execute("DROP TABLE gone")
         with server(args.binary, '--data', wal) as port, connect(port) as conn, conn.cursor() as cur:
             check_kinds(cur, True)
+            # Long arrays replay from the log.
+            cur.execute("SELECT tags, nums, length(array_to_string(tags, ',')), length(row_to_json(lists)::text) > 3000 FROM lists")
+            tags, nums, joined, long_json = cur.fetchone()
+            assert tags == ['t' * 400] * 6 + ['u' * 300] and nums == list(range(500)) and joined == 2700 + 6 and long_json, (len(tags), joined)
+            cur.execute("SELECT length(array_agg(note)::text) FROM (SELECT repeat('a', 900) AS note FROM generate_series(1, 4)) s")
+            assert cur.fetchone()[0] == 4 * 900 + 5
+            assertions += 2
             cur.execute("INSERT INTO kinds (id, note) VALUES (3, 'after restart')")
             cur.execute("SELECT note FROM kinds WHERE id = 3")
             assert cur.fetchone() == ('after restart',)
