@@ -1,6 +1,6 @@
-# RAMSQL 0.4.8
+# RAMSQL 0.4.9
 
-RAMSQL 0.4.8 is a prerelease for controlled testing, benchmarking and review.
+RAMSQL 0.4.9 is a prerelease for controlled testing, benchmarking and review.
 PostgreSQL is the default. The allocator-free Sig runtime includes shared SQL,
 MVCC, WAL and SCRAM. MySQL and SQL Server/TDS remain experimental.
 
@@ -9,6 +9,13 @@ Eligible prepared reads can encode multiple columns, including binary integers,
 variable-length text and NULL, from the same committed rows as the server.
 RamSQL admits a connection automatically once it has completed the qualifying
 request. The README documents the dedicated plaintext loopback setup.
+
+Star groups: a fact table joined to several filtered dimensions, including
+snowflake chains, groups in one compact parallel fact scan with dimension
+maps, key-range pushdown and linear aggregate programs. On the cache-proof
+BI suites, where every execution gets new parameters and a verified answer,
+RAMSQL qualified at 2.4 to 4.5 times the faster of PostgreSQL and IRDB.
+[ZPM implementation](https://github.com/SB0LTD/zpm/pull/415)
 
 Eligible filtered aggregates and grouped two- and three-table joins reuse
 exact committed group totals. A fact group joins to its visible dimension rows

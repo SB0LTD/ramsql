@@ -6,6 +6,26 @@ later binary.
 
 ## Unreleased
 
+## 0.4.9
+
+- Star groups: a fact table joined to several filtered dimensions, including
+  snowflake chains, groups in one compact parallel fact scan. Each dimension
+  is reduced to a key-to-class map first; text conjuncts are evaluated once
+  per dictionary code. Aggregates may be `CASE WHEN <fact predicate> THEN x
+  [ELSE 0] END` and `COUNT(DISTINCT <fact column>)`.
+- `IN (SELECT pk FROM dim WHERE ...)` projects its membership on the compact
+  path when the subquery's WHERE mixes integer ranges and text conjuncts.
+- `HAVING <aggregate> <op> <integer>` over a filtered fold is tested on the
+  raw aggregate state before a group is finished and projected.
+- A star group block left with few rows after the dimension maps evaluates its
+  arithmetic aggregates (`SUM(a - b)`) row by row instead of over the whole block.
+- A star group pushes a dimension's key range down to the fact scan only when the
+  range covers at most half of that dimension's keys.
+- Filtered single-table folds keyed by a fact column size their buckets to
+  the WHERE's range on that key instead of the column's whole range.
+- `tools/cacheproof_probe.sig` (`sig build ramsql-cacheproof-probe`) loads the
+  dbMeter BI data in-process and reports each statement's execution path.
+
 ## 0.4.8
 
 - Writers keep exact fact summaries current: a commit to a summarised fact
