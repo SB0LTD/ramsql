@@ -393,6 +393,33 @@ set-returning functions, locking reads and SQL cursors (DECLARE copies its rows
 into the shared cursor pool, `--cursor-rows`) keep their materialized paths and
 the `--work-rows` / `--result-rows` limits (54000 beyond, never truncated).
 
+Data-modifying statements write any number of rows the tables, versions and
+`--tx-writes` admit; `--work-rows` bounds only what one source row needs.
+`UPDATE` and `DELETE` without `FROM` / `USING` visit the target's rows one at
+a time, and `COPY FROM` inserts each row as it arrives. `INSERT ... SELECT`,
+`CREATE TABLE AS` and `REFRESH MATERIALIZED VIEW` whose
+source rows do not fit the workspace read the source again in windows of its
+first FROM item (a table, a `generate_series` series, or a subquery, view or
+row-security policy over one), inside the one statement, its snapshot and its
+transaction: each window's rows are written before the next is read. Later
+FROM items join as usual (inner, cross and LEFT joins), and WHERE, any target
+expressions, `ON CONFLICT`, defaults, sequences, generated columns,
+constraints, triggers and row security apply row by row exactly as for a
+source that fits. The statement's own rows carry its command id and never
+reach a later window, so `INSERT INTO t SELECT ... FROM t` reads only the
+rows that existed when it started; a failure anywhere rolls back every
+window. A source with `ORDER BY` over one table collects its matching row
+slots (4 bytes each) in the `--memory-budget` pages that ordered results use,
+sorts them, and writes in that order (serial values follow it); its sort keys
+are evaluated again for each comparison, so a sorted source with a volatile
+function or a subquery keeps the bounded path. `LIMIT` / `OFFSET`, `DISTINCT`,
+aggregates and `GROUP BY`, window functions, set operations, right and full
+joins, a first item that is a CTE or a `VALUES` list, data-modifying `WITH`,
+partitioned or inherited sources, `RETURNING` (its rows are computed in the
+workspace and returned in one result: at most `--result-rows`), and the
+`FROM` / `USING` sources of `UPDATE`, `DELETE` and `MERGE` still hold their
+rows whole and keep the `--work-rows` limit (54000 beyond).
+
 ## Fundamental limits of the fixed-memory design
 
 These cannot reach native values by raising an option:
