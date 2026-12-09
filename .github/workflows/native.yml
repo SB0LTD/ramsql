@@ -248,8 +248,8 @@ jobs:
         if: matrix.lane == 'clients'
         # Microsoft's ODBC Driver 18 is mandatory where it is installed above.
         run: |
-          $odbc = if ($env:RUNNER_OS -ne 'macOS') { @('--require-odbc') } else { @() }
-          python tools/test_auth_mysql_tds.py @odbc
+          if ($env:RUNNER_OS -eq 'macOS') { python tools/test_auth_mysql_tds.py }
+          else { python tools/test_auth_mysql_tds.py --require-odbc }
       - name: Test shared-store writes and durable restart
         if: matrix.lane == 'clients' && env.QUICK == 'true'
         run: python tools/test_workers.py --smoke
