@@ -334,11 +334,24 @@ def main():
                 evidence["observed_slot_retirement_retries"] += 1
                 time.sleep(0.01)
 
+    # The server closes a TLS request without an error frame while a slot it
+    # just served is still retiring (connect_after_retirement); stock psql
+    # reports that close in the platform's words.
+    retiring = ("server closed the connection unexpectedly", "could not receive data from server",
+                "Connection reset by peer", "Software caused connection abort")
+
     def psql(port, source, **overrides):
         command = ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-w", "-qAt", "--dbname",
                    psycopg.conninfo.make_conninfo(**settings(port, **overrides))]
-        result = subprocess.run(command, input=source, text=True, capture_output=True, timeout=20,
-                                env=dict(os.environ, PGPASSWORD=password))
+        deadline = time.monotonic() + 0.5
+        while True:
+            result = subprocess.run(command, input=source, text=True, capture_output=True, timeout=20,
+                                    env=dict(os.environ, PGPASSWORD=password))
+            if (result.returncode == 0 or result.stdout or time.monotonic() >= deadline or
+                    not any(text in result.stderr for text in retiring)):
+                break
+            evidence["observed_slot_retirement_retries"] += 1
+            time.sleep(0.01)
         assert result.returncode == 0, result.stderr
         return result.stdout
 
