@@ -2350,6 +2350,22 @@ fn acceptConnections(listener: tcp.Socket, protocol: Protocol, max_clients: usiz
     }
 }
 
+fn startPostgresSession(client: *Client) void {
+    client.session = .{ .postgres = undefined };
+    client.session.postgres.initInPlace();
+    client.session.postgres.copy_lines = copy_lines;
+}
+
+fn startMysqlSession(client: *Client) void {
+    client.session = .{ .mysql = undefined };
+    client.session.mysql.initInPlace();
+}
+
+fn startMssqlSession(client: *Client) void {
+    client.session = .{ .mssql = undefined };
+    client.session.mssql.initInPlace();
+}
+
 fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial: []const u8, defer_ready: bool) !void {
     const client = &clients[slot];
     client.state.store(1, .release);
@@ -2383,23 +2399,14 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     if (comptime @hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) client.connection.bindPrimaryKeyPlans(&client.pk_plans);
     next_id +%= 1;
     if (next_id == 0) next_id = 1;
-    // Each branch selects the union member, then initializes it in place:
-    // `.{}` would embed the session's default image, and a switch
-    // expression a full-size temporary per branch in Debug builds.
+    // Each protocol selects its union member and initializes it in place in
+    // its own never-inlined function: Debug builds give every assignment of
+    // the session union a full-size stack temporary, and three of them in
+    // one frame outgrew the 16 MiB Debug stack.
     switch (protocol) {
-        .postgres => {
-            client.session = .{ .postgres = undefined };
-            client.session.postgres.initInPlace();
-            client.session.postgres.copy_lines = copy_lines;
-        },
-        .mysql => {
-            client.session = .{ .mysql = undefined };
-            client.session.mysql.initInPlace();
-        },
-        .mssql => {
-            client.session = .{ .mssql = undefined };
-            client.session.mssql.initInPlace();
-        },
+        .postgres => @call(.never_inline, startPostgresSession, .{client}),
+        .mysql => @call(.never_inline, startMysqlSession, .{client}),
+        .mssql => @call(.never_inline, startMssqlSession, .{client}),
     }
     client.protocol = protocol;
     // The accept/admission queue retains the socket on setup failure so it can

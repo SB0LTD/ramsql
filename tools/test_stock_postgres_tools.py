@@ -372,7 +372,12 @@ def check_tooling_profile(binary, native, reference):
             number = ram.execute("SHOW server_version_num").fetchone()[0]
             assert ram.info.server_version == int(number) and int(number) // 10000 == int(reference)
             assert ram.execute("SELECT current_setting('server_version'),current_setting('server_version_num')").fetchone() == (version, number)
-            assert ram.execute("SELECT version()").fetchone()[0].startswith("PostgreSQL " + version + " on ")
+            # RAMSQL brands itself the way Debian and Ubuntu builds do: the release
+            # number first (what libpq, JDBC and pg_dump parse), then the product.
+            release, product = version.split(" ", 1)
+            assert release.count(".") == 1 and int(release.split(".")[0]) == int(reference), version
+            assert product.startswith("(RamSQL ") and product.endswith(")"), version
+            assert ram.execute("SELECT version()").fetchone()[0].startswith(product[1:-1] + " (PostgreSQL " + release + " protocol) on ")
 
 
 def check_namespaces(binary, native):
@@ -1184,7 +1189,8 @@ def check_default_acl(binary, native):
             relation = "SELECT acldefault('r',10::oid)::text"
             native_bits = "arwdDxtm" if pg.info.server_version >= 170000 else "arwdDxt"
             assert pg.execute(relation).fetchone() == (f"{{ramsql={native_bits}/ramsql}}",)
-            assert ram.execute(relation).fetchone() == ("{ramsql=arwdDxt/ramsql}",)
+            # MAINTAIN (m) belongs to the relation default from PostgreSQL 17, in both.
+            assert ram.execute(relation).fetchone() == (f"{{ramsql={native_bits}/ramsql}}",)
             strict = "SELECT acldefault(NULL,10::oid) IS NULL, acldefault('n',NULL) IS NULL"
             assert ram.execute(strict).fetchone() == pg.execute(strict).fetchone() == (True, True)
 

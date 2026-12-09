@@ -135,6 +135,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     var wall_clock_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const wall_clock_path = try zpm.modulePath("src/platform/wall_clock.sig", &wall_clock_buf);
     _ = try ctx.addModule("wall_clock", wall_clock_path);
+    var pg_types_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const pg_types_path = try zpm.modulePath("src/db/pg_types.sig", &pg_types_buf);
     var pages_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const pages_path = try zpm.modulePath("src/platform/page_region.sig", &pages_buf);
     _ = try ctx.addModule("page_region", pages_path);
@@ -442,7 +444,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
                 .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
                 .optimize = ctx.optimize,
                 .target = null,
-                .imports = &.{ importEntry("sql", sql_path), importEntry("postgres", pg_path), importEntry("mysql", mysql_path), importEntry("tds", tds_path), importEntry("db_store", store_path), importEntry("scram", scram_path), importEntry("durable_log", durable_log_path), importEntry("db_file", db_file_path), importEntry("entropy", entropy_path), importEntry("stream_server", stream_path), importEntry("profile", profile_path), importEntry("tcp_server", tcp_path), importEntry("wall_clock", wall_clock_path) },
+                .imports = &.{ importEntry("sql", sql_path), importEntry("postgres", pg_path), importEntry("mysql", mysql_path), importEntry("tds", tds_path), importEntry("db_store", store_path), importEntry("scram", scram_path), importEntry("durable_log", durable_log_path), importEntry("db_file", db_file_path), importEntry("entropy", entropy_path), importEntry("stream_server", stream_path), importEntry("profile", profile_path), importEntry("tcp_server", tcp_path), importEntry("wall_clock", wall_clock_path), importEntry("pg_types", pg_types_path) },
                 .compiler_path = "",
             });
             const contract = try ctx.addStep("test-" ++ name, "contract-" ++ name, &runBinary);
