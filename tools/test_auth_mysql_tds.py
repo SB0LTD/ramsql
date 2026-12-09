@@ -21,6 +21,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import struct
@@ -432,6 +433,36 @@ def curve_contracts(ports, ca, user, password):
     for connect in (lambda: postgres_tls("secp384r1"), lambda: strict_socket(ports["mssql"], ca, "secp384r1")):
         refused(connect, ssl.SSLError, OSError, message="a handshake without a common group succeeded")
     clients_used.add("Python ssl limited to P-256")
+    hello_retry_contracts(ports, ca)
+
+
+def hello_retry_contracts(ports, ca):
+    """HelloRetryRequest (RFC 8446 4.1.4): OpenSSL shares a key only for its
+    first configured group, so -groups P-384:P-256 and P-384:X25519 need a
+    retry for the group RAMSQL supports; P-384 alone is refused. Skipped
+    when no openssl binary is on PATH."""
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        print("hello_retry_contracts: openssl not on PATH, skipped", file=sys.stderr)
+        return
+
+    def s_client(groups):
+        command = [openssl, "s_client", "-connect", f"127.0.0.1:{ports['postgres']}", "-starttls", "postgres",
+                   "-tls1_3", "-groups", groups, "-servername", "localhost", "-CAfile", str(ca),
+                   "-verify_return_error", "-msg"]
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        return result.returncode, result.stdout + result.stderr
+
+    for groups, name in (("P-384:P-256", ("prime256v1", "P-256", "secp256r1")), ("P-384:X25519", ("X25519",))):
+        code, output = s_client(groups)
+        hellos = re.findall(r"^<<< [^\n]*ServerHello", output, re.M)
+        negotiated = re.search(r"(?:(?:Server|Peer) Temp Key: (?:ECDH, )?|Negotiated TLS1\.3 group: )([\w-]+)", output)
+        check(code == 0 and len(hellos) == 2 and negotiated is not None and negotiated[1] in name
+              and "TLSv1.3" in output, f"openssl -groups {groups}: no HelloRetryRequest handshake ({code})")
+    code, output = s_client("P-384")
+    check(code != 0 and re.search(r"^<<< [^\n]*ServerHello", output, re.M) is None,
+          "openssl -groups P-384 completed a handshake without a common group")
+    clients_used.add("OpenSSL s_client HelloRetryRequest")
 
 
 # ---------------------------------------------------------------- roles
