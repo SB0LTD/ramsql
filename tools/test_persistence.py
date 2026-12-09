@@ -535,7 +535,11 @@ def main():
     prepared_transactions(binary, artifacts)
     out_of_line_values(binary, artifacts)
     cases += 1
-    if options.integral_prepared:
+    banked = json.loads(subprocess.run([str(binary), "--capabilities"], capture_output=True, check=True,
+                                       timeout=15).stdout).get("table_banks", False)
+    # Packed fixed-slot layouts (--table-integral-words) do not exist with
+    # table banks; tools/test_wide_schema.py replays banked storage.
+    if options.integral_prepared and not banked:
         packed = artifacts / "packed"
         packed.mkdir()
         caps = subprocess.run([str(binary), "--capabilities"], capture_output=True, check=True, timeout=15)

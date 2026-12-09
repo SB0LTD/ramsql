@@ -15,6 +15,25 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 [compatibility/release-gates.json](compatibility/release-gates.json) before it is
 published as a full release. Landed so far:
 
+- PostgreSQL-scale schemas: the default build holds 4,096 tables (up to
+  65,536 with `-Dtables`) of up to 1,600 columns, PostgreSQL's limit (were 8
+  tables of 8 columns from source and 32 of 9 in hosted archives). Table
+  banks (`-Dtable-banks`, default on; ZPM `external_schema` and
+  `external_banks`) bind two regions per database at startup instead of
+  storage for every table slot: `--table-memory` for rows, versions and
+  indexes, and `--schema-memory` for definitions. A table takes a first
+  block for `--initial-rows` rows (16) at `CREATE TABLE`, moves to larger
+  blocks as it grows up to `--rows`, and returns them at `DROP TABLE`.
+  `--storage-stats` prints the memory in use whenever the server goes idle,
+  and `--capabilities` reports both regions. A full region fails the
+  statement with 53200 and the server keeps working. New build options
+  `-Dkey-columns` (32) and `-Dview-dependencies` (256). Startup RSS is about
+  38 MiB (18 MiB with eight fixed slots); 2,100 small tables take about
+  57 MB of table and schema memory plus their GROUP BY synopses (about
+  214 KB a table). `-Dtable-banks=false` keeps the fixed-slot layout and
+  its per-slot options. See
+  [CAPACITY.md](CAPACITY.md#table-and-schema-memory-table-banks).
+
 - Built with Sig 0.6.9 (hosted SDKs, public runtime and the SB0 native compiler
   source, cd187cf), up from 0.6.7. The SB0 compiler built from that source still
   names itself "0.6.3-ramsql-native" (a fixed label in Sig's build script, fixed

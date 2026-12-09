@@ -24,7 +24,7 @@ from release_matrix import ROOT, SIG_ASSET, SIG_SHA256, SIG_TAG, TARGETS, NATIVE
 from qualify_postgres import validate_bundle as validate_qualification_bundle
 
 HOSTED_RUNTIME_TESTS = ["tools/test_cli.py", "tools/test_server.py", "tools/test_clients.py",
-                        "tools/test_auth.py", "tools/test_auth_mysql_tds.py", "tools/test_postgres_tls.py", "tools/test_persistence.py", "tools/test_checkpoint_runtime.py", "tools/test_capacity.py", "tools/test_beta.py", "tools/test_reviewer_runtime.py", "tools/test_workers.py", "tools/test_mixed_concurrency.py", "tools/test_machine_capacity.py", "tools/test_streamed_joins.py", "tools/test_database_cluster.py",
+                        "tools/test_auth.py", "tools/test_auth_mysql_tds.py", "tools/test_postgres_tls.py", "tools/test_persistence.py", "tools/test_checkpoint_runtime.py", "tools/test_capacity.py", "tools/test_beta.py", "tools/test_reviewer_runtime.py", "tools/test_workers.py", "tools/test_mixed_concurrency.py", "tools/test_wide_schema.py", "tools/test_machine_capacity.py", "tools/test_streamed_joins.py", "tools/test_database_cluster.py",
                         "tools/test_lazy_blocks.py", "tools/test_statement_reuse.py", "tools/test_pk_path.py", "tools/test_response_path.py", "tools/test_abandoned.py", "tools/test_result_streaming.py"]
 
 

@@ -196,16 +196,22 @@ def main():
         with running_ramsql(binary,extra_arguments=bank_args,data_path=wal,create_data=True) as conn:
             with psycopg.connect(**conn,prepare_threshold=None) as db:
                 seed(db)
-                try:
+                if caps.get('table_banks'):
+                    # Table banks: the list plans table memory; a table grows
+                    # past its first block up to the largest entry.
                     db.execute('INSERT INTO products VALUES(16,99)',prepare=False)
-                    raise AssertionError('table bank capacity ignored')
-                except psycopg.Error as error:
-                    assert error.sqlstate in ('54000','53200'),error
-                assert db.execute('SELECT COUNT(*) FROM products').fetchone()==(16,)
+                else:
+                    try:
+                        db.execute('INSERT INTO products VALUES(16,99)',prepare=False)
+                        raise AssertionError('table bank capacity ignored')
+                    except psycopg.Error as error:
+                        assert error.sqlstate in ('54000','53200'),error
+                products=17 if caps.get('table_banks') else 16
+                assert db.execute('SELECT COUNT(*) FROM products').fetchone()==(products,)
         with running_ramsql(binary,extra_arguments=bank_args,data_path=wal) as conn:
             with psycopg.connect(**conn) as db:
                 assert db.execute('SELECT COUNT(*) FROM sales').fetchone()==(5000,)
-                assert db.execute('SELECT COUNT(*) FROM products').fetchone()==(16,)
+                assert db.execute('SELECT COUNT(*) FROM products').fetchone()==(products,)
     if args.require_hosted_profile:
         prove_hosted_profile(binary, caps, psycopg)
     print(json.dumps(dict(suite='reviewer-runtime',passed=True,seed_rows=5000,

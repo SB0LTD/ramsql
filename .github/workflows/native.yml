@@ -347,6 +347,9 @@ jobs:
         run: |
           python tools/test_mixed_concurrency.py --seconds 20
           python tools/test_mixed_concurrency.py --seconds 20 --writers 8 --readers 24 --read-cache-bytes ''
+      - name: Require thousands of tables and 1600-column tables in table and schema memory
+        if: matrix.lane == 'durability'
+        run: python tools/test_wide_schema.py
 
       - name: Test durable commits, process crashes, corruption and offline restore
         if: matrix.lane == 'durability'

@@ -67,13 +67,18 @@ def main():
     # Admission charges each client its bounded working set (server lane,
     # B12 wave 7), not its whole result and response reservation.
     per_client=caps['admission_bytes_per_client']+128*1024
+    # Table banks: the server writes its 4,096 table descriptors and the
+    # schema region's relation table at startup (about 21 MiB more resident
+    # than eight fixed slots), which the --machine-capacity process never
+    # touches.
+    fixed=16*1024**2 if caps.get('table_banks') else 0
     for workers in (1,4):
         if workers>1:
             if not caps['native_workers_available']:
                 continue
         fixture=report('--max-clients','8','--workers',str(workers))
         existing=max(fixture['process_committed'],fixture['process_resident'])
-        byte_cap=existing+fixture['startup_region_bytes']+per_client*2+max(16*1024**2,per_client//2)
+        byte_cap=existing+fixture['startup_region_bytes']+per_client*2+max(16*1024**2,per_client//2)+fixed
         with Server(binary,max_clients=8,extra_arguments=('--memory-budget',str(byte_cap),
                     '--os-headroom',str(32*1024**2),'--workers',str(workers))) as server:
             held=[]

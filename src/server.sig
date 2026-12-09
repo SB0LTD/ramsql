@@ -41,6 +41,17 @@ const postgres_tls = @import("postgres_tls.sig");
 
 pub const Protocol = enum { postgres, mysql, mssql };
 pub const table_capacity = profile.tables;
+/// Table banks (-Dtable-banks, ZPM Config.external_banks + external_schema):
+/// each database binds a table-storage region (--table-memory) and a schema
+/// region (--schema-memory) at startup; tables take their storage and
+/// definitions from them when created and return them when dropped.
+pub const table_banks = profile.table_banks;
+/// Tables the default --table-memory holds at --rows rows each: the slot
+/// count of the former default build, whose storage was reserved per slot.
+pub const default_bank_tables: usize = 8;
+pub const default_initial_rows: usize = 16;
+/// Columns per table slot the default --schema-memory holds on average.
+pub const default_schema_columns: usize = 16;
 pub const Options = struct {
     protocol: Protocol = .postgres,
     postgres_compat: stores.PostgresVersion = .pg18,
@@ -74,6 +85,9 @@ pub const Options = struct {
     /// Print each reactor's socket/request counters (one JSON line on
     /// stderr) whenever it becomes idle (diagnostics and contracts).
     reactor_stats: bool = false,
+    /// Print the primary database's table storage and schema memory in
+    /// use (one JSON line on stderr) whenever a reactor becomes idle.
+    storage_stats: bool = false,
     /// Linux placement within an existing one-CPU-per-worker mask.
     reactor_cpu_locality: bool = false,
     /// Linux: back large fully charged regions (the store) with transparent
@@ -92,9 +106,23 @@ pub const Options = struct {
     storage_rows: usize = profile.rows,
     large_object_pages: usize = 0,
     storage_versions: ?usize = null,
-    table_rows: ?[profile.tables]usize = null,
-    table_versions: ?[profile.tables]usize = null,
-    table_integral_words: ?[profile.tables]usize = null,
+    /// One entry per table slot (table banks: at most one per slot; each
+    /// sizes the first table created in that slot, which then grows).
+    table_rows: ?[]const usize = null,
+    table_versions: ?[]const usize = null,
+    table_integral_words: ?[]const usize = null,
+    /// Table banks: bytes of each database's table-storage region (row
+    /// slots, versions, row and key indexes, index runs; typed rows are
+    /// charged separately when a table is created). null: room for
+    /// default_bank_tables tables of --rows rows with every index.
+    table_memory: ?usize = null,
+    /// Table banks: bytes of each database's schema region (catalog
+    /// relations and table definitions). null: every table slot with
+    /// default_schema_columns columns on average.
+    schema_memory: ?usize = null,
+    /// Table banks: row slots a new table starts with; it moves to a block
+    /// twice as large when full, up to --rows. null: min(64, --rows).
+    initial_rows: ?usize = null,
     /// Row storage of table slots: typed rows sized by each table's schema
     /// (default where the build has typed banks), or dense rows of the
     /// compiled width. Null picks the default.
@@ -149,6 +177,13 @@ pub const default_timezone_dir: ?[]const u8 = if (@import("builtin").os.tag == .
 const config: sql.Config = storageConfig(.{
     .product = "RamSQL " ++ @import("ramsql").version,
     .external_storage = true,
+    // Table banks (-Dtable-banks): definitions and table storage come from
+    // runtime regions bound per database (bindSchemaMemory,
+    // bindBankMemory), sized by --schema-memory and --table-memory.
+    .external_schema = profile.table_banks,
+    .external_banks = profile.table_banks,
+    .key_columns = profile.key_columns,
+    .view_dependencies = profile.view_dependencies,
     .external_workspace = true,
     .external_results = true,
     .tables = profile.tables,
@@ -249,7 +284,9 @@ const config: sql.Config = storageConfig(.{
     .rollup_columns = profile.rollup_columns,
 });
 comptime {
-    if (profile.sequences < profile.tables) @compileError("-Dsequences must be at least -Dtables (SERIAL / IDENTITY per table)");
+    // ZPM write sets name a sequence in a byte: past 255 tables, SERIAL and
+    // IDENTITY columns share the 255 sequence slots.
+    if (profile.sequences < @min(profile.tables, 255)) @compileError("-Dsequences must be at least min(-Dtables, 255) (SERIAL / IDENTITY per table)");
 }
 
 fn storageConfig(defaults: sql.Config) sql.Config {
@@ -364,6 +401,7 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     const s = reactor_stats;
     reactor_stats = .{};
     const plans = readerCounts(reader);
+    if (s.exclusive != 0) reportStorageStats();
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
     var buffer: [768]u8 = undefined;
     const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d}}}}}\n", .{
@@ -2902,6 +2940,7 @@ const Reactor = struct {
 fn runInline(options: Options, listener: tcp.Socket) !void {
     reactor_count = 1;
     reactor_stats_enabled = options.reactor_stats;
+    storage_stats_enabled = options.storage_stats;
     reactor_stop.store(false, .release);
     data_gate = .init(1);
     execution_activity = .init(1);
@@ -2913,6 +2952,7 @@ fn runInline(options: Options, listener: tcp.Socket) !void {
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
     reactor_count = options.workers;
     reactor_stats_enabled = options.reactor_stats;
+    storage_stats_enabled = options.storage_stats;
     reactor_stop.store(false, .release); reactor_failed.store(false, .release);
     data_gate = .init(reactor_count);
     execution_activity = .init(reactor_count);
@@ -3066,6 +3106,12 @@ pub const RowStorage = enum { typed, dense };
 /// Typed rows unless the options ask for dense rows, fixed integral banks
 /// (--table-integral-words) or a shared table map (dense layout).
 pub fn typedRowStorage(options: Options) !bool {
+    // Table banks keep every table typed: a dense row takes the compiled
+    // column width per version.
+    if (comptime table_banks) {
+        if (options.row_storage == .dense or options.table_integral_words != null or options.table_map_fd != null) return error.InvalidServerOptions;
+        return true;
+    }
     const available = profile.integral_version_banks and options.table_integral_words == null and options.table_map_fd == null;
     if (options.row_storage) |choice| {
         if (choice == .typed and !available) return error.InvalidServerOptions;
@@ -3079,11 +3125,31 @@ pub fn typedRowStorage(options: Options) !bool {
 /// schema of about a dozen numeric and short text columns packs into it.
 pub const auto_typed_row_bytes: u64 = 256;
 
+const BankPolicy = if (table_banks) Raw.BankPolicy else void;
+const SchemaBudget = if (table_banks) Raw.SchemaBudget else void;
+
 const StoragePlan = struct {
     typed_rows: bool = false,
     max_rows: usize,
     versions: usize,
-    budgets: [profile.tables]Raw.TableBudget,
+    /// Per-slot storage (no table banks): every slot's rows and versions.
+    budgets: if (table_banks) void else [profile.tables]Raw.TableBudget,
+    /// Table banks: the storage a new table takes and may grow to, the
+    /// region bindBankMemory binds at the front (query references, then
+    /// table_arena_words of table storage), the schema region after it, and
+    /// the replay overlay's column pool (a base image restores its whole
+    /// schema through it) after the replay overlay.
+    bank_policy: BankPolicy,
+    table_arena_words: usize = 0,
+    schema_budget: SchemaBudget,
+    schema_start: usize = 0,
+    schema_bytes: usize = 0,
+    replay_columns_start: usize = 0,
+    replay_columns: usize = 0,
+    /// Table banks: --table-rows / --table-versions size the first table
+    /// created in each listed slot.
+    first_rows: ?[]const usize = null,
+    first_versions: ?[]const usize = null,
     refs: usize,
     bytes: usize,
     table_bytes: usize,
@@ -3176,6 +3242,82 @@ fn valuePlan(options: Options) !ValuePlan {
     return .{ .heap = heap, .scratch = scratch, .max_value = max_value, .result = max_value };
 }
 
+const BankSizing = struct { policy: BankPolicy, max_versions: usize, arena_words: usize, schema: SchemaBudget, schema_bytes: usize };
+
+/// Table banks: the storage policy, table-storage arena and schema region
+/// every database binds (CAPACITY.md, Table banks).
+///   - --rows is the most rows one table holds (BankPolicy.max_rows) and
+///     still sizes what follows the largest table (query references, write
+///     sets, the replay overlay); --versions its versions.
+///   - A new table starts with --initial-rows row slots (versions in the
+///     same proportion) and moves to a block twice as large when full.
+///   - --table-memory is the arena all tables share; by default it holds
+///     default_bank_tables tables of --rows rows with every index, the
+///     storage the former default build reserved. --table-rows lists
+///     instead size it as the sum of the listed slots and size the first
+///     table created in each.
+///   - --schema-memory holds the catalog relations and the definitions of
+///     every table; by default every slot with default_schema_columns
+///     columns on average. An explicit size is split by the largest column
+///     budget that fits.
+fn bankPlan(options: Options) !BankSizing {
+    if (comptime !table_banks) unreachable;
+    if (options.table_versions != null and (options.table_rows == null or options.table_rows.?.len != options.table_versions.?.len)) return error.InvalidServerOptions;
+    var max_rows = options.storage_rows;
+    var max_versions = options.storage_versions orelse if (max_rows == profile.rows) profile.versions else max_rows *| 2;
+    if (options.table_rows) |list| for (list, 0..) |rows, index| {
+        const versions = if (options.table_versions) |values| values[index] else rows *| 2;
+        if (rows == 0 or rows > 0x3fffffff or versions <= rows or versions > 0x7fffffff) return error.InvalidServerOptions;
+        max_rows = @max(max_rows, rows);
+        max_versions = @max(max_versions, versions);
+    };
+    if (max_rows == 0 or max_rows > 0x3fffffff or max_versions <= max_rows or max_versions > 0x7fffffff) return error.InvalidServerOptions;
+    const initial = options.initial_rows orelse @min(default_initial_rows, max_rows);
+    if (initial == 0 or initial > max_rows) return error.InvalidServerOptions;
+    const proportional: u128 = (@as(u128, initial) * max_versions + max_rows - 1) / max_rows;
+    const policy: Raw.BankPolicy = .{ .rows = initial, .versions = @intCast(@max(@as(u128, initial) + 1, proportional)), .max_rows = max_rows, .typed_rows = true };
+    if (!policy.valid()) return error.InvalidServerOptions;
+    const indexes = config.external_indexes;
+    const smallest = Raw.tableBankWords(policy, initial, 0, 0) catch return error.InvalidServerOptions;
+    const arena_words = if (options.table_memory) |bytes| bytes / 8 else planned: {
+        var words: usize = 0;
+        if (options.table_rows) |list| {
+            for (list, 0..) |rows, index| {
+                const versions = if (options.table_versions) |values| values[index] else rows * 2;
+                words = try std.math.add(usize, words, Raw.tableBankWords(policy, rows, versions, indexes) catch return error.InvalidServerOptions);
+            }
+        } else {
+            // Room for default_bank_tables tables at --rows, plus every
+            // table slot at its first block.
+            words = try std.math.mul(usize, default_bank_tables, Raw.tableBankWords(policy, max_rows, max_versions, indexes) catch return error.InvalidServerOptions);
+            words = try std.math.add(usize, words, try std.math.mul(usize, config.tables, smallest));
+        }
+        break :planned words;
+    };
+    if (arena_words < smallest or arena_words > (1 << 40) / 8) return error.InvalidServerOptions;
+    var schema: Raw.SchemaBudget = .{ .tables = config.tables, .columns = config.tables * default_schema_columns };
+    schema.view_bytes = schema.columns * 8;
+    var schema_bytes = Raw.schemaBytes(schema) catch return error.InvalidServerOptions;
+    if (options.schema_memory) |bytes| {
+        // The largest column budget whose relations and definition arena fit.
+        const Fit = struct {
+            fn bytesFor(columns: usize) ?usize {
+                return Raw.schemaBytes(.{ .tables = config.tables, .columns = columns, .view_bytes = columns * 8 }) catch null;
+            }
+        };
+        var low: usize = config.columns;
+        var high: usize = 1 << 30;
+        if ((Fit.bytesFor(low) orelse return error.InvalidServerOptions) > bytes or bytes > 1 << 40) return error.InvalidServerOptions;
+        while (low < high) {
+            const middle = low + (high - low + 1) / 2;
+            if ((Fit.bytesFor(middle) orelse std.math.maxInt(usize)) <= bytes) low = middle else high = middle - 1;
+        }
+        schema = .{ .tables = config.tables, .columns = low, .view_bytes = low * 8 };
+        schema_bytes = bytes;
+    }
+    return .{ .policy = policy, .max_versions = max_versions, .arena_words = arena_words, .schema = schema, .schema_bytes = schema_bytes };
+}
+
 fn storagePlan(options: Options) !StoragePlan {
     if ((options.checkpoint_stem == null) != (options.checkpoint_id == null) or
         (options.checkpoint_every != 0 and options.checkpoint_stem == null)) return error.InvalidServerOptions;
@@ -3196,42 +3338,68 @@ fn storagePlan(options: Options) !StoragePlan {
     }
     if (options.storage_rows == 0 or options.storage_rows > 0x3fffffff) return error.InvalidServerOptions;
     if ((options.fact_summaries orelse 0) > profile.fact_summaries) return error.InvalidServerOptions;
-    var budgets: [profile.tables]Raw.TableBudget = undefined;
     const typed_rows = try typedRowStorage(options);
     var max_rows: usize = 0; var max_versions: usize = 0;
-    var typed_banks = false;
     var has_large_projection = false;
-    for (&budgets,0..) |*budget,index| {
-        const rows = if (options.table_rows) |values| values[index] else options.storage_rows;
-        if (rows == 0 or rows > 0x3fffffff) return error.InvalidServerOptions;
-        const versions = if (options.table_versions) |values| values[index] else options.storage_versions orelse if (rows == profile.rows) profile.versions else rows * 2;
-        if (versions <= rows or versions > 0x7fffffff) return error.InvalidServerOptions;
-        budget.* = .{ .rows=rows, .versions=versions };
-        if (comptime profile.integral_version_banks) {
-            if (options.table_integral_words) |words| budget.integral_row_words = words[index];
-            budget.typed_rows = typed_rows;
-        }
-        if (budget.integral_row_words != 0) {
-            typed_banks = true;
-            budget.mixed_version_rows = options.mixed_version_banks;
-            budget.hash_load = if (options.packed_hash_load_75) .three_quarters else .half;
-            if (options.typed_bank_memory_profile) {
-                budget.omit_compact_scan = true;
-                budget.secondary_hashes = 0;
+    var budgets: if (table_banks) void else [profile.tables]Raw.TableBudget = undefined;
+    var bank_policy: BankPolicy = undefined;
+    var schema_budget: SchemaBudget = undefined;
+    var table_arena_words: usize = 0;
+    var ref_count: usize = 0;
+    var table_bytes: usize = 0;
+    var schema_start: usize = 0;
+    var schema_bytes: usize = 0;
+    _ = .{ &budgets, &bank_policy, &schema_budget };
+    if (comptime table_banks) {
+        const banked = try bankPlan(options);
+        max_rows = banked.policy.max_rows;
+        max_versions = banked.max_versions;
+        bank_policy = banked.policy;
+        schema_budget = banked.schema;
+        table_arena_words = banked.arena_words;
+        schema_bytes = banked.schema_bytes;
+        has_large_projection = max_rows >= projected_cache_min_scan_rows;
+        const workspace_refs = Raw.queryReferenceCount(options.work_rows) catch return error.InvalidServerOptions;
+        ref_count = @max(max_rows * 4, workspace_refs);
+        table_bytes = Raw.bankBytes(ref_count, table_arena_words) catch return error.InvalidServerOptions;
+        schema_start = std.mem.alignForward(usize, table_bytes, 64);
+    } else {
+        var typed_banks = false;
+        for (&budgets,0..) |*budget,index| {
+            const rows = if (options.table_rows) |values| values[index] else options.storage_rows;
+            if (rows == 0 or rows > 0x3fffffff) return error.InvalidServerOptions;
+            const versions = if (options.table_versions) |values| values[index] else options.storage_versions orelse if (rows == profile.rows) profile.versions else rows * 2;
+            if (versions <= rows or versions > 0x7fffffff) return error.InvalidServerOptions;
+            budget.* = .{ .rows=rows, .versions=versions };
+            if (comptime profile.integral_version_banks) {
+                if (options.table_integral_words) |words| budget.integral_row_words = words[index];
+                budget.typed_rows = typed_rows;
             }
+            if (budget.integral_row_words != 0) {
+                typed_banks = true;
+                budget.mixed_version_rows = options.mixed_version_banks;
+                budget.hash_load = if (options.packed_hash_load_75) .three_quarters else .half;
+                if (options.typed_bank_memory_profile) {
+                    budget.omit_compact_scan = true;
+                    budget.secondary_hashes = 0;
+                }
+            }
+            if (!budget.omit_compact_scan and rows >= projected_cache_min_scan_rows) has_large_projection = true;
+            max_rows=@max(max_rows,rows); max_versions=@max(max_versions,versions);
         }
-        if (!budget.omit_compact_scan and rows >= projected_cache_min_scan_rows) has_large_projection = true;
-        max_rows=@max(max_rows,rows); max_versions=@max(max_versions,versions);
+        if ((options.mixed_version_banks or options.typed_bank_memory_profile or options.packed_hash_load_75) and !typed_banks)
+            return error.InvalidServerOptions;
+        const workspace_refs = Raw.queryReferenceCount(options.work_rows) catch return error.InvalidServerOptions;
+        ref_count = if (options.typed_bank_memory_profile) options.query_refs orelse workspace_refs else @max(max_rows * 4, workspace_refs);
+        table_bytes = try Raw.backingBytesFor(budgets, ref_count);
+        schema_start = table_bytes;
     }
-    if ((options.mixed_version_banks or options.typed_bank_memory_profile or options.packed_hash_load_75) and !typed_banks)
-        return error.InvalidServerOptions;
-    const workspace_refs = Raw.queryReferenceCount(options.work_rows) catch return error.InvalidServerOptions;
-    const ref_count = if (options.typed_bank_memory_profile) options.query_refs orelse workspace_refs else @max(max_rows * 4, workspace_refs);
-    const table_bytes = try Raw.backingBytesFor(budgets, ref_count);
+    // The schema region (table banks) follows the table storage.
+    const tables_end = try std.math.add(usize, schema_start, schema_bytes);
     const PageLayout = sql.large_object_pages.Layout;
     const large_object_layout = if (options.large_object_pages == 0) null else try PageLayout.plan(options.large_object_pages);
-    const padding = if (large_object_layout != null) (0 -% table_bytes) & (PageLayout.alignment - 1) else 0;
-    const large_object_start = try std.math.add(usize, table_bytes, padding);
+    const padding = if (large_object_layout != null) (0 -% tables_end) & (PageLayout.alignment - 1) else 0;
+    const large_object_start = try std.math.add(usize, tables_end, padding);
     const large_object_end = try std.math.add(usize, large_object_start, if (large_object_layout) |layout| layout.bytes else 0);
     // Write sets follow the largest table's version arena, up to 1,048,576
     // entries: one transaction can rewrite that table (UPDATE / DELETE /
@@ -3260,10 +3428,18 @@ fn storagePlan(options: Options) !StoragePlan {
     // Both bindings align inside their own slack: no padding that would
     // depend on the table layout.
     const replay_start = write_set_end;
-    const replay_end = try std.math.add(usize, replay_start, Raw.replayScratchBytes(replay_entries) catch return error.InvalidServerOptions);
+    const replay_scratch_end = try std.math.add(usize, replay_start, Raw.replayScratchBytes(replay_entries) catch return error.InvalidServerOptions);
+    // Table banks: the replay overlay's column pool holds the definitions a
+    // record (or a base image, the whole schema) creates or alters.
+    const replay_columns: usize = if (comptime table_banks) schema_budget.columns else 0;
+    const replay_columns_start = if (comptime table_banks) std.mem.alignForward(usize, replay_scratch_end, @alignOf(Raw.Column)) else replay_scratch_end;
+    const replay_end = try std.math.add(usize, replay_columns_start, try std.math.mul(usize, replay_columns, if (comptime table_banks) @sizeOf(Raw.Column) else 0));
     // One cursor or loop query holds at most --result-rows rows; twice that
     // lets one fill a whole result within its fair share of the pool.
-    const cursor_rows = options.cursor_rows orelse @max(profile.cursor_rows, options.result_rows *| 2);
+    // ZPM keeps a cursor row at -Dcolumns cells: past 48 columns (the
+    // result width) the default keeps the bytes of that many 48-cell rows.
+    const cursor_rows = options.cursor_rows orelse
+        @max(1, @max(profile.cursor_rows, options.result_rows *| 2) / config.columns * @min(48, config.columns));
     const cursor_start = replay_end;
     const cursor_end = try std.math.add(usize, cursor_start, Raw.cursorBytes(cursor_rows) catch return error.InvalidServerOptions);
     // Value heap blocks are 16-byte units: both regions start aligned.
@@ -3271,6 +3447,10 @@ fn storagePlan(options: Options) !StoragePlan {
     const value_scratch_start = std.mem.alignForward(usize, try std.math.add(usize, value_heap_start, values.heap), 16);
     const bytes = if (values.heap == 0) cursor_end else try std.math.add(usize, value_scratch_start, values.scratch);
     return .{ .typed_rows = typed_rows, .max_rows=max_rows, .versions = max_versions, .budgets=budgets, .refs = ref_count, .bytes = bytes,
+        .bank_policy = bank_policy, .table_arena_words = table_arena_words, .schema_budget = schema_budget,
+        .schema_start = schema_start, .schema_bytes = schema_bytes,
+        .replay_columns_start = replay_columns_start, .replay_columns = replay_columns,
+        .first_rows = if (table_banks) options.table_rows else null, .first_versions = if (table_banks) options.table_versions else null,
         .values = values, .cursor_end = cursor_end, .value_heap_start = value_heap_start, .value_scratch_start = value_scratch_start,
         .table_bytes = table_bytes, .large_object_layout = large_object_layout, .large_object_start = large_object_start,
         .write_set_start = write_set_start, .replay_start = replay_start, .replay_entries = replay_entries,
@@ -3308,6 +3488,68 @@ fn readContextPayload(options: Options, plan: *const StoragePlan) !usize {
     return read_payload[0];
 }
 
+/// Table banks in --capabilities: the regions every database binds and the
+/// storage a new and a full table take. `database_bytes` is the inline
+/// state of one database (both modes).
+fn writeBankDetails(out: sig.io.File, plan: *const StoragePlan) !void {
+    var buffer: [1024]u8 = undefined;
+    if (comptime !table_banks) {
+        try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer, ",\"table_banks\":false,\"database_bytes\":{d}", .{@sizeOf(Raw)}));
+        return;
+    }
+    const policy = plan.bank_policy;
+    const new_table = (Raw.tableBankWords(policy, policy.rows, 0, 0) catch 0) * 8;
+    const full_table = (Raw.tableBankWords(policy, policy.max_rows, plan.versions, config.external_indexes) catch 0) * 8;
+    try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
+        ",\"table_banks\":true,\"database_bytes\":{d},\"table_memory_bytes\":{d},\"table_region_bytes\":{d},\"initial_rows\":{d},\"initial_versions\":{d},\"max_rows_per_table\":{d}," ++
+        "\"new_table_bank_bytes\":{d},\"full_table_bank_bytes\":{d},\"schema_memory_bytes\":{d},\"schema_tables\":{d},\"schema_columns\":{d},\"schema_view_bytes\":{d}," ++
+        "\"replay_column_pool_bytes\":{d},\"key_columns\":{d},\"view_dependencies\":{d}",
+        .{ @sizeOf(Raw), plan.table_arena_words * 8, plan.table_bytes, policy.rows, policy.versions, policy.max_rows,
+            new_table, full_table, plan.schema_bytes, plan.schema_budget.tables, plan.schema_budget.columns, plan.schema_budget.view_bytes,
+            plan.replay_columns * @sizeOf(Raw.Column), profile.key_columns, profile.view_dependencies }));
+}
+
+var storage_stats_enabled = false;
+
+/// --storage-stats: the primary database's table storage and schema
+/// memory in use, typed-row blocks and the memory ledger, read under the
+/// store lock.
+fn reportStorageStats() void {
+    if (!storage_stats_enabled) return;
+    var buffer: [1024]u8 = undefined;
+    lockStore();
+    const database = &store.database;
+    var tables: usize = 0;
+    for (database.tables[0..]) |*table| {
+        if (table.live) tables += 1;
+    }
+    const line = if (comptime table_banks) blk: {
+        const bank = database.bankUsage();
+        const schema = database.schemaUsage();
+        break :blk std.fmt.bufPrint(&buffer,
+            "{{\"storage_stats\":{{\"tables\":{d},\"table_region_bytes\":{d},\"table_arena_bytes\":{d},\"table_used_bytes\":{d},\"table_peak_bytes\":{d},\"table_blocks\":{d},\"table_free_pieces\":{d},\"table_largest_free_bytes\":{d},\"tables_moved\":{d},\"table_refusals\":{d}," ++
+            "\"schema_catalog_bytes\":{d},\"schema_arena_bytes\":{d},\"schema_used_bytes\":{d},\"schema_peak_bytes\":{d},\"schema_blocks\":{d},\"schema_free_pieces\":{d},\"typed_row_blocks\":{d},\"typed_row_bytes\":{d},\"ledger_used_bytes\":{d},\"ledger_limit_bytes\":{d}}}}}\n",
+            .{ tables, bank.region_bytes, bank.arena_words * 8, bank.used_words * 8, bank.peak_words * 8, bank.blocks, bank.free_pieces, bank.largest_free_words * 8, bank.grown, bank.refused,
+                schema.catalog_bytes, schema.arena_words * 8, schema.used_words * 8, schema.peak_words * 8, schema.blocks, schema.free_pieces,
+                typedRowBlocks().count, typedRowBlocks().bytes, memory_ledger.stats().used, memory_ledger.stats().limit }) catch null;
+    } else std.fmt.bufPrint(&buffer, "{{\"storage_stats\":{{\"tables\":{d},\"typed_row_blocks\":{d},\"typed_row_bytes\":{d},\"ledger_used_bytes\":{d},\"ledger_limit_bytes\":{d}}}}}\n",
+        .{ tables, typedRowBlocks().count, typedRowBlocks().bytes, memory_ledger.stats().used, memory_ledger.stats().limit }) catch null;
+    unlockStore();
+    if (line) |text| sig.io.File.stderr().writeStreamingAll(.{}, text) catch {};
+}
+
+fn typedRowBlocks() struct { count: usize, bytes: usize } {
+    lockMemory();
+    defer unlockMemory();
+    var count: usize = 0;
+    var bytes: usize = 0;
+    for (&row_arena_slots) |*slot| if (slot.region) |region| {
+        count += 1;
+        bytes += region.bytes.len;
+    };
+    return .{ .count = count, .bytes = bytes };
+}
+
 fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StoragePlan, read_payload: usize) !void {
     var buffer: [512]u8 = undefined;
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
@@ -3326,15 +3568,17 @@ fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StorageP
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"typed_bank_memory_profile\":{s},\"query_refs\":{d},\"query_reference_bytes\":{d},\"read_context_payload_bytes_per_worker\":{d},\"max_prepared_transactions\":{d},\"prepared_transactions_ceiling\":{d},\"database_cluster\":{s},\"cluster_database_ceiling\":{d},\"compact_version_stamps\":{s},\"storage_version_bytes\":{d},\"packed_hash_load_percent\":{d},\"table_storage\":[",
         .{ if (options.typed_bank_memory_profile) "true" else "false", plan.refs, plan.refs * @sizeOf(u32), read_payload, options.max_prepared_transactions, Store.prepared_capacity - 1, if (options.database_cluster) "true" else "false", cluster_capacity, if (profile.compact_version_stamps) "true" else "false", @sizeOf(Raw.StorageVersion), @as(u8, if (options.packed_hash_load_75) 75 else 50) }));
-    for (plan.budgets, 0..) |budget, index| {
+    if (comptime !table_banks) for (plan.budgets, 0..) |budget, index| {
         if (index != 0) try out.writeStreamingAll(.{}, ",");
         const scan = config.compact_integral_scans and !budget.omit_compact_scan;
         try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
             "{{\"rows\":{d},\"versions\":{d},\"integral_row_words\":{d},\"committed_scan_projection\":{s},\"secondary_hashes\":{d}}}",
             .{ budget.rows, budget.versions, budget.integral_row_words, if (scan) "true" else "false", budget.secondary_hashes orelse config.external_indexes }));
-    }
+    };
+    try out.writeStreamingAll(.{}, "]");
+    try writeBankDetails(out, plan);
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
-        "],\"read_cache_bytes\":{d},\"read_cache_region_bytes\":{d},\"read_cache_entries\":{d},\"read_cache_rows_per_entry\":{d}," ++
+        ",\"read_cache_bytes\":{d},\"read_cache_region_bytes\":{d},\"read_cache_entries\":{d},\"read_cache_rows_per_entry\":{d}," ++
         "\"read_cache_projected_bytes\":{d},\"read_cache_projected_entries\":{d},\"read_cache_projected_rows_per_entry\":{d}}}\n",
         .{ plan.read_cache.bytes, plan.read_cache.region_bytes, plan.read_cache.entries, plan.read_cache.rows,
             plan.read_cache.projected_bytes, plan.read_cache.projected_entries, plan.read_cache.projected_rows }));
@@ -3418,22 +3662,34 @@ pub fn describe(requested: Options) !void {
     try out.writeStreamingAll(.{}, ",\"postgres_scram_catalog_roles\":true,\"postgres_scram_credential_limit\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{config.catalog_objects}));
     try writeSqlCapacity(out, &plan);
+    // Per-slot budgets; with table banks the --table-rows / --table-versions
+    // sizes of the first table in each listed slot (none by default).
     try out.writeStreamingAll(.{}, ",\"table_rows\":[");
-    for (plan.budgets,0..) |budget,index| {
+    if (comptime table_banks) {
+        if (plan.first_rows) |list| for (list, 0..) |rows, index| {
+            if (index!=0) try out.writeStreamingAll(.{},",");
+            try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{rows}));
+        };
+    } else for (plan.budgets,0..) |budget,index| {
         if (index!=0) try out.writeStreamingAll(.{},",");
         try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{budget.rows}));
     }
     try out.writeStreamingAll(.{},"],\"table_versions\":[");
-    for (plan.budgets,0..) |budget,index| {
+    if (comptime table_banks) {
+        if (plan.first_versions) |list| for (list, 0..) |versions, index| {
+            if (index!=0) try out.writeStreamingAll(.{},",");
+            try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{versions}));
+        };
+    } else for (plan.budgets,0..) |budget,index| {
         if (index!=0) try out.writeStreamingAll(.{},",");
         try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{budget.versions}));
     }
     try out.writeStreamingAll(.{},"],\"table_integral_words\":[");
-    for (0..profile.tables) |index| {
+    if (comptime !table_banks) for (0..profile.tables) |index| {
         if (index!=0) try out.writeStreamingAll(.{},",");
         const words = if (options.table_integral_words) |values| values[index] else 0;
         try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{words}));
-    }
+    };
     var policy_buffer:[384]u8=undefined;
     try out.writeStreamingAll(.{},try std.fmt.bufPrint(&policy_buffer,
         "],\"integral_version_banks\":{s},\"server_region_budgeting\":true,\"memory_budget_bytes\":{?d},\"os_headroom_bytes\":{?d},\"parallel_extended_reads\":{s}",
@@ -3748,9 +4004,12 @@ fn autoClientCeiling(options: Options) usize {
 fn autoPeak(options: Options, plan: *const StoragePlan, startup: machine_capacity.StartupCharges) !u64 {
     const peak = try expandedClientCharge(options, plan, startup);
     if (!plan.typed_rows) return peak;
-    // Typed rows are charged at CREATE TABLE: keep room for every slot.
+    // Typed rows are charged at CREATE TABLE: keep room for every slot
+    // (table banks: for the tables the default --table-memory holds).
     var rows_bytes: u64 = 0;
-    for (plan.budgets) |budget| rows_bytes = try std.math.add(u64, rows_bytes, try std.math.mul(u64, budget.versions, auto_typed_row_bytes));
+    if (comptime table_banks) {
+        rows_bytes = try std.math.mul(u64, try std.math.mul(u64, default_bank_tables, plan.versions), auto_typed_row_bytes);
+    } else for (plan.budgets) |budget| rows_bytes = try std.math.add(u64, rows_bytes, try std.math.mul(u64, budget.versions, auto_typed_row_bytes));
     return std.math.add(u64, peak, rows_bytes);
 }
 
@@ -3931,7 +4190,16 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
     // Start the private part on the original page boundary so every
     // existing subregion keeps the alignment used by the storage planner.
     const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
-    try database.bindMemoryFor(shared_tables orelse bytes[0..plan.table_bytes], plan.budgets, plan.refs);
+    if (comptime table_banks) {
+        // No table holds storage or a definition until it is created.
+        try database.bindBankMemory(bytes[0..plan.table_bytes], plan.bank_policy, plan.refs);
+        try database.bindSchemaMemory(bytes[plan.schema_start..][0..plan.schema_bytes], plan.schema_budget);
+        // --table-rows: the first table created in each listed slot starts
+        // at its size (bindBankMemory cleared every slot's plan).
+        if (plan.first_rows) |list| for (list, 0..) |rows, slot| {
+            database.tables[slot].bank_plan = .{ .rows = rows, .versions = if (plan.first_versions) |versions| versions[slot] else 0 };
+        };
+    } else try database.bindMemoryFor(shared_tables orelse bytes[0..plan.table_bytes], plan.budgets, plan.refs);
     if (plan.typed_rows) database.bindRowArenas(&row_arenas);
     if (comptime @hasDecl(Raw, "bindResultOrderMemory")) database.bindResultOrderMemory(&result_order_memory);
     if (plan.large_object_layout) |layout| {
@@ -3939,7 +4207,11 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
     }
     try database.bindWriteSets(bytes[plan.write_set_start - skip..plan.replay_start - skip], .{ .entries = plan.write_base,
         .bulk_entries = if (plan.write_bulk_count != 0) plan.write_entries else 0, .bulk_count = plan.write_bulk_count });
-    try Raw.bindReplayScratch(replay, bytes[plan.replay_start - skip..plan.cursor_start - skip], plan.replay_entries);
+    try Raw.bindReplayScratch(replay, bytes[plan.replay_start - skip..plan.replay_columns_start - skip], plan.replay_entries);
+    if (comptime table_banks) {
+        const pool: [*]Raw.Column = @ptrCast(@alignCast(bytes.ptr + plan.replay_columns_start));
+        replay.bindColumns(pool[0..plan.replay_columns]);
+    }
     try database.bindCursorMemory(bytes[plan.cursor_start - skip..plan.cursor_end - skip], plan.cursor_rows);
     // Before recovery: replay stores the WAL's out-of-line values (tag 51)
     // in this heap.

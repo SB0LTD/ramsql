@@ -176,7 +176,8 @@ jobs:
           # An explicit target selects the portable CPU baseline, never the
           # build runner's native ISA. Pinned build support honors no-libc.
           args+=(-Dtarget="$TARGET_TRIPLE" -Dintegral-version-banks=true)
-          args+=(-Dtables=32 -Dcolumns=9 -Dtext-bytes=200)
+          # Table banks (the default): 4,096 tables and 1,600 columns.
+          args+=(-Dtext-bytes=200)
           if [[ "$TARGET_SLUG" == *-linux || "$TARGET_SLUG" == *-windows ]]; then
             args+=(-Dlink-libc=false)
           fi

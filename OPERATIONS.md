@@ -277,6 +277,15 @@ python create_verifier.py --output postgres.verifier
   --auth-user postgres --auth-verifier-file postgres.verifier --port 5432
 ```
 
+The default build holds 4,096 tables of up to 1,600 columns in two regions
+per database: `--table-memory` (table rows, versions and indexes) and
+`--schema-memory` (definitions). Size them for your schema, check
+`table_memory_bytes` and `schema_memory_bytes` in `--capabilities`, and use
+`--storage-stats` to watch what is in use; a full region fails the statement
+with 53200 and changes nothing. Reopen a WAL or checkpoint with regions at
+least as large as the data needs. See
+[CAPACITY.md](CAPACITY.md#table-and-schema-memory-table-banks).
+
 Pass `--create-data` only on the first start. Without it a missing data file
 (`--data`, default `ramsql.wal` relative to the working directory) fails with
 `DataFileMissing` before any listener opens and nothing is created. Startup

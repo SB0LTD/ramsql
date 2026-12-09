@@ -44,8 +44,12 @@ guarantee that every statement fits.
 
 | Option | Default | What it bounds | At the limit |
 | --- | --- | --- | --- |
-| `--rows N` | 4,096 | Stored rows per table (uniform) | 54000 (RowCapacity) |
-| `--table-rows n,...` | `--rows` | Stored rows per table slot, in CREATE order | 54000 |
+| `--rows N` | 4,096 | Stored rows per table (uniform). With table banks, the most rows one table grows to | 54000 (RowCapacity) |
+| `--table-memory SIZE` | 8 tables at `--rows` plus every table slot at its first block (29.8 MB at the defaults) | Table banks: each database's table storage region. Tables take blocks from it at `CREATE TABLE`, move to larger blocks as they grow and return them at `DROP TABLE` | 53200 (VersionCapacity) |
+| `--schema-memory SIZE` | room for every table slot with 16 columns on average (about 200 MB, resident only as used) | Table banks: each database's catalog and definition region: table definitions, column lists, view text and column summaries | 53200 (CatalogCapacity) |
+| `--initial-rows N` | 16 (at most `--rows`) | Table banks: row slots a new table starts with; it moves to a block twice as large as it grows | none |
+| `--storage-stats` | off | Prints one JSON line of table and schema memory in use whenever the server goes idle | none |
+| `--table-rows n,...` | `--rows` | Stored rows per table slot, in CREATE order. With table banks, a plan: a table grows to the largest of `--rows` and the entries, and `--table-memory` defaults to the sum of the listed tables | 54000 |
 | `--versions N` / `--table-versions n,...` | 2 x rows (8,192) | Row-version slots per table. Dead versions are reclaimed once no live snapshot can see them | 53200 (VersionCapacity) |
 | `--work-rows N` | the largest table's rows (4,096 to 1,048,576) | Query workspace rows for sorts, groups, joins, DISTINCT, windows, CTEs and set operations (2 x columns cells each). Each read worker gets its own copy | 54000 (WorkspaceCapacity) |
 | `--result-rows N` | 8,192 | Rows one statement returns (also cursors' and COPY TO's source) | 54000 (RowCapacity) |
@@ -55,7 +59,7 @@ guarantee that every statement fits.
 | `--value-heap-bytes N` | 64 MiB (0 turns out-of-line values off) | Stored values longer than `-Dtext-bytes`, all tables of one database | 53200 ("value heap exhausted"; the statement rolls back) |
 | `--max-value-bytes N` | 1 MiB (at most the heap) | One text, varchar, json, jsonb or bytea value, stored or computed; also one string literal | 54000 |
 | `--value-scratch-bytes N` | 16 x `--max-value-bytes` | Out-of-line values one statement computes, kept until it ends (per database, and per read worker) | 54000 (WorkspaceCapacity) |
-| `--cursor-rows N` | max(`-Dcursor-rows` 4,096, 2 x `--result-rows`) | Materialized cursor rows of all sessions: DECLARE and PL/pgSQL FOR loops. One cursor or loop query must also fit `--result-rows` | 54000 |
+| `--cursor-rows N` | max(`-Dcursor-rows` 4,096, 2 x `--result-rows`); past 48 columns, the same bytes in `-Dcolumns`-wide rows (480 at 1,600 columns) | Materialized cursor rows of all sessions: DECLARE and PL/pgSQL FOR loops. One cursor or loop query must also fit `--result-rows` | 54000 |
 | `--max-clients N` | 16 (1..60, or 128 with `-Dhosted-client-ceiling=128`) | Connections | 53300 |
 | `--workers auto\|N` | automatic | Socket reactors and concurrent PostgreSQL readers; writes share one SQL lane | startup error |
 | `--large-object-pages N` | 0 | Committed 2 KiB large-object pages | 54000 |
@@ -185,16 +189,19 @@ workspace, and a 1,048,576-row workspace of the hosted profile is about
 
 ## Build options
 
-Hosted release archives use the defaults below, plus `-Dtables=32
--Dcolumns=9 -Dtext-bytes=200 -Dintegral-version-banks=true`. Change any of
+Hosted release archives use the defaults below, plus `-Dtext-bytes=200
+-Dintegral-version-banks=true`. Change any of
 them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 
 ### Tables, values and statements
 
 | Option | Default | Bounds | At the limit |
 | --- | --- | --- | --- |
-| `-Dtables` | 8 (hosted 32; 1..255) | Tables, views, materialized views, partitions and every session's temporary relations, together | 54000 (TableCapacity) |
-| `-Dcolumns` | 8 (hosted 9; 1..255) | Stored columns per table, view, CTAS and VALUES row; ORDER BY / GROUP BY keys | 54000 (ColumnCapacity) |
+| `-Dtable-banks` | true | Table and schema memory bound at startup (see [Table and schema memory](#table-and-schema-memory-table-banks)). `false` restores per-slot storage with the old limits below | |
+| `-Dtables` | 4,096 with table banks (1..65,536); otherwise 8 (1..255) | Tables, views, materialized views, partitions and every session's temporary relations, together | 54000 (TableCapacity) |
+| `-Dcolumns` | 1,600 with table banks (1..1,600, PostgreSQL's limit); otherwise 8 (1..255) | Stored columns per table, view, CTAS and VALUES row; ORDER BY / GROUP BY keys | 54000 (ColumnCapacity) |
+| `-Dkey-columns` | 32 with table banks (at most `-Dcolumns`) | Columns of one primary key, unique constraint or index key (PostgreSQL: 32) | 54000 |
+| `-Dview-dependencies` | 256 with table banks (at most `-Dtables`) | Relations one view depends on | 54000 |
 | `-Dprojection-columns` | 1664 | SELECT result columns, up to 1664 (PostgreSQL's target-list limit). Result storage is sized at 48 cells a row; a wider row takes more of it | 54000 |
 | `-Dtext-bytes` | 128 (hosted 200; 1..65,535) | Inline threshold: text, varchar, json, jsonb and bytea values up to this size stay in their cell; longer ones go out of line (see Out-of-line values). With `--value-heap-bytes 0`, and for arrays, records, ranges, xml and producers that do not spill yet, it bounds every value | 54000 (TextCapacity) |
 | `-Drelations` | 16 | FROM items per query block | 54001 |
@@ -250,7 +257,7 @@ them. To build for small machines, lower the three options together:
 | `-Dschemas` | 64 (max 255) | User schemas | 54000 |
 | `-Dtable-indexes` | 8 (max 64) | Secondary indexes per table. Each binds index storage in every table slot: about 0.5 MB per index per slot at 8,192 versions | 54000 (IndexCapacity) |
 | `-Dtable-constraints` | 32 | CHECK, UNIQUE and composite PRIMARY KEY constraints per table | 54000 |
-| `-Dsequences` | 2 x tables, 64..255 (must be at least tables) | Sequences, including SERIAL and IDENTITY columns | 54000 |
+| `-Dsequences` | 2 x tables, 64..255 (at least tables up to 255) | Sequences, including SERIAL and IDENTITY columns | 54000 |
 | `-Droutines` / `-Dtriggers` / `-Drules` / `-Dcasts` | 255 / 255 / 128 / 64 (max 255) | Function and procedure, trigger, rule and cast versions | 54000 |
 | `-Droutine-bytes` | 4,096 | A routine body, trigger WHEN or rule qualification. Stack use per nesting level scales with it | 54000 |
 | `-Droutine-depth` | 16 | Nested routine calls and trigger firings | 54001 |
@@ -434,17 +441,89 @@ These cannot reach native values by raising an option:
   values go out of line into the value heap, up to `--max-value-bytes`
   (PostgreSQL: 1 GB). One value must fit the heap, the statement scratch,
   a client's result region and a change record.
-- **Table slots** (`-Dtables`): every slot reserves its rows, versions and
-  indexes, views and temporary relations included. At most 255, because
-  change records store a one-byte slot. Use `--table-rows` to give small
-  tables small slots.
+- **Table slots** (`-Dtables`): with table banks (the default) up to 65,536
+  (default 4,096); a table takes table and schema memory only while it
+  exists. With `-Dtable-banks=false` every slot reserves its rows, versions
+  and indexes, at most 255, because change records store a one-byte slot.
 - **Routines, triggers, rules, casts, schemas and sequences** are at most
   255 each, because write-set entries store a one-byte slot.
 - **Result materialization**: see above.
-- **Columns** (`-Dcolumns`): at most 255 per table, for the same reason
-  (PostgreSQL: 1,600). The catalog keeps a row for every table slot x
-  column, so the compiled image grows with both: about 81 MiB at 32 x 9,
-  231 MiB at 32 x 255, 199 MiB at 255 x 64 and 596 MiB at 255 x 255.
+- **Columns** (`-Dcolumns`): 1,600 per table with table banks, as in
+  PostgreSQL; a table's definition takes schema memory for the columns it
+  has. Per-statement storage is still sized for the widest row: query
+  workspace rows, cursor rows and change-record scratch hold `-Dcolumns`
+  cells, so a wide build reserves more address space for them (resident
+  only as used). With `-Dtable-banks=false` at most 255, and the catalog
+  keeps a row for every table slot x column in the compiled image.
+
+## Table and schema memory (table banks)
+
+Builds with table banks (`-Dtable-banks`, the default) hold 4,096 tables of
+up to 1,600 columns. No table slot reserves anything at startup. Every
+database (each database of a `--database-cluster` too) binds two regions:
+
+- **Table memory** (`--table-memory`): row slots, version slots, indexes
+  and scan arrays. `CREATE TABLE` takes a first block for `--initial-rows`
+  rows (16; 5,632 bytes for a small table). A table that fills its block
+  moves to one twice as large, up to `--rows`; `DROP TABLE` returns its
+  blocks once no snapshot reads it. When the region cannot hold a block the
+  statement fails with 53200 and nothing changes; a table past `--rows`
+  fails with 54000. The default holds 8 tables at `--rows` plus every table
+  slot at its first block (52,892,608 bytes at the default `--rows 4096`).
+- **Schema memory** (`--schema-memory`): table definitions, column lists,
+  view text and column summaries, sized for every table slot with 16
+  columns on average (205,783,040 bytes). A full region fails `CREATE
+  TABLE`, `ALTER TABLE ... ADD COLUMN` or `CREATE VIEW` with 53200. A
+  smaller `--schema-memory` keeps the 4,096 tables and lowers the column
+  total; a region too small for the table slots and one table of
+  `-Dcolumns` columns is a startup error.
+
+Both regions are reserved address space: pages become resident as tables
+use them, and `--capabilities` reports `table_memory_bytes`,
+`schema_memory_bytes`, `new_table_bank_bytes` and `full_table_bank_bytes`.
+`--storage-stats` prints, each time the server goes idle, one JSON line of
+what is in use (`table_used_bytes`, `schema_used_bytes`, blocks, free
+pieces, tables moved and refusals). Typed rows and each table's GROUP BY
+synopses (`-Dsummary-groups`, `-Drollup-columns`) stay outside both regions,
+charged to the memory ledger at `CREATE TABLE` as before
+(`typed_row_bytes`).
+
+Measured on x86_64 Linux (ReleaseSafe, defaults, `tools/test_wide_schema.py`):
+
+| | bytes |
+| --- | ---: |
+| Startup RSS, `--memory` (eight fixed slots of 8 columns: about 18 MiB) | about 38 MiB |
+| 2,100 three-column tables with two rows each, 300 secondary indexes: table memory in use | 12,468,832 |
+| the same: schema memory in use (about 21 KB a table) | 44,892,664 |
+| the same: typed rows and GROUP BY synopses (about 214 KB a table, almost all synopses) | 450,360,928 |
+| one 1,600-column table with 20 rows: table memory | 11,152 |
+| the same: schema memory | 1,228,688 |
+| the same: typed rows and synopses (16 key columns x 256 groups x 1,600 columns) | 212,182,272 |
+
+The synopses dominate: a build with `-Dsummary-groups=0` holds the 2,100
+tables in about 140 MiB RSS instead of about 450 MiB. Sizing synopses by
+the rows a table has is planned in ZPM.
+
+What stays static: the statement workspace, cursor rows and change-record
+scratch hold `-Dcolumns` cells a row (the default `--cursor-rows` keeps the
+bytes of 48-cell rows: 480 rows at 1,600 columns), each client's result and
+response buffers, sequences, schemas, routines, triggers, rules and casts
+(255 each) and every other build option. With `-Dtable-banks=false` every
+table slot reserves its storage at startup as before, with at most 255
+tables and 255 columns, and the per-slot options (`--table-rows`,
+`--table-integral-words`, `--row-storage dense`) keep their meaning. With
+table banks `--table-integral-words` and `--row-storage dense` are refused,
+and `--table-rows` / `--table-versions` describe the planned tables: a
+table may grow to the largest entry (or `--rows`, if larger) and their sum
+is the default `--table-memory`.
+
+Reactors run on stacks of 4 MiB per 6,912 bytes of a full-width row (136
+MiB at 1,600 columns), reserved and touched only as statements need them,
+and each is charged to the memory budget with its worker. Executor frames
+hold full-width rows: at 1,600 columns an 8 MiB stack overflowed on a
+PL/pgSQL call and a row trigger, while 136 MiB ran them and ended twelve
+levels of recursion over 1,600-column subqueries with 54001 (stack depth
+limit exceeded).
 
 ## Typed row storage
 
