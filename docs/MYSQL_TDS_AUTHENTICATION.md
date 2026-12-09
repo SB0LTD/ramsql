@@ -98,11 +98,12 @@ RSA and Ed25519 keys are not supported. Tested clients
 | mysql-connector-python 26.10 (pure) | verified TLS 1.3, `caching_sha2_password` and `mysql_native_password` (switched) | authentication works; its post-login `SET NAMES ... COLLATE` and `SET @@session.autocommit` are not parsed by the MySQL dialect, so the suite skips them |
 | python-tds 1.17 | TLS in PRELOGIN | python-tds pins TLS 1.2 (`pytds.tls.create_context`); with a TLS 1.3 context it works. Its own host check reads DNS SANs only |
 | Python `ssl` + python-tds | TDS 8 strict, ALPN `tds/8.0` | works |
-| Microsoft ODBC Driver 18 (pyodbc 5.5) | `Encrypt=strict` with `ServerCertificate` pinned; `Encrypt=yes`, `optional` and `no` (still fully encrypted) with `TrustServerCertificate`; packet sizes 512 and 32767 | works on Windows 11 (Schannel, TLS 1.3); wrong password, unknown user and integrated logins are refused. CI requires it on Linux and Windows (`--require-odbc`) |
+| Microsoft ODBC Driver 18 (pyodbc 5.5) | `Encrypt=strict` with `ServerCertificate` pinned; `Encrypt=yes`, `optional` and `no` (still fully encrypted) with `TrustServerCertificate`; packet sizes 512 and 32767 | strict works everywhere it is tested; TDS 7.x modes work where the driver offers TLS 1.3 (Windows 11 here) and are reset where it offers only TLS 1.2 (the suite reports which). Wrong passwords, unknown users and integrated logins are refused. CI requires strict on Linux and Windows (`--require-odbc`) |
 
 Microsoft documents TLS 1.3 for its drivers only with TDS 8 strict
-encryption (`Encrypt=strict`); in practice ODBC Driver 18 on Windows 11
-also negotiates TLS 1.3 for TDS 7.4 encryption. The suite trusts the test
+encryption (`Encrypt=strict`), and RAMSQL offers no TLS 1.2. ODBC Driver 18 on
+Windows 11 still negotiates TLS 1.3 for TDS 7.4 encryption; where a driver
+offers only TLS 1.2 there, use `Encrypt=strict`. The suite trusts the test
 certificate with `TrustServerCertificate` there because the test CA is not in
 the operating system store; in strict mode the driver verifies the pinned
 certificate itself. Schannel accepts P-256 ECDSA certificates; it does not

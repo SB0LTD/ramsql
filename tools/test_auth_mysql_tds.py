@@ -345,47 +345,65 @@ def odbc_driver():
     return pyodbc if ODBC_DRIVER in pyodbc.drivers() else None
 
 
+odbc_tds7 = {}
+
+
 def odbc_contracts(port, certificate, user, password):
     """Microsoft's own driver: LOGIN7 with fExtension (UTF-8 and session
-    features), packet-size negotiation, Encrypt=yes/optional/strict."""
+    features) and packet-size negotiation. TDS 8 strict (TLS 1.3, the only
+    mode Microsoft documents for TLS 1.3) is required; TDS 7.x encryption
+    (Encrypt=yes/optional/no) is measured and reported, because whether the
+    driver offers TLS 1.3 there depends on the platform's TLS stack."""
     import pyodbc
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
     pem = certificate.with_suffix(".pem")
     pem.write_bytes(x509.load_der_x509_certificate(certificate.read_bytes()).public_bytes(serialization.Encoding.PEM))
     base = f"Driver={{{ODBC_DRIVER}}};Server=127.0.0.1,{port};Database=ramsql;LoginTimeout=8;"
+    strict = f"Encrypt=strict;ServerCertificate={pem}"
 
     def connect(extra, login=user, secret=password):
         return pyodbc.connect(base + f"UID={login};PWD={{{secret}}};" + extra, timeout=8, autocommit=True)
 
-    # The test CA is not in the OS store: Encrypt=yes/optional trust the
-    # certificate (TLS stays on); strict pins the exact server certificate.
-    for extra in ("Encrypt=yes;TrustServerCertificate=yes", "Encrypt=optional;TrustServerCertificate=yes",
-                  "Encrypt=no;TrustServerCertificate=yes", f"Encrypt=strict;ServerCertificate={pem}",
-                  "Encrypt=yes;TrustServerCertificate=yes;Packet Size=32767", "Encrypt=yes;TrustServerCertificate=yes;Packet Size=512"):
+    def read(extra):
         with connect(extra) as db:
             check(db.cursor().execute("SELECT label FROM tds_auth WHERE id = 1").fetchone()[0] == "tds", f"ODBC {extra} read failed")
             check(db.getinfo(pyodbc.SQL_DBMS_NAME) == "RAMSQL")
-    with connect("Encrypt=yes;TrustServerCertificate=yes") as db:
+
+    # Strict pins the exact server certificate (the test CA is not in the OS store).
+    for extra in (strict, strict + ";Packet Size=32767", strict + ";Packet Size=512"):
+        read(extra)
+    with connect(strict) as db:
         cursor = db.cursor()
         cursor.execute("CREATE TABLE odbc_auth (id INT PRIMARY KEY, label TEXT)")
         cursor.execute("INSERT INTO odbc_auth VALUES (1, 'x' || repeat('y', 9000))")
         check(len(cursor.execute("SELECT label FROM odbc_auth").fetchone()[0]) == 9001, "ODBC large value across packets")
         cursor.execute("DROP TABLE odbc_auth")
+    # TDS 7.x encryption trusts the certificate; the session is still all TLS.
+    for mode in ("yes", "optional", "no"):
+        try:
+            read(f"Encrypt={mode};TrustServerCertificate=yes")
+            odbc_tds7[mode] = "works"
+        except pyodbc.Error as error:
+            # RAMSQL speaks TLS 1.3 only; a client that offers TLS 1.2 alone is reset.
+            check("10054" in str(error) or "SSL Provider" in str(error), f"ODBC Encrypt={mode} failed past TLS: {error}")
+            odbc_tds7[mode] = "client offered no TLS 1.3"
 
     def odbc_refused(action, wanted):
         try:
             action()
         except pyodbc.Error as error:
-            check(wanted in str(error), f"ODBC refusal said {error}")
+            check(any(text in str(error) for text in wanted), f"ODBC refusal said {error}")
         else:
             check(False, "ODBC accepted an invalid login")
 
-    tls = "Encrypt=yes;TrustServerCertificate=yes"
-    odbc_refused(lambda: connect(tls, secret="wrong-password"), "18456")
-    odbc_refused(lambda: connect(tls, login="no_such_user"), "18456")
-    odbc_refused(lambda: connect(f"Encrypt=strict;ServerCertificate={pem}", secret="wrong-password"), "18456")
-    odbc_refused(lambda: pyodbc.connect(base + "Trusted_Connection=yes;" + tls, timeout=8), "integrated and federated")
+    odbc_refused(lambda: connect(strict, secret="wrong-password"), ("18456",))
+    odbc_refused(lambda: connect(strict, login="no_such_user"), ("18456",))
+    odbc_refused(lambda: connect(strict, secret=""), ("18456",))
+    # Integrated logins: refused by RAMSQL, or by the client when it has no
+    # Kerberos/SSPI credentials to send (Linux runners).
+    odbc_refused(lambda: pyodbc.connect(base + "Trusted_Connection=yes;" + strict, timeout=8),
+                 ("integrated and federated", "SSPI Provider", "Kerberos"))
     clients_used.add(f"Microsoft {ODBC_DRIVER} (pyodbc)")
 
 
@@ -729,7 +747,8 @@ def main():
         catalog_password_contracts(binary, directory, ca, certificate, key)
     print(json.dumps({"suite": "auth-mysql-tds-live", "pass": True, "assertions": assertions, "clients": sorted(clients_used),
                       "tls": "TLS 1.3 (P-256 ECDSA)", "password_change_invalidation": "tested",
-                      "microsoft_odbc": ODBC_DRIVER if odbc is not None else "not installed"}))
+                      "microsoft_odbc": ODBC_DRIVER if odbc is not None else "not installed",
+                      "microsoft_odbc_tds7_encryption": odbc_tds7 or None}))
 
 
 if __name__ == "__main__":
