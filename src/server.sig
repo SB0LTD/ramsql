@@ -1880,14 +1880,17 @@ var memory_slots:[capacity*4+max_reactors*3+4+row_arena_capacity+capacity]resour
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
-/// Reactor stack (main.sig hands it to ZPM worker_thread). ZPM's default
-/// (4 MiB optimized, 16 MiB Debug) fits 48 projected cells of 128 text bytes;
-/// SQL frames hold whole rows and per-column arrays, so a wider or longer row
-/// shape scales it by whichever grows more. 255 columns need it: a reactor
-/// overflowed 4 MiB on its first statement. A reservation, committed as touched.
+/// Reactor stack (main.sig hands it to ZPM worker_thread): twice ZPM's
+/// default (8 MiB optimized, 32 MiB Debug). ZPM keeps statement lists, plan
+/// columns and executor scratch in its pools and workspace, so frames no
+/// longer grow with -Dprojection-columns: ZPM's contract-sql-wide-select and
+/// contract-sql-wide-ddl hold every statement under 8 MiB at 1664 output and
+/// 1600 stored columns (deepest 2.5 MiB ReleaseSafe, 5.7 MiB Debug). Frames
+/// still hold stored rows, so long text cells scale it by the stored row's
+/// bytes over 48 cells of 128 text bytes. A reservation, committed as touched.
 pub const worker_stack_bytes: usize = threads.default_stack_bytes * @max(
-    @max(1, (config.projection_columns + 47) / 48),
-    @max(1, (config.projection_columns * (config.text_bytes + 16) + 6911) / 6912),
+    2,
+    (config.columns * (config.text_bytes + 16) + 6911) / 6912,
 );
 // Each reactor: its native stack (ZPM worker_thread.stack_bytes, 16 MiB in
 // Debug and 4 MiB optimized) plus the 1 MiB margin the former fixed 5 MiB

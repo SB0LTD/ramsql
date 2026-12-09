@@ -195,7 +195,7 @@ them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 | --- | --- | --- | --- |
 | `-Dtables` | 8 (hosted 32; 1..255) | Tables, views, materialized views, partitions and every session's temporary relations, together | 54000 (TableCapacity) |
 | `-Dcolumns` | 8 (hosted 9; 1..255) | Stored columns per table, view, CTAS and VALUES row; ORDER BY / GROUP BY keys | 54000 (ColumnCapacity) |
-| `-Dprojection-columns` | 48 | SELECT result columns, up to 1664. Result storage is sized at 48 cells a row; a wider row takes more of it | 54000 |
+| `-Dprojection-columns` | 1664 | SELECT result columns, up to 1664 (PostgreSQL's target-list limit). Result storage is sized at 48 cells a row; a wider row takes more of it | 54000 |
 | `-Dtext-bytes` | 128 (hosted 200; 1..65,535) | Inline threshold: text, varchar, json, jsonb and bytea values up to this size stay in their cell; longer ones go out of line (see Out-of-line values). With `--value-heap-bytes 0`, and for arrays, records, ranges, xml and producers that do not spill yet, it bounds every value | 54000 (TextCapacity) |
 | `-Drelations` | 16 | FROM items per query block | 54001 |
 | `-Dsubqueries` | 256 (1..1,024) | Query blocks a statement binds to: the statement, every WITH query, derived table and subquery take one, a UNION branch two (so about 127 branches). A statement may be written in twice as many blocks (512), because identical uncorrelated subqueries share one. One expression still nests at most `-Dexpr-depth` deep: about 63 operands in one AND, OR or arithmetic chain, 31 nested scalar subqueries | 54001 (the message names the limit) |
@@ -374,10 +374,10 @@ query workspace and its value scratch, 50,691,568 bytes for the hosted
 profile at the default `--work-rows` (40,200,752 before `-Dsubqueries`,
 `-Dctes` and `-Dexpr-nodes` were raised; Build options has the cost of each).
 
-Each reactor runs SQL on its own stack, sized by the build: 4 MiB (16 MiB in
-Debug) times the larger of `-Dprojection-columns / 48` and the projected row
-bytes over those of 48 cells of 128 text bytes, rounded up (24 MiB at 255
-columns). It is a reservation that the OS commits as pages are touched, and
+Each reactor runs SQL on its own stack, sized by the build: 8 MiB (32 MiB in
+Debug), or more when a stored row's bytes exceed those of 96 cells of 128
+text bytes (4 MiB per 48 such cells, rounded up). `-Dprojection-columns` does
+not change it: the deepest statement at 1664 output columns uses 1.7 MiB. It is a reservation that the OS commits as pages are touched, and
 `--memory-budget` counts it in full. When it is larger than the executable's
 16 MiB main stack, the CLI and startup also run on a thread of that size.
 

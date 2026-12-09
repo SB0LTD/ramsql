@@ -42,10 +42,13 @@ published as a full release. Landed so far:
   keys, aggregates and window definitions have their own build options
   (`-Dlist-keys`, `-Dblock-aggregates`, `-Dwindows`, `-Dwindow-keys`,
   `-Dwindow-key-pool`, `-Dblock-windows`, `-Dblock-window-keys`) instead of the
-  select-list width. `-Dprojection-columns` accepts up to 1664 (PostgreSQL's
-  target-list limit): result storage is sized at 48 cells a row, and a wider
-  row takes more of it, so result memory per client no longer grows with the
-  option (a 1664-column build keeps 58.8 MB). DDL and DML at 600 columns run in
+  select-list width. A SELECT returns up to 1664 columns by default
+  (PostgreSQL's target-list limit; `-Dprojection-columns`, was 48). Result
+  storage is sized at 48 cells a row and a wider row takes more of it, and
+  select lists, plan columns and executor scratch take what the statement
+  uses, so the wider default costs 1.2 MB per read worker and nothing per
+  client result (58.8 MB at both widths). The reactor stack is a fixed 8 MiB
+  instead of 4 MiB per 48 output columns. DDL and DML at 600 columns run in
   under 2.5 MB of stack.
 - Typed row storage is the default in hosted builds (`--row-storage typed`).
   Each table's rows are packed by its schema and charged to the memory budget

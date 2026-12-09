@@ -183,7 +183,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const rows = ctx.option(usize, "rows", "Rows per table") orelse 4096;
     const tables = ctx.option(usize, "tables", "Table capacity") orelse 8;
     const columns = ctx.option(usize, "columns", "Stored columns per table (1..255)") orelse 8;
-    const projection_columns = ctx.option(usize, "projection-columns", "Maximum SELECT result columns") orelse @max(columns, 48);
+    const projection_columns = ctx.option(usize, "projection-columns", "Maximum SELECT result columns (up to 1664)") orelse 1664;
     const result_rows = ctx.option(usize, "result-rows", "Rows per result batch; materialized queries remain bounded") orelse 8192;
     const row_locks = ctx.option(usize, "row-locks", "Shared row-lock entries (explicit FOR UPDATE/SHARE and foreign-key checks)") orelse 16384;
     const predicates = ctx.option(usize, "predicates", "Leaf predicates one compact-scan filter holds (WHERE takes any number; longer conditions use general evaluation)") orelse 8;
