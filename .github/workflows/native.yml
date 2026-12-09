@@ -221,9 +221,35 @@ jobs:
       - name: Test SCRAM authentication with independent clients
         if: matrix.lane == 'clients'
         run: python tools/test_auth.py
+      - name: Install Microsoft ODBC Driver 18 for SQL Server (Linux)
+        if: matrix.lane == 'clients' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! odbcinst -q -d 2>/dev/null | grep -qx '\[ODBC Driver 18 for SQL Server\]'; then
+            if ! grep -rqs 'packages.microsoft.com/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d/; then
+              . /etc/os-release
+              curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg
+              echo "deb [signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/${VERSION_ID}/prod ${VERSION_CODENAME} main"                 | sudo tee /etc/apt/sources.list.d/microsoft-prod.list
+            fi
+            sudo apt-get update
+            sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc
+          fi
+          odbcinst -q -d
+      - name: Install Microsoft ODBC Driver 18 for SQL Server (Windows)
+        if: matrix.lane == 'clients' && runner.os == 'Windows'
+        run: |
+          if (-not (Get-OdbcDriver -Name 'ODBC Driver 18 for SQL Server' -Platform '64-bit' -ErrorAction SilentlyContinue)) {
+            choco install sqlserver-odbcdriver -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-OdbcDriver -Name 'ODBC Driver 18*' | Format-Table Name, Platform
       - name: Test MySQL and TDS password logins over TLS
         if: matrix.lane == 'clients'
-        run: python tools/test_auth_mysql_tds.py
+        # Microsoft's ODBC Driver 18 is mandatory where it is installed above.
+        run: |
+          $odbc = if ($env:RUNNER_OS -ne 'macOS') { @('--require-odbc') } else { @() }
+          python tools/test_auth_mysql_tds.py @odbc
       - name: Test shared-store writes and durable restart
         if: matrix.lane == 'clients' && env.QUICK == 'true'
         run: python tools/test_workers.py --smoke

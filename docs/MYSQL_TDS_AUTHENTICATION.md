@@ -75,7 +75,15 @@ SHA-256 HMAC rounds for the usual iteration count). TLS mode uses one worker.
   run inside TLS.
 - LOGIN7 passwords are de-obfuscated (XOR 0xA5, swap nibbles), converted from
   UTF-16 and verified as above. Failures return error 18456 and close.
-  Integrated (SSPI) and federated authentication remain unavailable.
+  Integrated (SSPI) and federated authentication remain unavailable: a
+  LOGIN7 with integrated security or a FEDAUTH feature is refused (18456).
+- LOGIN7's `fExtension` flag only announces a FeatureExt block (Microsoft's
+  drivers always send one, e.g. UTF-8 support and session recovery). RAMSQL
+  reads it bounds-checked and answers an empty FEATUREEXTACK, so every
+  requested feature is off.
+- Packet size follows SQL Server: 0 selects 4096 and other requests are
+  clamped to 512..32767; the chosen size is reported in a packet-size
+  ENVCHANGE.
 
 ## Certificates and clients
 
@@ -90,12 +98,21 @@ RSA and Ed25519 keys are not supported. Tested clients
 | mysql-connector-python 26.10 (pure) | verified TLS 1.3, `caching_sha2_password` and `mysql_native_password` (switched) | authentication works; its post-login `SET NAMES ... COLLATE` and `SET @@session.autocommit` are not parsed by the MySQL dialect, so the suite skips them |
 | python-tds 1.17 | TLS in PRELOGIN | python-tds pins TLS 1.2 (`pytds.tls.create_context`); with a TLS 1.3 context it works. Its own host check reads DNS SANs only |
 | Python `ssl` + python-tds | TDS 8 strict, ALPN `tds/8.0` | works |
+| Microsoft ODBC Driver 18 (pyodbc 5.5) | `Encrypt=strict` with `ServerCertificate` pinned; `Encrypt=yes`, `optional` and `no` (still fully encrypted) with `TrustServerCertificate`; packet sizes 512 and 32767 | works on Windows 11 (Schannel, TLS 1.3); wrong password, unknown user and integrated logins are refused. CI requires it on Linux and Windows (`--require-odbc`) |
 
-Not tested here: Microsoft ODBC Driver 18 and other Schannel clients.
 Microsoft documents TLS 1.3 for its drivers only with TDS 8 strict
-encryption (`Encrypt=strict`); their TDS 7.x encryption expects TLS 1.2,
-which RAMSQL does not offer. Schannel accepts P-256 ECDSA certificates; it
-does not accept Ed25519 server certificates, which RAMSQL does not use.
+encryption (`Encrypt=strict`); in practice ODBC Driver 18 on Windows 11
+also negotiates TLS 1.3 for TDS 7.4 encryption. The suite trusts the test
+certificate with `TrustServerCertificate` there because the test CA is not in
+the operating system store; in strict mode the driver verifies the pinned
+certificate itself. Schannel accepts P-256 ECDSA certificates; it does not
+accept Ed25519 server certificates, which RAMSQL does not use.
+
+Logging in is the scope here. Past login, the SQL Server listener speaks
+RAMSQL's SQL with a few T-SQL forms: ODBC applications that rely on T-SQL
+types (`nvarchar`, `datetime`), `N'...'` literals, `@@VERSION`,
+`sp_prepexec` parameters or the catalog procedures (`sp_tables`) do not run
+unchanged yet.
 
 ## Role passwords set in SQL
 

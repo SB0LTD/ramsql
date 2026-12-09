@@ -5,7 +5,9 @@ the PostgreSQL credential sources (--auth-verifier-file, --auth-credentials-
 file) and, with role binding, SQL-set role passwords (pg_authid.rolpassword)
 on all three protocols. Clients: PyMySQL and mysql-connector (pure Python) with TLS 1.3,
 python-tds over TLS carried in PRELOGIN packets, a TDS 8 strict connection
-(TLS first, ALPN tds/8.0) and independent raw-socket protocol checks.
+(TLS first, ALPN tds/8.0), Microsoft's ODBC Driver 18 through pyodbc when it
+is installed (--require-odbc makes it mandatory) and independent raw-socket
+protocol checks.
 python-tds pins TLS 1.2 (pytds.tls.create_context); RAMSQL speaks only TLS
 1.3, so this suite gives python-tds a TLS 1.3 context with the same checks.
 """
@@ -331,6 +333,62 @@ def tds_contracts(port, ca, user, password):
     tds_refused(lambda: pytds_connect(port, user, "wrong-password", sock=strict_socket(port, ca)))
 
 
+ODBC_DRIVER = "ODBC Driver 18 for SQL Server"
+
+
+def odbc_driver():
+    """pyodbc with Microsoft's ODBC Driver 18, or None when either is missing."""
+    try:
+        import pyodbc
+    except ImportError:
+        return None
+    return pyodbc if ODBC_DRIVER in pyodbc.drivers() else None
+
+
+def odbc_contracts(port, certificate, user, password):
+    """Microsoft's own driver: LOGIN7 with fExtension (UTF-8 and session
+    features), packet-size negotiation, Encrypt=yes/optional/strict."""
+    import pyodbc
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    pem = certificate.with_suffix(".pem")
+    pem.write_bytes(x509.load_der_x509_certificate(certificate.read_bytes()).public_bytes(serialization.Encoding.PEM))
+    base = f"Driver={{{ODBC_DRIVER}}};Server=127.0.0.1,{port};Database=ramsql;LoginTimeout=8;"
+
+    def connect(extra, login=user, secret=password):
+        return pyodbc.connect(base + f"UID={login};PWD={{{secret}}};" + extra, timeout=8, autocommit=True)
+
+    # The test CA is not in the OS store: Encrypt=yes/optional trust the
+    # certificate (TLS stays on); strict pins the exact server certificate.
+    for extra in ("Encrypt=yes;TrustServerCertificate=yes", "Encrypt=optional;TrustServerCertificate=yes",
+                  "Encrypt=no;TrustServerCertificate=yes", f"Encrypt=strict;ServerCertificate={pem}",
+                  "Encrypt=yes;TrustServerCertificate=yes;Packet Size=32767", "Encrypt=yes;TrustServerCertificate=yes;Packet Size=512"):
+        with connect(extra) as db:
+            check(db.cursor().execute("SELECT label FROM tds_auth WHERE id = 1").fetchone()[0] == "tds", f"ODBC {extra} read failed")
+            check(db.getinfo(pyodbc.SQL_DBMS_NAME) == "RAMSQL")
+    with connect("Encrypt=yes;TrustServerCertificate=yes") as db:
+        cursor = db.cursor()
+        cursor.execute("CREATE TABLE odbc_auth (id INT PRIMARY KEY, label TEXT)")
+        cursor.execute("INSERT INTO odbc_auth VALUES (1, 'x' || repeat('y', 9000))")
+        check(len(cursor.execute("SELECT label FROM odbc_auth").fetchone()[0]) == 9001, "ODBC large value across packets")
+        cursor.execute("DROP TABLE odbc_auth")
+
+    def odbc_refused(action, wanted):
+        try:
+            action()
+        except pyodbc.Error as error:
+            check(wanted in str(error), f"ODBC refusal said {error}")
+        else:
+            check(False, "ODBC accepted an invalid login")
+
+    tls = "Encrypt=yes;TrustServerCertificate=yes"
+    odbc_refused(lambda: connect(tls, secret="wrong-password"), "18456")
+    odbc_refused(lambda: connect(tls, login="no_such_user"), "18456")
+    odbc_refused(lambda: connect(f"Encrypt=strict;ServerCertificate={pem}", secret="wrong-password"), "18456")
+    odbc_refused(lambda: pyodbc.connect(base + "Trusted_Connection=yes;" + tls, timeout=8), "integrated and federated")
+    clients_used.add(f"Microsoft {ODBC_DRIVER} (pyodbc)")
+
+
 # ---------------------------------------------------------------- roles
 
 def role_contracts(binary, directory, ca, certificate, key):
@@ -631,8 +689,11 @@ def startup_contracts(binary, verifier, certificate, key):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "sig-out" / "bin" / ("ramsql.exe" if os.name == "nt" else "ramsql"))
+    parser.add_argument("--require-odbc", action="store_true", help=f"fail unless pyodbc and {ODBC_DRIVER} are installed")
     args = parser.parse_args()
     binary = args.binary.resolve()
+    odbc = odbc_driver()
+    check(odbc is not None or not args.require_odbc, f"--require-odbc: pyodbc with {ODBC_DRIVER} is not installed")
     with tempfile.TemporaryDirectory(prefix="ramsql-auth-mysql-tds-") as temporary:
         directory = Path(temporary)
         ca, certificate, key = identity(directory)
@@ -647,6 +708,8 @@ def main():
         with Server(binary, arguments) as server:
             mysql_contracts(server.ports["mysql"], ca, "app", password)
             tds_contracts(server.ports["mssql"], ca, "app", password)
+            if odbc is not None:
+                odbc_contracts(server.ports["mssql"], certificate, "app", password)
             postgres_contracts(server.ports["postgres"], ca, "app", password)
         # --protocol mysql / mssql as the primary listener.
         for protocol, run in (("mysql", mysql_contracts), ("mssql", tds_contracts)):
@@ -665,7 +728,8 @@ def main():
         role_contracts(binary, directory, ca, certificate, key)
         catalog_password_contracts(binary, directory, ca, certificate, key)
     print(json.dumps({"suite": "auth-mysql-tds-live", "pass": True, "assertions": assertions, "clients": sorted(clients_used),
-                      "tls": "TLS 1.3 (P-256 ECDSA)", "password_change_invalidation": "tested"}))
+                      "tls": "TLS 1.3 (P-256 ECDSA)", "password_change_invalidation": "tested",
+                      "microsoft_odbc": ODBC_DRIVER if odbc is not None else "not installed"}))
 
 
 if __name__ == "__main__":
