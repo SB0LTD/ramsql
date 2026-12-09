@@ -386,7 +386,7 @@ def main():
             assert observed == b"", observed
         record("direct_tls_requires_alpn_postgresql_and_ssl_request_refuses_other_alpn")
         libpq_major = psycopg.pq.version() // 10000
-        psql_major = int(re.search(r"(\d+)", evidence["psql"].split(")")[-1])[1])
+        psql_major = int(re.search(r"\(PostgreSQL\)\s+(\d+)", evidence["psql"])[1])
         if libpq_major >= 17:
             with psycopg.connect(password=password, sslnegotiation="direct", **settings(port)) as direct:
                 assert direct.execute("SELECT 'direct'").fetchone() == ("direct",)
