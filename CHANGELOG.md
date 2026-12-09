@@ -29,9 +29,19 @@ published as a full release. Landed so far:
   statement with 53200 and the server keeps working. New build options
   `-Dkey-columns` (32) and `-Dview-dependencies` (256). Startup RSS is about
   38 MiB (18 MiB with eight fixed slots); 2,100 small tables take about
-  57 MB of table and schema memory plus their GROUP BY synopses (about
-  214 KB a table). `-Dtable-banks=false` keeps the fixed-slot layout and
-  its per-slot options. See
+  82 MB of table, schema and typed-row memory, GROUP BY synopses included
+  (about 157 MiB RSS), and a 1,600-column table of 20 rows about 4.6 MB.
+  GROUP BY synopses take table memory as their groups appear (8 per key
+  column at first, doubling up to `-Dsummary-groups`; fewer key columns
+  past 128 columns) instead of `-Dsummary-groups` groups of every key
+  column at `CREATE TABLE` (were 214 KB per small table and 212 MB for the
+  1,600-column one); one that cannot grow is dropped and its queries scan,
+  exactly. The shared cursor pool is a cell budget: `--cursor-rows N`
+  (default 2 x `--result-rows`, 16,384) holds N rows of 48 cells, each
+  cursor's rows taking their own width, so narrow cursors and PL/pgSQL FOR
+  loops hold tens of thousands of rows again (a 1,600-column cursor: 491).
+  `-Dtable-banks=false` keeps the fixed-slot layout and its per-slot
+  options. See
   [CAPACITY.md](CAPACITY.md#table-and-schema-memory-table-banks).
 
 - Built with Sig 0.6.9 (hosted SDKs, public runtime and the SB0 native compiler

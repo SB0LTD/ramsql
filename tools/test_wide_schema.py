@@ -21,7 +21,10 @@ runs the default server and checks:
   table, reopened from its base image;
 - a database cluster gives every database its own regions;
 - running out of table memory fails the statement with 53200 and a table
-  past --rows with 54000, and the server keeps working.
+  past --rows with 54000, and the server keeps working;
+- the shared cursor pool is a cell budget (--cursor-rows rows of 48
+  cells): a narrow cursor and a PL/pgSQL FOR loop over 20,000 rows run at
+  the default options, and a 1,600-column cursor holds what fits.
 
     python tools/test_wide_schema.py --binary sig-out/bin/ramsql.exe
 """
@@ -357,6 +360,42 @@ def prove_limits(binary, report):
             check(db.execute('SELECT count(*) FROM capped').fetchone()[0] == 1000, 'row limit kept rows')
 
 
+def prove_cursors(binary, report):
+    caps = capabilities(binary)
+    check(caps['cursor_cells'] == caps['cursor_rows'] * 48, f'cursor pool {caps["cursor_rows"]} rows, {caps["cursor_cells"]} cells')
+    rows = 20000
+    table_rows = 4000  # within the default --rows (4,096)
+    with Server(binary, ['--memory']) as server:
+        with server.connect() as db:
+            db.execute('CREATE TABLE narrow (id INT PRIMARY KEY, v INT)')
+            db.execute(f'INSERT INTO narrow SELECT g, g * 2 FROM generate_series(1, {table_rows}) AS s(g)')
+            with db.transaction():
+                # Generated and sorted rows stay in the pool (no scan stream).
+                db.execute(f'DECLARE g SCROLL CURSOR FOR SELECT g, g * 2 FROM generate_series(1, {rows}) AS s(g)')
+                db.execute(f'MOVE ABSOLUTE {rows - 2} IN g')
+                check(db.execute('FETCH 2 FROM g').fetchall() == [(rows - 1, (rows - 1) * 2), (rows, rows * 2)], 'narrow cursor tail')
+                check(db.execute('FETCH FIRST FROM g').fetchall() == [(1, 2)], 'narrow cursor head')
+                db.execute('DECLARE c SCROLL CURSOR FOR SELECT id, v FROM narrow ORDER BY id DESC')
+                check(db.execute('FETCH LAST FROM c').fetchall() == [(1, 2)], 'sorted table cursor')
+            db.execute(f'''CREATE FUNCTION narrow_sum() RETURNS bigint LANGUAGE plpgsql AS $$
+                DECLARE total bigint := 0; r record;
+                BEGIN FOR r IN SELECT g, g * 2 AS v FROM generate_series(1, {rows}) AS s(g) LOOP total := total + r.g; END LOOP; RETURN total; END $$''')
+            check(db.execute('SELECT narrow_sum()').fetchone()[0] == rows * (rows + 1) // 2, 'FOR loop over 20,000 rows')
+            db.execute('''CREATE FUNCTION table_sum() RETURNS bigint LANGUAGE plpgsql AS $$
+                DECLARE total bigint := 0; r record;
+                BEGIN FOR r IN SELECT id, v FROM narrow ORDER BY v DESC LOOP total := total + r.v; END LOOP; RETURN total; END $$''')
+            check(db.execute('SELECT table_sum()').fetchone()[0] == table_rows * (table_rows + 1), 'FOR loop over a sorted table')
+            # A 1,600-column cursor: its rows take 1,600 cells each.
+            fits = caps['cursor_cells'] // 1600 // 2
+            db.execute('CREATE TABLE wide_rows (' + ', '.join(['id INT PRIMARY KEY'] + [f'c{i} INT' for i in range(1, 1600)]) + ')')
+            db.execute('INSERT INTO wide_rows SELECT g, ' + ', '.join(f'g + {i}' for i in range(1, 1600)) + f' FROM generate_series(1, {fits}) AS s(g)')
+            with db.transaction():
+                db.execute('DECLARE w SCROLL CURSOR FOR SELECT * FROM wide_rows ORDER BY id')
+                last = db.execute('FETCH LAST FROM w').fetchall()
+                check(len(last) == 1 and len(last[0]) == 1600 and last[0][0] == fits and last[0][1599] == fits + 1599, 'wide cursor')
+    report['cursor_pool'] = dict(cursor_rows=caps['cursor_rows'], cursor_cells=caps['cursor_cells'], narrow_rows=rows, wide_rows=fits)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--binary', type=Path, default=ROOT / 'sig-out/bin' / ('ramsql.exe' if os.name == 'nt' else 'ramsql'))
@@ -379,6 +418,7 @@ def main():
         prove_checkpoint(binary, root)
         prove_cluster(binary, root, report)
         prove_limits(binary, report)
+    prove_cursors(binary, report)
     report['passed'] = True
     print(json.dumps(report))
 

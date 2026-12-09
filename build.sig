@@ -67,7 +67,7 @@ const sql_options = [_]SqlOption{
     .{ .name = "object-text-bytes", .field = "object_text_bytes", .help = "Text of one catalog object (comment, policy expressions, enum labels)", .default = 1024, .min = 256, .max = 65535 },
     .{ .name = "policy-roles", .field = "policy_roles", .help = "Roles one row-security policy names", .default = 16, .min = 1, .max = 255 },
     .{ .name = "cursors", .field = "cursors", .help = "Open cursors, all sessions", .default = 128, .min = 1, .max = 65534 },
-    .{ .name = "cursor-rows", .field = "cursor_rows", .help = "Smallest default --cursor-rows (materialized cursor rows, all sessions)", .default = 4096, .min = 1, .max = 16777216 },
+    .{ .name = "cursor-rows", .field = "cursor_rows", .help = "Smallest default --cursor-rows (shared cursor pool of all sessions, in rows of 48 cells)", .default = 4096, .min = 1, .max = 16777216 },
     .{ .name = "listen-channels", .field = "listen_channels", .help = "LISTEN channels per session", .default = 64, .min = 1, .max = 4096 },
     .{ .name = "notify-queue", .field = "notify_queue", .help = "Committed notifications not yet read by every listener", .default = 1024, .min = 1, .max = 1048576 },
     .{ .name = "notify-pending", .field = "notify_pending", .help = "Uncommitted NOTIFY entries, all transactions", .default = 256, .min = 1, .max = 1048576 },
@@ -87,7 +87,7 @@ const sql_options = [_]SqlOption{
     .{ .name = "block-window-keys", .field = "block_window_keys", .help = "Keys of the window functions of one query block", .default = 256, .min = 1, .max = 65534 },
     .{ .name = "jsonpath-items", .field = "jsonpath_items", .help = "Items one jsonpath evaluation holds at once", .default = 512, .min = 16, .max = 65535 },
     .{ .name = "workspace-row-cells", .field = "workspace_row_cells", .help = "Cells per row that --work-rows counts (0: -Dcolumns); rows take their own width, wider ones take proportionally more", .default = 32, .min = 0, .max = 255 },
-    .{ .name = "rollup-columns", .field = "rollup_columns", .help = "GROUP BY synopses per table: its first N key columns (memory per table: N x summary-groups x its columns)", .default = 16, .min = 1, .max = 255 },
+    .{ .name = "rollup-columns", .field = "rollup_columns", .help = "GROUP BY synopses per table: its first N key columns (fewer past 128 columns; table banks: memory grows with the groups, up to N x summary-groups x its columns)", .default = 16, .min = 1, .max = 255 },
     .{ .name = "pool-reserve-divisor", .field = "pool_reserve_divisor", .help = "Fair share of row locks, advisory locks and cursors: 1/N kept for other sessions (0 disables)", .default = 4, .min = 0, .max = 64 },
 };
 

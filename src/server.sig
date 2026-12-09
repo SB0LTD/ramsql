@@ -140,8 +140,9 @@ pub const Options = struct {
     tx_writes: ?usize = null,
     /// Concurrent transactions that can exceed -Dtx-writes; null selects 2.
     bulk_write_sets: ?usize = null,
-    /// Materialized cursor rows of all sessions (DECLARE, PL/pgSQL FOR
-    /// loops); null selects max(-Dcursor-rows, 2 x --result-rows).
+    /// Shared cursor pool of all sessions (DECLARE, PL/pgSQL FOR loops), in
+    /// rows of cursor_row_cells cells (a narrower cursor holds more rows, a
+    /// wider one fewer); null selects max(-Dcursor-rows, 2 x --result-rows).
     cursor_rows: ?usize = null,
     /// Change-record encode and recovery buffer bytes; null derives it from
     /// the write sets (storagePlan). Never lower it below a value that wrote
@@ -1918,6 +1919,9 @@ var memory_slots:[capacity*4+max_reactors*3+4+row_arena_capacity+capacity]resour
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
+/// Cells of one --cursor-rows row: the shared cursor pool holds
+/// --cursor-rows x this many cells (48, the pre-1600-column result width).
+pub const cursor_row_cells: usize = @min(48, config.columns);
 /// Reactor stack (main.sig hands it to ZPM worker_thread): twice ZPM's
 /// default (8 MiB optimized, 32 MiB Debug). ZPM keeps statement lists, plan
 /// columns and executor scratch in its pools and workspace, so frames no
@@ -3165,6 +3169,7 @@ const StoragePlan = struct {
     replay_start: usize,
     cursor_start: usize,
     cursor_rows: usize,
+    cursor_cells: usize,
     replay_entries: usize,
     write_entries: usize,
     write_base: usize,
@@ -3435,13 +3440,13 @@ fn storagePlan(options: Options) !StoragePlan {
     const replay_columns_start = if (comptime table_banks) std.mem.alignForward(usize, replay_scratch_end, @alignOf(Raw.Column)) else replay_scratch_end;
     const replay_end = try std.math.add(usize, replay_columns_start, try std.math.mul(usize, replay_columns, if (comptime table_banks) @sizeOf(Raw.Column) else 0));
     // One cursor or loop query holds at most --result-rows rows; twice that
-    // lets one fill a whole result within its fair share of the pool.
-    // ZPM keeps a cursor row at -Dcolumns cells: past 48 columns (the
-    // result width) the default keeps the bytes of that many 48-cell rows.
-    const cursor_rows = options.cursor_rows orelse
-        @max(1, @max(profile.cursor_rows, options.result_rows *| 2) / config.columns * @min(48, config.columns));
+    // lets one fill a whole result within its fair share of the pool. ZPM's
+    // pool is a cell budget (each cursor's rows take its own width), sized
+    // as --cursor-rows rows of cursor_row_cells cells.
+    const cursor_rows = options.cursor_rows orelse @max(profile.cursor_rows, options.result_rows *| 2);
+    const cursor_cells = std.math.mul(usize, cursor_rows, cursor_row_cells) catch return error.InvalidServerOptions;
     const cursor_start = replay_end;
-    const cursor_end = try std.math.add(usize, cursor_start, Raw.cursorBytes(cursor_rows) catch return error.InvalidServerOptions);
+    const cursor_end = try std.math.add(usize, cursor_start, Raw.cursorBytes(cursor_cells) catch return error.InvalidServerOptions);
     // Value heap blocks are 16-byte units: both regions start aligned.
     const value_heap_start = std.mem.alignForward(usize, cursor_end, 16);
     const value_scratch_start = std.mem.alignForward(usize, try std.math.add(usize, value_heap_start, values.heap), 16);
@@ -3454,7 +3459,7 @@ fn storagePlan(options: Options) !StoragePlan {
         .values = values, .cursor_end = cursor_end, .value_heap_start = value_heap_start, .value_scratch_start = value_scratch_start,
         .table_bytes = table_bytes, .large_object_layout = large_object_layout, .large_object_start = large_object_start,
         .write_set_start = write_set_start, .replay_start = replay_start, .replay_entries = replay_entries,
-        .cursor_start = cursor_start, .cursor_rows = cursor_rows,
+        .cursor_start = cursor_start, .cursor_rows = cursor_rows, .cursor_cells = cursor_cells,
         .write_entries = write_entries, .write_base = write_base,
         .write_bulk_count = write_bulk_count, .transaction_bytes = transaction_bytes,
         .workspace_bytes = Raw.queryWorkspaceBytes(options.work_rows) catch return error.InvalidServerOptions,
@@ -3469,11 +3474,11 @@ fn storagePlan(options: Options) !StoragePlan {
 fn writeSqlCapacity(out: sig.io.File, plan: *const StoragePlan) !void {
     var buffer: [2048]u8 = undefined;
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
-        ",\"runtime_tx_writes\":{d},\"bulk_write_sets\":{d},\"write_set_bytes\":{d},\"replay_overlay_bytes\":{d},\"runtime_transaction_bytes\":{d},\"schemas\":{d},\"table_indexes\":{d},\"table_constraints\":{d},\"expansion_bytes\":{d},\"routines\":{d},\"triggers\":{d},\"rules\":{d},\"casts\":{d},\"routine_bytes\":{d},\"routine_depth\":{d},\"routine_args\":{d},\"routine_variables\":{d},\"catalog_objects\":{d},\"object_text_bytes\":{d},\"policy_roles\":{d},\"cursors\":{d},\"cursor_rows\":{d},\"listen_channels\":{d},\"notify_queue\":{d},\"notify_payload_bytes\":{d},\"advisory_locks\":{d},\"share_holders\":{d},\"temp_sessions\":{d},\"temp_relations\":{d},\"pool_reserve_divisor\":{d}",
+        ",\"runtime_tx_writes\":{d},\"bulk_write_sets\":{d},\"write_set_bytes\":{d},\"replay_overlay_bytes\":{d},\"runtime_transaction_bytes\":{d},\"schemas\":{d},\"table_indexes\":{d},\"table_constraints\":{d},\"expansion_bytes\":{d},\"routines\":{d},\"triggers\":{d},\"rules\":{d},\"casts\":{d},\"routine_bytes\":{d},\"routine_depth\":{d},\"routine_args\":{d},\"routine_variables\":{d},\"catalog_objects\":{d},\"object_text_bytes\":{d},\"policy_roles\":{d},\"cursors\":{d},\"cursor_rows\":{d},\"cursor_cells\":{d},\"listen_channels\":{d},\"notify_queue\":{d},\"notify_payload_bytes\":{d},\"advisory_locks\":{d},\"share_holders\":{d},\"temp_sessions\":{d},\"temp_relations\":{d},\"pool_reserve_divisor\":{d}",
         .{ plan.write_entries, plan.write_bulk_count, plan.replay_start - plan.write_set_start, plan.cursor_start - plan.replay_start, plan.transaction_bytes, config.schemas, config.table_indexes, config.table_constraints,
             config.expansion_bytes, config.routines, config.triggers, config.rules, config.casts, config.routine_bytes, config.routine_depth,
             config.routine_args, config.routine_variables, config.catalog_objects, config.object_text_bytes, config.policy_roles, config.cursors,
-            plan.cursor_rows, config.listen_channels, config.notify_queue, config.notify_payload_bytes, config.advisory_locks,
+            plan.cursor_rows, plan.cursor_cells, config.listen_channels, config.notify_queue, config.notify_payload_bytes, config.advisory_locks,
             config.share_holders, config.temp_sessions, config.temp_relations, config.pool_reserve_divisor }));
     // Out-of-line values (value heap lane): 0 bytes means values stay
     // within text_bytes.
@@ -4212,7 +4217,7 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
         const pool: [*]Raw.Column = @ptrCast(@alignCast(bytes.ptr + plan.replay_columns_start));
         replay.bindColumns(pool[0..plan.replay_columns]);
     }
-    try database.bindCursorMemory(bytes[plan.cursor_start - skip..plan.cursor_end - skip], plan.cursor_rows);
+    try database.bindCursorMemory(bytes[plan.cursor_start - skip..plan.cursor_end - skip], plan.cursor_cells);
     // Before recovery: replay stores the WAL's out-of-line values (tag 51)
     // in this heap.
     if (plan.values.heap != 0) try database.bindValueMemory(bytes[plan.value_heap_start - skip..][0..plan.values.heap],

@@ -59,7 +59,7 @@ guarantee that every statement fits.
 | `--value-heap-bytes N` | 64 MiB (0 turns out-of-line values off) | Stored values longer than `-Dtext-bytes`, all tables of one database | 53200 ("value heap exhausted"; the statement rolls back) |
 | `--max-value-bytes N` | 1 MiB (at most the heap) | One text, varchar, json, jsonb or bytea value, stored or computed; also one string literal | 54000 |
 | `--value-scratch-bytes N` | 16 x `--max-value-bytes` | Out-of-line values one statement computes, kept until it ends (per database, and per read worker) | 54000 (WorkspaceCapacity) |
-| `--cursor-rows N` | max(`-Dcursor-rows` 4,096, 2 x `--result-rows`); past 48 columns, the same bytes in `-Dcolumns`-wide rows (480 at 1,600 columns) | Materialized cursor rows of all sessions: DECLARE and PL/pgSQL FOR loops. One cursor or loop query must also fit `--result-rows` | 54000 |
+| `--cursor-rows N` | max(`-Dcursor-rows` 4,096, 2 x `--result-rows`) | The shared cursor pool of all sessions (DECLARE and PL/pgSQL FOR loops), in rows of 48 cells: N x 48 cells, each cursor's row taking its own column count, so a two-column cursor holds 24 x N rows and a 1,600-column one 48 x N / 1,600 (491 at the default 16,384). One cursor or loop query must also fit `--result-rows` | 54000 |
 | `--max-clients N` | 16 (1..60, or 128 with `-Dhosted-client-ceiling=128`) | Connections | 53300 |
 | `--workers auto\|N` | automatic | Socket reactors and concurrent PostgreSQL readers; writes share one SQL lane | startup error |
 | `--large-object-pages N` | 0 | Committed 2 KiB large-object pages | 54000 |
@@ -314,7 +314,7 @@ that many distinct rows change while the snapshot is open.
 | `-Dtransaction-bytes` | 1 MiB | Smallest default change buffer |
 | `-Dtimezones` | 8 | Cached named time zones (16 KiB each) |
 | `-Dsummary-groups` | 256 | Exact group summaries per supported column. Queries use ordinary execution beyond this budget. |
-| `-Drollup-columns` | 16 | Key columns per table that keep those group summaries: the first N of a supported type. Each takes `-Dsummary-groups` groups of one summary per column of its table, in memory charged with the table's rows (typed rows) or the storage plan (dense), sized by the table's own column count |
+| `-Drollup-columns` | 16 | Key columns per table that keep those group summaries: the first N of a supported type (with table banks, fewer past 128 columns: N x 128 summary cells per group, at least one key). Each group holds one summary per column of its table. With table banks they take table memory as groups appear (8 per key at first, doubling up to `-Dsummary-groups`, never the last eighth of `--table-memory`); otherwise `-Dsummary-groups` groups in memory charged with the table's rows (typed rows) or the storage plan (dense) |
 | `-Dworkspace-row-cells` | 32 | Row width `--work-rows` counts. Rows take their own width in the query workspace, so a workspace of N work rows holds N rows of up to 32 columns and proportionally fewer wider ones, instead of reserving the widest compiled row for each |
 | `-Dfact-summaries` | 32 | Exact fact-table summaries and key dictionaries that readers build on first use and keep until the table changes. This is the compiled ceiling; `--fact-summaries N` lowers it at startup. Slots live in runtime memory, not in the executable: the server reserves about 44 MiB of address space per slot at startup and charges the memory budget only when a summary is built. A summary the budget cannot cover is skipped and that query scans instead. 0 compiles the feature out. |
 | `-Dcompact-integral-scans` | true | Committed integer projection for narrow scans (any column count) |
@@ -483,30 +483,37 @@ use them, and `--capabilities` reports `table_memory_bytes`,
 `schema_memory_bytes`, `new_table_bank_bytes` and `full_table_bank_bytes`.
 `--storage-stats` prints, each time the server goes idle, one JSON line of
 what is in use (`table_used_bytes`, `schema_used_bytes`, blocks, free
-pieces, tables moved and refusals). Typed rows and each table's GROUP BY
-synopses (`-Dsummary-groups`, `-Drollup-columns`) stay outside both regions,
+pieces, tables moved and refusals). Typed rows stay outside both regions,
 charged to the memory ledger at `CREATE TABLE` as before
-(`typed_row_bytes`).
+(`typed_row_bytes`). A table's GROUP BY synopses (`-Dsummary-groups`,
+`-Drollup-columns`) take one block of table memory when its first group
+appears, sized for 8 groups per key column, and move to a block of twice
+the groups as they fill, up to `-Dsummary-groups`. A key past that, or a
+block table memory cannot supply without dipping into its last eighth,
+drops the synopsis: the queries it served run as ordinary (exact) scans,
+and the write succeeds.
 
 Measured on x86_64 Linux (ReleaseSafe, defaults, `tools/test_wide_schema.py`):
 
 | | bytes |
 | --- | ---: |
 | Startup RSS, `--memory` (eight fixed slots of 8 columns: about 18 MiB) | about 38 MiB |
-| 2,100 three-column tables with two rows each, 300 secondary indexes: table memory in use | 12,468,832 |
+| 2,100 three-column tables with two rows each, 300 secondary indexes: table memory in use, GROUP BY synopses included (about 6.7 KB a table) | 26,480,032 |
 | the same: schema memory in use (about 21 KB a table) | 44,892,664 |
-| the same: typed rows and GROUP BY synopses (about 214 KB a table, almost all synopses) | 450,360,928 |
-| one 1,600-column table with 20 rows: table memory | 11,152 |
+| the same: typed rows | 11,323,632 |
+| the same: RSS | about 157 MiB |
+| one 1,600-column table with 20 rows: table memory (its one synopsis: 32 groups x 1,600 columns) | 1,655,232 |
 | the same: schema memory | 1,228,688 |
-| the same: typed rows and synopses (16 key columns x 256 groups x 1,600 columns) | 212,182,272 |
+| the same: typed rows | 1,745,408 |
 
-The synopses dominate: a build with `-Dsummary-groups=0` holds the 2,100
-tables in about 140 MiB RSS instead of about 450 MiB. Sizing synopses by
-the rows a table has is planned in ZPM.
+Before synopses followed their groups (0.5.0 development builds), the
+2,100 tables took 450,360,928 bytes of typed rows and synopses (about 214 KB
+a table, about 450 MiB RSS) and the 1,600-column table 212,182,272 (16 key
+columns x 256 groups x 1,600 columns, reserved at `CREATE TABLE`).
 
-What stays static: the statement workspace, cursor rows and change-record
-scratch hold `-Dcolumns` cells a row (the default `--cursor-rows` keeps the
-bytes of 48-cell rows: 480 rows at 1,600 columns), each client's result and
+What stays static: the statement workspace and change-record scratch hold
+`-Dcolumns` cells a row (the shared cursor pool is a cell budget: each
+cursor's rows take its own width, `--cursor-rows`), each client's result and
 response buffers, sequences, schemas, routines, triggers, rules and casts
 (255 each) and every other build option. With `-Dtable-banks=false` every
 table slot reserves its storage at startup as before, with at most 255
