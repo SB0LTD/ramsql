@@ -1418,7 +1418,7 @@ const Client = struct {
     fn settled(self: *const Client) bool {
         if (self.protocol == .postgres and self.session.postgres.continuingResponse()) return false;
         return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and
-            self.output_len == 0 and !self.blocked and !self.closing and self.transport == null;
+            self.output_len == 0 and !self.blocked and !self.closing and (if (self.transport) |transport| transport.quiescent() else true);
     }
 
     fn wantsRead(self: *const Client) bool {
@@ -2534,7 +2534,7 @@ fn validateWorkers(options: Options) !void {
     if (options.database_cluster and options.workers != 1) return error.InvalidServerOptions;
     if (options.read_cache_bytes != 0 and options.workers < 2) return error.InvalidServerOptions;
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
-    if (options.reactor_cpu_locality and (!locality_available or options.workers < 2 or options.tls_certificate_file != null))
+    if (options.reactor_cpu_locality and (!locality_available or options.workers < 2))
         return error.ReactorLocalityUnsupported;
     if (options.table_map_fd) |fd| {
         if (!owned_pages.bpf_mapping_supported or fd <= 2 or options.database_cluster) return error.InvalidServerOptions;
@@ -3168,7 +3168,6 @@ fn storagePlan(options: Options) !StoragePlan {
         options.max_prepared_transactions != 0)) return error.InvalidServerOptions;
     if ((options.tls_certificate_file == null) != (options.tls_key_file == null)) return error.InvalidServerOptions;
     if (options.tls_certificate_file != null and (options.insecure_local or
-        options.read_cache_bytes != 0 or
         (options.auth_verifier_file == null and options.auth_credentials_file == null))) return error.InvalidServerOptions;
     if (options.database_cluster and (options.memory or options.protocol != .postgres or
         options.mysql_port != null or options.mssql_port != null)) return error.InvalidServerOptions;
@@ -3361,7 +3360,7 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
 
 fn chooseWorkers(options: Options, plan: *const StoragePlan, observed: machine_capacity.Sample) !usize {
     if (options.workers != 0) return options.workers;
-    if (!threads.available or options.protocol != .postgres or options.database_cluster or options.tls_certificate_file != null) return 1;
+    if (!threads.available or options.protocol != .postgres or options.database_cluster) return 1;
     const max_cpu = @min(options.max_clients, max_reactors, @as(usize, observed.plan.cpu_workers));
     if (max_cpu <= 1) return 1;
     const fixed = try storageCharges(options, plan, 0);
@@ -3680,7 +3679,7 @@ pub fn applyAutoCapacity(options: *Options, explicit: AutoExplicit) !AutoReport 
     }
     const workers_explicit = options.workers != 0;
     var workers: usize = if (workers_explicit) options.workers else blk: {
-        if (!threads.available or options.protocol != .postgres or options.database_cluster or options.tls_certificate_file != null) break :blk 1;
+        if (!threads.available or options.protocol != .postgres or options.database_cluster) break :blk 1;
         break :blk @max(1, @min(@as(usize, observed.plan.cpu_workers), @min(options.max_clients, max_reactors)));
     };
     const small_rows = if (explicit.rows) options.storage_rows else profile.rows;

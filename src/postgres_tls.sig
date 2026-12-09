@@ -2,7 +2,9 @@
 //! SSLRequest, MySQL after its SSLRequest packet, and TDS either inside
 //! PRELOGIN packets (TDS 7.x: the handshake records travel as PRELOGIN
 //! payloads, then TLS records go directly on the socket) or from the first
-//! byte (TDS 8 strict, ALPN "tds/8.0").
+//! byte (TDS 8 strict, ALPN "tds/8.0"). PostgreSQL 17+ clients may also
+//! start TLS directly (sslnegotiation=direct); that path requires ALPN
+//! "postgresql", as PostgreSQL does.
 const std = @import("std");
 const sig = @import("sig");
 const pg = @import("postgres");
@@ -60,6 +62,10 @@ pub const Framing = enum {
 };
 
 const tds_alpn = "tds/8.0";
+const postgres_alpn = "postgresql";
+/// A TLS record header's content type (handshake); no PostgreSQL startup
+/// packet can begin with it (the length would exceed 350 MB).
+const tls_handshake_record: u8 = 0x16;
 const tds_header_bytes = 8;
 const tds_prelogin_packet = 4096;
 
@@ -80,8 +86,12 @@ pub const Slot = struct {
     pub fn openFramed(self: *Slot, credentials: *const Credentials, framing: Framing, alpn: bool) !*Transport {
         const buffers: tls.Buffers = .{ .receive = &self.receive, .send = &self.send, .hello = &self.hello, .flight = &self.flight };
         self.transport = .{
+            // PostgreSQL: an offered ALPN must be "postgresql" (PostgreSQL 17+
+            // refuses others); direct TLS later makes it required.
             .stream = if (alpn)
                 try tls.Stream.initWithAlpn(&credentials.identity, buffers, .{ .protocol = tds_alpn })
+            else if (framing == .postgres)
+                try tls.Stream.initWithAlpn(&credentials.identity, buffers, .{ .protocol = postgres_alpn })
             else
                 try tls.Stream.init(&credentials.identity, buffers),
             .plain = &self.plain,
@@ -121,6 +131,14 @@ pub const Transport = struct {
 
     pub fn established(self: *const Transport) bool {
         return self.phase == .open;
+    }
+
+    /// Established with nothing buffered in either direction: the session
+    /// may move to another reactor (the slot itself does not move).
+    pub fn quiescent(self: *const Transport) bool {
+        return self.phase == .open and !self.peer_closed and !self.close_queued and !self.more and !self.stream.failed and
+            self.plain_start == self.plain_end and self.stream.output().len == 0 and self.wrap_start == self.wrap_end and
+            self.stream.receive_start == self.stream.receive_end;
     }
 
     pub fn canRead(self: *const Transport) bool {
@@ -191,6 +209,14 @@ pub const Transport = struct {
             return true;
         }
         if (self.phase == .ssl_request) {
+            if (self.framing == .postgres and self.prefix_used == 0 and !self.gss_declined and space[0] == tls_handshake_record) {
+                // Direct TLS (PostgreSQL 17+): the ClientHello must offer
+                // ALPN "postgresql" (missing_extension alert otherwise).
+                self.stream.handshake.alpn.?.required = true;
+                self.phase = .handshake;
+                try self.inject(space[0..count]);
+                return true;
+            }
             self.prefix_used += count;
             if (self.prefix_used == self.prefix.len) {
                 switch (pg.classifyStartup(&self.prefix)) {

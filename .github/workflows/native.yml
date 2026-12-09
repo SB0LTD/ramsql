@@ -293,20 +293,34 @@ jobs:
         with:
           name: result-streaming-${{ inputs.os }}
           path: sig-out/result-streaming.json
-      - name: Test PostgreSQL TLS with stock clients and multiple workers
-        if: matrix.lane == 'reads' && runner.os == 'Linux'
-        shell: bash
+      - name: Install stock PostgreSQL and OpenSSL clients for TLS qualification
+        if: matrix.lane == 'reads'
         run: |
-          if ! command -v psql >/dev/null; then
+          if ($env:RUNNER_OS -eq 'Windows') {
+            "$env:PGBIN" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          } elseif ($env:RUNNER_OS -eq 'macOS') {
+            brew install libpq openssl@3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "$(brew --prefix libpq)/bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            "$(brew --prefix openssl@3)/bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          } elseif (-not (Get-Command psql -ErrorAction SilentlyContinue)) {
             sudo apt-get update
             sudo apt-get install -y postgresql-client
-          fi
-          for workers in 2 4; do
-            python tools/test_postgres_tls.py --binary sig-out/bin/ramsql --workers "$workers" \
-              --scratch "$RUNNER_TEMP/ramsql-tls-$workers" --report "$RUNNER_TEMP/ramsql-tls-$workers.json"
-          done
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test PostgreSQL TLS (SSLRequest and direct) with stock clients and multiple workers
+        if: matrix.lane == 'reads'
+        run: |
+          psql --version
+          openssl version
+          $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
+          foreach ($workers in 2, 4) {
+            python tools/test_postgres_tls.py --binary $binary --workers $workers --require-direct --require-key-update `
+              --scratch "$env:RUNNER_TEMP/ramsql-tls-$workers" --report "$env:RUNNER_TEMP/ramsql-tls-$workers.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Upload PostgreSQL TLS qualification reports
-        if: ${{ matrix.lane == 'reads' && !cancelled() && runner.os == 'Linux' }}
+        if: ${{ matrix.lane == 'reads' && !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: postgres-tls-${{ inputs.os }}

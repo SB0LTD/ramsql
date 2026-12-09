@@ -164,9 +164,10 @@ login binds a role of the database it names; roles and their passwords are
 per database ([roles in a database cluster](MYSQL_TDS_AUTHENTICATION.md#roles-in-a-database-cluster)).
 [PostgreSQL cluster operations](../POSTGRES_CLUSTER.md)
 
-All listeners bind to 127.0.0.1. The PostgreSQL TLS preview supports TLS 1.3,
-SCRAM-SHA-256-PLUS and explicit native workers. Supply a DER P-256 server
-leaf and its 32-byte private scalar together with the SCRAM verifier.
+All listeners bind to 127.0.0.1. PostgreSQL TLS supports TLS 1.3 after
+SSLRequest or directly (`sslnegotiation=direct`), SCRAM-SHA-256-PLUS and
+native workers. Supply a DER P-256 server leaf and its 32-byte private scalar
+together with the SCRAM verifier.
 
 ```sh
 ./ramsql --data ramsql.wal --auth-user postgres --auth-verifier-file postgres.verifier \
@@ -176,9 +177,9 @@ psql "host=localhost hostaddr=127.0.0.1 user=postgres dbname=ramsql \
 ```
 
 The certificate must cover the client hostname. Protect the private scalar
-with filesystem permissions. TLS auto-selection uses one worker. Encrypted
-cancellation needs a free client slot. The preview currently excludes the
-shared read cache. See the
+with filesystem permissions. Workers are chosen automatically as without TLS;
+`--read-cache-bytes` and (Linux) `--reactor-cpu-locality` work with TLS.
+Encrypted cancellation needs a free client slot. See the
 [TLS configuration and tested scope](POSTGRES_REQUIRED_TLS.md).
 
 MySQL and TDS use either explicit insecure-local mode (empty passwords) or,
