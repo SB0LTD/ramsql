@@ -334,6 +334,11 @@ jobs:
       - name: Require native worker shared-store and protocol safety
         if: matrix.lane == 'durability'
         run: python tools/test_workers.py
+      - name: Require consistent snapshots under mixed durable reads and writes
+        if: matrix.lane == 'durability'
+        run: |
+          python tools/test_mixed_concurrency.py --seconds 20
+          python tools/test_mixed_concurrency.py --seconds 20 --writers 8 --readers 24 --read-cache-bytes ''
 
       - name: Test durable commits, process crashes, corruption and offline restore
         if: matrix.lane == 'durability'
