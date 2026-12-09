@@ -25,9 +25,14 @@ or outstanding prepared transactions. The destination is published after
 its WAL has been flushed and replayed.
 `DROP DATABASE [IF EXISTS] name` requires the target to have no connections or
 prepared transactions. The initial database is retained. Both commands require
-an idle transaction state. The server accepts only the configured
-`--auth-user` over verified SCRAM or explicit loopback trust, and that account
-owns all databases in this mode. Capacity is four ordinary databases
+an idle transaction state. With `--auth-verifier-file` alone the server
+accepts only the configured `--auth-user` over verified SCRAM (or explicit
+loopback trust), and that account owns all databases in this mode. With
+`--auth-credentials-file`, or `--auth-catalog-role` and a verifier, every
+login binds a role of the database it names: roles, their SQL-set
+passwords, grants and `CONNECT` are per database, and only the bootstrap
+superuser `ramsql` creates, drops or re-owns databases. See
+[roles in a database cluster](docs/MYSQL_TDS_AUTHENTICATION.md#roles-in-a-database-cluster). Capacity is four ordinary databases
 including `postgres`, plus the writable template. Each open Store has its
 own configured table and workspace budget. The protected `template0`
 requires no Store or WAL.
@@ -53,5 +58,6 @@ database-level ACLs and forced drops remain open. The `pg_database`
 catalog exposes ordinary database identities, ownership and both
 template flags. Older clusters with an ordinary database named
 `template0` or `template1` retain that database's identity and contents.
-Cluster mode accepts one SCRAM verifier and runs the PostgreSQL listener
-with one reactor.
+Cluster mode accepts one SCRAM verifier, a credentials file or catalog
+role binding, and PostgreSQL TLS (`--tls-cert-der`, `--tls-key-raw`), and
+runs the PostgreSQL listener with one reactor.

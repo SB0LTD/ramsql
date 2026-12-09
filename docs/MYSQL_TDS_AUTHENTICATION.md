@@ -142,8 +142,8 @@ without a password:
   expires. A finite `VALID UNTIL` counts as expired if the platform has no
   wall clock.
 - Changes take effect at the next login, without a restart, and survive a
-  restart with the WAL. A database cluster (`--database-cluster`) does not
-  use SQL-set passwords.
+  restart with the WAL. In a database cluster (`--database-cluster`) roles
+  belong to one database: see [roles in a database cluster](#roles-in-a-database-cluster).
 - A PostgreSQL SCRAM challenge carries the salt and iteration count of the
   password it checks. SQL-set secrets use PostgreSQL's 16-byte salt and 4096
   rounds; unknown users get the credentials' stand-in, whose profile is the
@@ -176,6 +176,43 @@ setting change. After `ALTER ROLE ... PASSWORD`, a rename, `DROP ROLE` or
 `NOLOGIN`, cached entries no longer match: the next login needs full
 authentication over TLS. The generation restarts with the server, and so
 does the cache.
+
+## Roles in a database cluster
+
+`--database-cluster` (PostgreSQL only) accepts the same role binding:
+`--auth-credentials-file`, or `--auth-catalog-role` with `--auth-user` and
+`--auth-verifier-file`, on an existing cluster (not with `--create-data`).
+Unlike PostgreSQL, where `pg_authid` is shared by the whole cluster, every
+RAMSQL cluster database has its own role catalog: `CREATE ROLE`, `ALTER
+ROLE ... PASSWORD`, grants and policies run in one database's store and
+change only that database. A login therefore uses the database it names:
+
+- The startup user must be a role of that database. Its SQL-set SCRAM
+  password there, or else the credentials (file or verifier), is checked
+  once, during SCRAM. A role that exists only in another database, and an
+  unknown user, fail with `28P01` after the same work as a wrong password
+  (the credentials' stand-in salt and rounds).
+- `ALTER ROLE alice PASSWORD ...` run in `sales` changes `alice` in `sales`
+  only; an `alice` of `postgres` keeps its own password. Run the statement
+  in every database where the role should change. Passwords survive a
+  restart with each database's WAL.
+- After the password, the role's `NOLOGIN` (`28000`), `CONNECTION LIMIT`
+  (`53300`; it counts the role's sessions in that database) and `CONNECT`
+  on that database (`42501`; `REVOKE CONNECT ON DATABASE name FROM PUBLIC`
+  in the database itself) are checked as in the table above. The session
+  then runs as the role there: grants and row security apply.
+- A database that does not exist answers `3D000` only after a valid
+  password from the credentials; SQL-set passwords belong to a database, so
+  they cannot authenticate there (`28P01`).
+- The credentials are not checked against any catalog at startup: a file
+  entry whose role a database lacks only fails there at login.
+- `CREATE DATABASE`, `DROP DATABASE` and `ALTER DATABASE ... OWNER` stay
+  with the bootstrap superuser (`ramsql`, which owns every database of the
+  cluster): other roles, superusers included, get `42501`. `template1`
+  starts with the bootstrap catalog only, and a database created from a
+  template copies its roles and their passwords.
+- `--tls-cert-der` and `--tls-key-raw` work in cluster mode (TLS 1.3 with
+  SCRAM-SHA-256-PLUS), as for a single database.
 
 SQL-set passwords are hashed in the server from the plaintext of the
 statement (or stored as written when the statement gives a SCRAM secret).
