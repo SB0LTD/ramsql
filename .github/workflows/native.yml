@@ -297,7 +297,15 @@ jobs:
         if: matrix.lane == 'reads'
         run: |
           if ($env:RUNNER_OS -eq 'Windows') {
-            "$env:PGBIN" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            if ($env:PGBIN -and (Test-Path (Join-Path $env:PGBIN 'psql.exe'))) {
+              "$env:PGBIN" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            } else {
+              # Windows on Arm runners carry no PostgreSQL: the x64 client runs emulated.
+              $zip = Join-Path $env:RUNNER_TEMP 'pgsql.zip'
+              Invoke-WebRequest 'https://get.enterprisedb.com/postgresql/postgresql-18.1-1-windows-x64-binaries.zip' -OutFile $zip
+              Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'pg') -Force
+              (Join-Path $env:RUNNER_TEMP 'pg/pgsql/bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            }
           } elseif ($env:RUNNER_OS -eq 'macOS') {
             brew install libpq openssl@3
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
