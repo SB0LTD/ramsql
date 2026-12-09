@@ -208,6 +208,11 @@ them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 | `-Dnumeric-digits` | 64 (1..76) | NUMERIC significant digits; scale is at most 120 | 54000 |
 | `-Djson-depth` | 64 | JSON nesting | 54001 |
 | `-Djsonpath-nodes` / `-Djsonpath-items` | 512 / 512 | One jsonpath and its evaluation | 54001 / 54000 |
+| `-Dlist-keys` | 64 | GROUP BY, ORDER BY, DISTINCT ON and WITH TIES keys of one query block, and the items of one ROLLUP/CUBE (GROUPING SETS keep their 64-key mask). Independent of `-Dcolumns` | 54000 |
+| `-Dblock-aggregates` | 64 | Distinct aggregate calls of one query block (equal calls count once) | 54001 |
+| `-Dwindows` / `-Dwindow-key-pool` | 64 / 1,024 | Window definitions of one statement and the PARTITION BY / ORDER BY keys they share | 54001 |
+| `-Dwindow-keys` | 32 | Keys of one window | 54001 |
+| `-Dblock-windows` / `-Dblock-window-keys` | 32 / 256 | Window functions of one query block and their keys | 54001 |
 
 `-Dsubqueries`, `-Dctes` and `-Dexpr-nodes` size the statement workspace:
 the parsed blocks, plans and expression nodes of the statement being run.
