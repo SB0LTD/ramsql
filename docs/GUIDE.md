@@ -159,6 +159,9 @@ with the configured SCRAM login. The mode supports `CREATE DATABASE`,
 independent WAL and storage budgets. The built-in `template1` has its own
 WAL once opened. Use `TEMPLATE template0` to create a pristine database.
 The single-WAL offline backup command is unavailable in cluster mode.
+Restarted with `--auth-credentials-file` (or `--auth-catalog-role`), each
+login binds a role of the database it names; roles and their passwords are
+per database ([roles in a database cluster](MYSQL_TDS_AUTHENTICATION.md#roles-in-a-database-cluster)).
 [PostgreSQL cluster operations](../POSTGRES_CLUSTER.md)
 
 All listeners bind to 127.0.0.1. The PostgreSQL TLS preview supports TLS 1.3,
@@ -175,7 +178,7 @@ psql "host=localhost hostaddr=127.0.0.1 user=postgres dbname=ramsql \
 The certificate must cover the client hostname. Protect the private scalar
 with filesystem permissions. TLS auto-selection uses one worker. Encrypted
 cancellation needs a free client slot. The preview currently excludes the
-shared read cache and cluster mode. See the
+shared read cache. See the
 [TLS configuration and tested scope](POSTGRES_REQUIRED_TLS.md).
 
 MySQL and TDS use either explicit insecure-local mode (empty passwords) or,

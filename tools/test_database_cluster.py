@@ -1,13 +1,17 @@
 """PostgreSQL cluster routing, WAL isolation and process restart contract."""
 
 import argparse
+import base64
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import zlib
@@ -359,15 +363,250 @@ def prove_prepared_scope(binary, base):
         peer.ok("SELECT id FROM t ORDER BY id", [["3"], ["5"]])
 
 
+role_assertions = 0
+
+
+def verify(ok, message="cluster role login contract failed"):
+    global role_assertions
+    role_assertions += 1
+    assert ok, message
+
+
+def role_login(port, user, database, password, extra=()):
+    """A raw SCRAM login: ("ok", PG, salt, rounds) or ("refused", SQLSTATE,
+    authenticated, salt, rounds); authenticated is AuthenticationOk seen."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=8)
+    fields_text = ["user", user, "database", database, *extra]
+    body = ("\0".join(fields_text) + "\0\0").encode()
+    sock.sendall(struct.pack("!II", len(body) + 8, 196608) + body)
+    tag, payload = scram.receive(sock)
+    if tag == b"E":
+        code = errors([(tag, payload)])[0]["C"]
+        sock.close()
+        return "refused", code, False, None, None
+    verify(tag == b"R" and payload == struct.pack("!I", 10) + b"SCRAM-SHA-256\0\0", "SCRAM was not offered")
+    bare, first, fields, _ = scram.challenge(sock)
+    salt, rounds = base64.b64decode(fields[b"s"]), int(fields[b"i"])
+    proof, signature = scram.raw_final(bare, first, fields, scram.proof_keys(password, salt, rounds))
+    sock.sendall(scram.frame(b"p", proof))
+    pg = PG(sock)
+    authenticated = False
+    while True:
+        tag, body = pg.message()
+        if tag == b"R" and body[:4] == struct.pack("!I", 12):
+            verify(body[4:] == signature, "server signature mismatch")
+        elif tag == b"R":
+            verify(body == struct.pack("!I", 0), "unexpected authentication frame")
+            authenticated = True
+        elif tag == b"E":
+            code = errors([(tag, body)])[0]["C"]
+            verify(sock.recv(1) == b"", "refused login stayed open")
+            sock.close()
+            return "refused", code, authenticated, salt, rounds
+        elif tag == b"Z":
+            verify(authenticated, "ReadyForQuery before AuthenticationOk")
+            return "ok", pg, salt, rounds
+
+
+def logs_in(port, user, database, password, extra=()):
+    result = role_login(port, user, database, password, extra)
+    verify(result[0] == "ok", f"{user}@{database} refused: {result!r}")
+    pg = result[1]
+    pg.ok("SELECT session_user, current_user, current_database()", [[user, user, database]])
+    verify(True)
+    return pg
+
+
+def refused(port, user, database, password, code, after_authentication=False):
+    result = role_login(port, user, database, password)
+    verify(result[0] == "refused" and result[1] == code, f"{user}@{database}: wanted {code}, got {result!r}")
+    verify(result[2] == after_authentication, f"{user}@{database}: AuthenticationOk {result[2]}, wanted {after_authentication}")
+    return result
+
+
+def prove_role_logins(binary, base, directory):
+    """Role logins in a cluster: --auth-credentials-file and
+    --auth-catalog-role. Roles are per database (each database's store has
+    its own pg_authid): a login's role and password come from the database
+    it names; NOLOGIN, VALID UNTIL, CONNECTION LIMIT, per-database CONNECT,
+    grants and row security apply there; ALTER ROLE ... PASSWORD changes
+    only that database's role and survives a restart; TLS works."""
+    admin_password, bob_password = secrets.token_urlsafe(18).encode(), secrets.token_urlsafe(18).encode()
+    admin_verifier, bob_verifier = directory / "cluster-admin.verifier", directory / "cluster-bob.verifier"
+    admin_verifier.write_bytes(scram.make_verifier(admin_password, secrets.token_bytes(32)) + b"\n")
+    bob_verifier.write_bytes(scram.make_verifier(bob_password, secrets.token_bytes(32)) + b"\n")
+    credentials = directory / "cluster.credentials"
+    provision = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "create_verifier.py"), "--output", str(credentials),
+                                "--credential", "ramsql", str(admin_verifier), "--credential", "bob", str(bob_verifier)],
+                               capture_output=True, timeout=20)
+    verify(provision.returncode == 0, provision.stderr)
+
+    class AuthServer(DurableServer):
+        def __init__(self, *arguments, auth=(), **options):
+            super().__init__(binary, base, *arguments, storage_options=SMALL_PROFILE, **options)
+            self.auth = auth
+
+        def command(self):
+            args = super().command()
+            args.remove("--insecure-local")
+            return args + list(self.auth)
+
+    with_file = ("--auth-credentials-file", str(credentials))
+
+    # Startup options: role binding needs existing data and one source.
+    for flags, diagnostic in (
+        (("--create-data", *with_file), "InvalidServerOptions"),
+        (("--auth-catalog-role",), "InvalidServerOptions"),
+        ((*with_file, "--auth-user", "bob"), "InvalidServerOptions"),
+        ((*with_file, "--auth-verifier-file", str(admin_verifier)), "InvalidServerOptions"),
+    ):
+        arguments = [str(binary), "--serve", "--data", str(base), "--port", "0", *SMALL_PROFILE, *flags]
+        result = subprocess.run(arguments, capture_output=True, text=True, timeout=30)
+        verify(result.returncode != 0 and not result.stdout and diagnostic in result.stderr, f"{flags}: {result!r}")
+
+    with DurableServer(binary, base, create=True, storage_options=SMALL_PROFILE) as live:
+        with connect(live, "postgres") as primary:
+            for statement in (
+                "CREATE ROLE alice LOGIN PASSWORD 'alice-primary'",
+                "CREATE ROLE bob LOGIN",
+                "CREATE ROLE locked NOLOGIN PASSWORD 'locked-pass'",
+                "CREATE ROLE limited LOGIN CONNECTION LIMIT 1 PASSWORD 'limited-primary'",
+                "CREATE ROLE expired LOGIN PASSWORD 'expired-pass' VALID UNTIL '2001-01-01 00:00:00+00'",
+                "CREATE TABLE docs(id INT PRIMARY KEY, owner TEXT)",
+                "INSERT INTO docs VALUES (1,'alice'),(2,'bob'),(3,'alice')",
+                "GRANT SELECT ON docs TO alice",
+                "GRANT SELECT ON docs TO bob",
+                "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+                "CREATE POLICY visible_docs ON docs USING (id > 1)",
+            ):
+                primary.ok(statement)
+            command(primary, "CREATE DATABASE sales", "CREATE DATABASE")
+        with connect(live, "sales") as sales:
+            for statement in (
+                "CREATE ROLE alice LOGIN PASSWORD 'alice-sales'",
+                "CREATE ROLE carol LOGIN PASSWORD 'carol-sales'",
+                "CREATE ROLE limited LOGIN CONNECTION LIMIT 1 PASSWORD 'limited-sales'",
+                "REVOKE CONNECT ON DATABASE sales FROM PUBLIC",
+                "GRANT CONNECT ON DATABASE sales TO alice",
+                "GRANT CONNECT ON DATABASE sales TO limited",
+                "CREATE TABLE ledger(id INT PRIMARY KEY)",
+                "INSERT INTO ledger VALUES (7)",
+                "GRANT SELECT ON ledger TO alice",
+            ):
+                sales.ok(statement)
+
+    with AuthServer(auth=with_file) as live:
+        port = live.port
+        # SQL-set passwords are per database.
+        alice = logs_in(port, "alice", "postgres", b"alice-primary")
+        alice.ok("SELECT id FROM docs ORDER BY id", [["2"], ["3"]])
+        verify(error_code(alice, "INSERT INTO docs VALUES (4,'alice')") == "42501", "grant bypassed")
+        verify(error_code(alice, "CREATE DATABASE refused") == "42501", "a role login created a database")
+        verify(error_code(alice, "SET ROLE ramsql") == "42501", "SET ROLE escalated")
+        verify(error_code(alice, "SET SESSION AUTHORIZATION ramsql") is not None, "SET SESSION AUTHORIZATION escalated")
+        alice.close()
+        alice_sales = logs_in(port, "alice", "sales", b"alice-sales")
+        alice_sales.ok("SELECT id FROM ledger", [["7"]])
+        verify(error_code(alice_sales, "SELECT * FROM docs") == "42P01", "databases share tables")
+        alice_sales.close()
+        refused(port, "alice", "sales", b"alice-primary", "28P01")
+        refused(port, "alice", "postgres", b"alice-sales", "28P01")
+        refused(port, "alice", "postgres", b"wrong-password", "28P01")
+        # A credentials-file role logs in only where it is a role.
+        bob = logs_in(port, "bob", "postgres", bob_password)
+        bob.ok("SELECT id FROM docs ORDER BY id", [["2"], ["3"]])
+        bob.close()
+        bob_sales = refused(port, "bob", "sales", bob_password, "28P01")
+        # Unknown users cost the same work: the stand-in has the file's profile.
+        ghost = refused(port, "ghost", "postgres", b"anything", "28P01")
+        wrong_bob = refused(port, "bob", "postgres", b"wrong-password", "28P01")
+        verify(len(ghost[3]) == len(wrong_bob[3]) == len(bob_sales[3]) == 32 and ghost[4] == wrong_bob[4] == 4096,
+               "unknown users get a different SCRAM profile")
+        verify(ghost[3] == refused(port, "ghost", "postgres", b"other", "28P01")[3], "stand-in salt is not stable")
+        # InitPostgres checks after the password: NOLOGIN, CONNECT, VALID UNTIL.
+        refused(port, "locked", "postgres", b"locked-pass", "28000", after_authentication=True)
+        refused(port, "carol", "sales", b"carol-sales", "42501", after_authentication=True)
+        refused(port, "carol", "postgres", b"carol-sales", "28P01")
+        refused(port, "expired", "postgres", b"expired-pass", "28P01")
+        # CONNECTION LIMIT counts the role's sessions in its own database.
+        held = logs_in(port, "limited", "postgres", b"limited-primary")
+        refused(port, "limited", "postgres", b"limited-primary", "53300", after_authentication=True)
+        other = logs_in(port, "limited", "sales", b"limited-sales")
+        refused(port, "limited", "sales", b"limited-sales", "53300", after_authentication=True)
+        other.close()
+        held.close()
+        # A startup option cannot change the authenticated identity.
+        result = role_login(port, "alice", "postgres", b"alice-primary", ("options", "-c session_authorization=ramsql"))
+        if result[0] == "ok":
+            result[1].ok("SELECT session_user", [["alice"]])
+            result[1].close()
+        verify(result[0] == "ok" or result[2], f"session_authorization at startup: {result!r}")
+        # The bootstrap superuser (file entry) administers the cluster.
+        admin = logs_in(port, "ramsql", "postgres", admin_password)
+        command(admin, "CREATE DATABASE extra", "CREATE DATABASE")
+        command(admin, "DROP DATABASE extra", "DROP DATABASE")
+        admin.close()
+        admin_sales = logs_in(port, "ramsql", "sales", admin_password)
+        admin_sales.ok("ALTER ROLE alice PASSWORD 'alice-sales-2'")
+        admin_sales.close()
+        refused(port, "alice", "sales", b"alice-sales", "28P01")
+        logs_in(port, "alice", "sales", b"alice-sales-2").close()
+        logs_in(port, "alice", "postgres", b"alice-primary").close()
+        # A missing database: 3D000 only after a valid configured password.
+        refused(port, "bob", "nowhere", bob_password, "3D000")
+        refused(port, "bob", "nowhere", b"wrong-password", "28P01")
+        refused(port, "alice", "nowhere", b"alice-primary", "28P01")
+        logs_in(port, "ramsql", "template1", admin_password).close()
+
+    # Durable: SQL-set passwords and role attributes survive a restart.
+    with AuthServer(auth=with_file) as live:
+        logs_in(live.port, "alice", "sales", b"alice-sales-2").close()
+        refused(live.port, "alice", "sales", b"alice-sales", "28P01")
+        refused(live.port, "locked", "postgres", b"locked-pass", "28000", after_authentication=True)
+
+    # --auth-catalog-role with one verifier: SQL-set passwords still log in.
+    catalog_role = ("--auth-catalog-role", "--auth-user", "ramsql", "--auth-verifier-file", str(admin_verifier))
+    with AuthServer(auth=catalog_role) as live:
+        logs_in(live.port, "ramsql", "postgres", admin_password).close()
+        logs_in(live.port, "alice", "sales", b"alice-sales-2").close()
+        refused(live.port, "bob", "postgres", bob_password, "28P01")
+        refused(live.port, "carol", "sales", b"carol-sales", "42501", after_authentication=True)
+
+    # TLS: SCRAM-SHA-256-PLUS to a routed database.
+    import psycopg
+    from test_auth_mysql_tds import identity
+    ca, certificate, key = identity(directory)
+    tls = (*with_file, "--tls-cert-der", str(certificate), "--tls-key-raw", str(key))
+    with AuthServer(auth=tls) as live:
+        settings = dict(host="127.0.0.1", port=live.port, connect_timeout=5, sslmode="verify-ca", sslrootcert=str(ca))
+        with psycopg.connect(**settings, user="alice", password="alice-sales-2", dbname="sales", channel_binding="require") as db:
+            verify(db.execute("SELECT session_user, current_database()").fetchone() == ("alice", "sales"))
+            verify(db.execute("SELECT id FROM ledger").fetchall() == [(7,)])
+        with psycopg.connect(**settings, user="bob", password=bob_password.decode(), dbname="postgres") as db:
+            verify(db.execute("SELECT id FROM docs ORDER BY id").fetchall() == [(2,), (3,)])
+        for user, password, database in (("alice", "alice-sales", "sales"), ("carol", "carol-sales", "sales")):
+            try:
+                psycopg.connect(**settings, user=user, password=password, dbname=database).close()
+            except psycopg.OperationalError:
+                verify(True)
+            else:
+                raise AssertionError(f"{user} logged in over TLS")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     root = Path(__file__).resolve().parents[1]
     binary = root / "sig-out" / "bin" / ("ramsql.exe" if os.name == "nt" else "ramsql")
     parser.add_argument("binary", type=Path, nargs="?", default=binary)
     parser.add_argument("--output", type=Path, default=Path(".scratch/database-cluster"))
+    parser.add_argument("--roles-only", action="store_true", help="run only the role login cases")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     case = Path(tempfile.mkdtemp(prefix="restart-", dir=args.output.resolve()))
+    if args.roles_only:
+        prove_role_logins(args.binary.resolve(), case / "roles.wal", case)
+        print(json.dumps({"suite": "database-cluster-role-logins", "pass": True, "assertions": role_assertions}))
+        return
     prove(args.binary.resolve(), case / "production.wal")
     prove_legacy_template_name(args.binary.resolve(), case / "legacy-template0.wal", "template0")
     prove_legacy_template_name(args.binary.resolve(), case / "legacy-template1.wal", "template1")
@@ -377,7 +616,9 @@ def main():
     prove_interrupted_create(args.binary.resolve(), case / "interrupted-clone.wal", clone=True)
     prove_scram(args.binary.resolve(), case / "scram.wal")
     prove_prepared_scope(args.binary.resolve(), case / "prepared.wal")
-    print(f"PASS database routing, independent stores, leases and WAL recovery in {case}")
+    prove_role_logins(args.binary.resolve(), case / "roles.wal", case)
+    print(json.dumps({"suite": "database-cluster-role-logins", "pass": True, "assertions": role_assertions}))
+    print(f"PASS database routing, independent stores, leases, role logins and WAL recovery in {case}")
 
 
 if __name__ == "__main__":

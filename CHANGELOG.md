@@ -15,6 +15,13 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 [compatibility/release-gates.json](compatibility/release-gates.json) before it is
 published as a full release. Landed so far:
 
+- `--database-cluster` accepts `--auth-credentials-file` and
+  `--auth-catalog-role` (with `--auth-verifier-file`) and PostgreSQL TLS.
+  Each login binds a role of the database it names (roles, SQL-set passwords
+  and `CONNECT` are per database in RAMSQL's cluster); NOLOGIN, VALID UNTIL,
+  CONNECTION LIMIT, grants and row security apply there. Only the bootstrap
+  superuser creates or drops databases. See
+  [roles in a database cluster](docs/MYSQL_TDS_AUTHENTICATION.md#roles-in-a-database-cluster).
 - `--capacity auto` sizes rows per table, query workspace rows, clients and
   read workers from the machine plan (memory, cgroup v2 and Windows job limits,
   CPU affinity). Explicit options always win. See CAPACITY.md.

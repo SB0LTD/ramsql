@@ -641,6 +641,10 @@ const Client = struct {
     /// A MySQL/TDS switch to TLS waiting for plaintext output to drain.
     upgrade: ?postgres_tls.Framing = null,
     database_binding: ?ClusterRegistry.Binding = null,
+    /// Cluster role login: the OID of the database whose catalog supplied
+    /// the SCRAM verifier (0: none, the configured credentials only). The
+    /// admission must route to that same database.
+    credential_database: u32 = 0,
     reader:?*Reader=null,
     read_deadline:?i64=null,
     /// What ended the read request's statement, while read_deadline is
@@ -1753,8 +1757,8 @@ var catalog_verifiers: [config.catalog_objects]scram.Verifier = undefined;
 var catalog_credentials: ?scram.Credentials = null;
 var bind_catalog_role = false;
 /// Role logins also use SQL-set role passwords (pg_authid.rolpassword):
-/// on with role binding, except in a database cluster (logins there are
-/// admitted before a database is chosen).
+/// on with role binding. In a database cluster every database has its own
+/// role catalog: a login uses the catalog of the database it names.
 var catalog_passwords = false;
 /// Verifiers for MySQL and TDS password logins (the PostgreSQL credentials).
 var password_source: ?scram.Source = null;
@@ -2381,6 +2385,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.transport = null;
     client.upgrade = null;
     client.database_binding = null;
+    client.credential_database = 0;
     client.notify_seen = 0;
     client.result_rows_high = 0;
     client.output_high = 0;
@@ -2424,7 +2429,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
             try client.startup_region.reserve(&memory_ledger, pg.routed_startup_capacity);
             try client.session.postgres.configureStartupAdmission(.{
                 .context = @ptrCast(client), .scratch = client.startup_region.memory.bytes,
-                .admit = &clusterAdmit, .utility = &clusterCommand,
+                .admit = &clusterAdmit, .utility = &clusterCommand, .lookup = &clusterCredentials,
             });
         }
         // BackendKeyData: pid = slot + 1, fresh 32-bit secret.
@@ -3162,11 +3167,11 @@ fn storagePlan(options: Options) !StoragePlan {
         options.protocol != .postgres or options.mysql_port != null or options.mssql_port != null or
         options.max_prepared_transactions != 0)) return error.InvalidServerOptions;
     if ((options.tls_certificate_file == null) != (options.tls_key_file == null)) return error.InvalidServerOptions;
-    if (options.tls_certificate_file != null and (options.database_cluster or options.insecure_local or
+    if (options.tls_certificate_file != null and (options.insecure_local or
         options.read_cache_bytes != 0 or
         (options.auth_verifier_file == null and options.auth_credentials_file == null))) return error.InvalidServerOptions;
     if (options.database_cluster and (options.memory or options.protocol != .postgres or
-        options.mysql_port != null or options.mssql_port != null or options.auth_catalog_role or options.auth_credentials_file != null)) return error.InvalidServerOptions;
+        options.mysql_port != null or options.mssql_port != null)) return error.InvalidServerOptions;
     if (options.max_prepared_transactions >= Store.prepared_capacity or (options.memory and options.max_prepared_transactions != 0)) return error.InvalidServerOptions;
     if (!profile.integral_version_banks and options.table_integral_words != null) return error.InvalidServerOptions;
     if ((options.mixed_version_banks or options.typed_bank_memory_profile or options.packed_hash_load_75) and options.table_integral_words == null)
@@ -4093,10 +4098,51 @@ fn standaloneDatabaseCatalogRow(_: ?*const anyopaque, index: usize) ?sql.Databas
     return .{ .oid = store.database_oid, .owner = cluster_owner, .name = primary_database };
 }
 
+/// The store a cluster database name routes to, with its OID; null for an
+/// unknown name and for a database that is not open (template1 before its
+/// first use: its catalog is the engine's bootstrap catalog, whose only
+/// login role is the bootstrap superuser without a SQL-set password).
+fn clusterDatabaseStore(name: []const u8) ?struct { store: *Store, oid: u32 } {
+    const entry = cluster_registry.lookup(name) orelse return null;
+    const selected = if (std.mem.eql(u8, entry.name, primary_database)) store else
+        &(cluster_slots[entry.id.index].database orelse return null).store;
+    return .{ .store = selected, .oid = entry.oid };
+}
+
+/// Cluster role logins (pg.AdmissionHook.lookup): roles are per database
+/// (each database's store has its own pg_authid), so the startup user's
+/// verifier comes from the database the client names. A role with a
+/// SQL-set SCRAM password uses it; a role without one uses the configured
+/// credentials. A user that is not a role of that database gets the
+/// configured stand-in with `found` false: the proof fails as 28P01 after
+/// the same work as a wrong password. The admission later requires the
+/// same database (OID), so a database dropped and recreated in between
+/// cannot admit a login checked against another catalog.
+fn clusterCredentials(context: *anyopaque, _: *DB, request: pg.StartupAdmission, fallback: scram.Source, out: *scram.Lookup) void {
+    const client: *Client = @ptrCast(@alignCast(context));
+    client.credential_database = 0;
+    const target = clusterDatabaseStore(request.database) orelse {
+        // A database that does not exist reports 3D000 only to a client
+        // holding configured credentials, after authentication (as
+        // PostgreSQL authenticates before it checks the database).
+        fallback.lookup(request.user, out);
+        if (isWritableTemplate(request.database)) client.credential_database = writable_template.oid;
+        return;
+    };
+    client.credential_database = target.oid;
+    if (!target.store.roleExists(request.user)) {
+        fallback.lookup(request.user, out);
+        out.found = false;
+        return;
+    }
+    scram.lookupCatalog(target.store, fallback, request.user, out);
+}
+
 fn clusterAdmit(context: *anyopaque, connection: *DB, request: pg.StartupAdmission) anyerror!void {
     const client: *Client = @ptrCast(@alignCast(context));
     if (cluster_catalog.failed) return error.WriterPoisoned;
-    if (!std.mem.eql(u8, request.user, cluster_options.auth_user orelse "postgres")) return error.AdmissionDenied;
+    if (request.bind_role != bind_catalog_role) return error.AdmissionDenied;
+    if (!request.bind_role and !std.mem.eql(u8, request.user, cluster_options.auth_user orelse "postgres")) return error.AdmissionDenied;
     if (request.method == .trusted and !cluster_options.insecure_local) return error.AdmissionDenied;
     if (std.mem.eql(u8, request.database, pristine_template.name) and pristineTemplateAvailable())
         return error.DatabaseConnectionsDisabled;
@@ -4106,6 +4152,14 @@ fn clusterAdmit(context: *anyopaque, connection: *DB, request: pg.StartupAdmissi
     const former = connection.store;
     connection.store = binding.store;
     errdefer connection.store = former;
+    if (request.bind_role) {
+        // The verifier came from this database's catalog: the login runs
+        // as that role here (NOLOGIN, CONNECTION LIMIT and CONNECT checked
+        // by the store) before any startup option applies.
+        const routed = cluster_registry.metadataAt(binding.database.index) orelse return error.AuthenticationFailed;
+        if (client.credential_database == 0 or routed.oid != client.credential_database) return error.AuthenticationFailed;
+        try connection.bindAuthenticatedRole(request.user);
+    }
     var parameters = request.parameters();
     while (try parameters.next()) |param| {
         if (!std.mem.eql(u8, param.key, "database")) try connection.startupParameter(param.key, param.value);
@@ -4138,6 +4192,10 @@ fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anye
     const client: *Client = @ptrCast(@alignCast(context));
     const binding = client.database_binding orelse return error.AdmissionDenied;
     if (connection.engine_session.values.role != 0) return error.AdmissionDenied;
+    // The cluster's databases all belong to the bootstrap superuser: only
+    // its sessions create, drop or re-own them (a login of another role,
+    // superuser or not, is refused).
+    if (connection.engine_session.sessionUser() != cluster_owner) return error.InsufficientPrivilege;
     if (connection.transactionStatus() != 'I') return error.ActiveSqlTransaction;
     if (cluster_catalog.failed) return error.WriterPoisoned;
     switch (command) {
@@ -4215,10 +4273,12 @@ fn readCredentialFile(path: []const u8, buffer: []u8) ![]u8 {
 /// Store.role_sessions: published clients authenticated as `role`
 /// (PostgreSQL's CountUserBackends), for CONNECTION LIMIT. Runs under the
 /// store lock, which every role binding also holds.
-fn roleSessions(role: u32) usize {
+fn roleSessions(target: *const Store, role: u32) usize {
     var count: usize = 0;
     for (clients) |*client| {
         if (client.state.load(.acquire) != 2) continue;
+        // Role OIDs are per store (each cluster database has its own catalog).
+        if (client.connection.store != target) continue;
         if (client.connection.engine_session.session_role == role) count += 1;
     }
     return count;
@@ -4289,7 +4349,7 @@ pub fn run(requested: Options) !void {
     var options = requested;
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
     bind_catalog_role = options.auth_catalog_role or options.auth_credentials_file != null;
-    catalog_passwords = bind_catalog_role and !options.database_cluster;
+    catalog_passwords = bind_catalog_role;
     if (bind_catalog_role and (options.insecure_local or options.memory or options.create_data or
         (options.auth_verifier_file == null and options.auth_credentials_file == null))) return error.InvalidServerOptions;
     try validateClientLimit(options);
@@ -4384,7 +4444,10 @@ pub fn run(requested: Options) !void {
     // Writers share one gate only with several reactors: there, durable
     // commits flush outside it in batches (group commit).
     if (options.workers > 1 and !options.database_cluster and !options.memory) persistence.enableGroupCommit();
-    if (catalog_credentials) |*credentials| {
+    // A single database checks every configured login role at startup. In a
+    // cluster each database has its own roles: a credential whose role a
+    // database lacks fails there at login, like an unknown user.
+    if (options.database_cluster) {} else if (catalog_credentials) |*credentials| {
         for (credentials.verifiers) |*entry| {
             if (store.database.authenticatedRole(entry.identity()) == null) return error.AuthenticationFailed;
         }
