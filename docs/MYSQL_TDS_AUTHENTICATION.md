@@ -88,7 +88,11 @@ SHA-256 HMAC rounds for the usual iteration count). TLS mode uses one worker.
 ## Certificates and clients
 
 The TLS stream is TLS 1.3 only, with one P-256 ECDSA leaf certificate
-(`ecdsa_secp256r1_sha256`), X25519 key exchange and TLS_AES_128_GCM_SHA256.
+(`ecdsa_secp256r1_sha256`), X25519 or P-256 (secp256r1) ECDHE key exchange
+(X25519 preferred; P-256 for clients that offer only NIST groups, such as
+Windows Server 2025 and other FIPS-configured systems) and
+TLS_AES_128_GCM_SHA256. There is no HelloRetryRequest: a client must send a
+key share for X25519 or P-256.
 RSA and Ed25519 keys are not supported. Tested clients
 (`tools/test_auth_mysql_tds.py`):
 

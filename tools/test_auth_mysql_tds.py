@@ -299,8 +299,10 @@ def tds_refused(action):
     refused(action, pytds.Error, OSError, message="TDS accepted an invalid login")
 
 
-def strict_socket(port, ca):
+def strict_socket(port, ca, curve=None):
     context = ssl.create_default_context(cafile=str(ca))
+    if curve is not None:
+        context.set_ecdh_curve(curve)  # offer (and share) this group only
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.set_alpn_protocols(["tds/8.0"])
     raw = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -405,6 +407,31 @@ def odbc_contracts(port, certificate, user, password):
     odbc_refused(lambda: pyodbc.connect(base + "Trusted_Connection=yes;" + strict, timeout=8),
                  ("integrated and federated", "SSPI Provider", "Kerberos"))
     clients_used.add(f"Microsoft {ODBC_DRIVER} (pyodbc)")
+
+
+def curve_contracts(ports, ca, user, password):
+    """Key exchange: X25519 is preferred; a client that offers only P-256
+    (Windows Server 2025 Schannel, FIPS-configured stacks) gets P-256 ECDHE;
+    a client with no common group is refused before any password is sent."""
+    import pytds
+
+    def postgres_tls(curve):
+        context = ssl.create_default_context(cafile=str(ca))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.set_ecdh_curve(curve)
+        raw = socket.create_connection(("127.0.0.1", ports["postgres"]), timeout=5)
+        raw.sendall(struct.pack(">II", 8, 80877103))
+        check(raw.recv(1) == b"S", "PostgreSQL refused SSLRequest")
+        return context.wrap_socket(raw, server_hostname="localhost")
+
+    with postgres_tls("prime256v1") as sock:
+        check(sock.version() == "TLSv1.3", "PostgreSQL P-256 handshake")
+    with pytds_connect(ports["mssql"], user, password, sock=strict_socket(ports["mssql"], ca, "prime256v1")) as db, db.cursor() as cursor:
+        cursor.execute("SELECT label FROM tds_auth WHERE id = 1")
+        check(cursor.fetchone() == ("tds",), "TDS 8 strict over P-256 ECDHE")
+    for connect in (lambda: postgres_tls("secp384r1"), lambda: strict_socket(ports["mssql"], ca, "secp384r1")):
+        refused(connect, ssl.SSLError, OSError, message="a handshake without a common group succeeded")
+    clients_used.add("Python ssl limited to P-256")
 
 
 # ---------------------------------------------------------------- roles
@@ -726,6 +753,7 @@ def main():
         with Server(binary, arguments) as server:
             mysql_contracts(server.ports["mysql"], ca, "app", password)
             tds_contracts(server.ports["mssql"], ca, "app", password)
+            curve_contracts(server.ports, ca, "app", password)
             if odbc is not None:
                 odbc_contracts(server.ports["mssql"], certificate, "app", password)
             postgres_contracts(server.ports["postgres"], ca, "app", password)
@@ -746,7 +774,7 @@ def main():
         role_contracts(binary, directory, ca, certificate, key)
         catalog_password_contracts(binary, directory, ca, certificate, key)
     print(json.dumps({"suite": "auth-mysql-tds-live", "pass": True, "assertions": assertions, "clients": sorted(clients_used),
-                      "tls": "TLS 1.3 (P-256 ECDSA)", "password_change_invalidation": "tested",
+                      "tls": "TLS 1.3 (P-256 ECDSA; X25519 or P-256 ECDHE)", "password_change_invalidation": "tested",
                       "microsoft_odbc": ODBC_DRIVER if odbc is not None else "not installed",
                       "microsoft_odbc_tds7_encryption": odbc_tds7 or None}))
 
