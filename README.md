@@ -155,7 +155,7 @@ and [roadmap](ROADMAP.md).
 
 ## Build from source
 
-Use the [Sig 0.6.7 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.7-zig0.17.0.659265f).
+Use the [Sig 0.6.9 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.9-zig0.17.0.cd187cf).
 ZPM, which holds the shared SQL engine, storage and wire codecs, resolves through its
 pinned archive and SHA-256.
 

@@ -15,6 +15,10 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 [compatibility/release-gates.json](compatibility/release-gates.json) before it is
 published as a full release. Landed so far:
 
+- Built with Sig 0.6.9 (hosted SDKs, public runtime and the SB0 native compiler
+  source, cd187cf), up from 0.6.7. The SB0 compiler built from that source still
+  names itself "0.6.3-ramsql-native" (a fixed label in Sig's build script, fixed
+  for the next Sig patch release); its provenance records the real revision.
 - `--database-cluster` accepts `--auth-credentials-file` and
   `--auth-catalog-role` (with `--auth-verifier-file`) and PostgreSQL TLS.
   Each login binds a role of the database it names (roles, SQL-set passwords
