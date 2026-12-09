@@ -91,8 +91,10 @@ The TLS stream is TLS 1.3 only, with one P-256 ECDSA leaf certificate
 (`ecdsa_secp256r1_sha256`), X25519 or P-256 (secp256r1) ECDHE key exchange
 (X25519 preferred; P-256 for clients that offer only NIST groups, such as
 Windows Server 2025 and other FIPS-configured systems) and
-TLS_AES_128_GCM_SHA256. There is no HelloRetryRequest: a client must send a
-key share for X25519 or P-256.
+TLS_AES_128_GCM_SHA256. A client that lists X25519 or P-256 but sends a key
+share only for another group (OpenSSL `-groups P-384:P-256`) gets a
+HelloRetryRequest for X25519, else P-256; a client that lists neither is
+refused before any password is sent.
 RSA and Ed25519 keys are not supported. Tested clients
 (`tools/test_auth_mysql_tds.py`):
 
