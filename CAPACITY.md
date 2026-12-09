@@ -195,7 +195,7 @@ them with `sig build -D<option>=N`. Every value appears in `--capabilities`.
 | --- | --- | --- | --- |
 | `-Dtables` | 8 (hosted 32; 1..255) | Tables, views, materialized views, partitions and every session's temporary relations, together | 54000 (TableCapacity) |
 | `-Dcolumns` | 8 (hosted 9; 1..255) | Stored columns per table, view, CTAS and VALUES row; ORDER BY / GROUP BY keys | 54000 (ColumnCapacity) |
-| `-Dprojection-columns` | 48 | SELECT result columns | 54000 |
+| `-Dprojection-columns` | 48 | SELECT result columns, up to 1664. Result storage is sized at 48 cells a row; a wider row takes more of it | 54000 |
 | `-Dtext-bytes` | 128 (hosted 200; 1..65,535) | Inline threshold: text, varchar, json, jsonb and bytea values up to this size stay in their cell; longer ones go out of line (see Out-of-line values). With `--value-heap-bytes 0`, and for arrays, records, ranges, xml and producers that do not spill yet, it bounds every value | 54000 (TextCapacity) |
 | `-Drelations` | 16 | FROM items per query block | 54001 |
 | `-Dsubqueries` | 256 (1..1,024) | Query blocks a statement binds to: the statement, every WITH query, derived table and subquery take one, a UNION branch two (so about 127 branches). A statement may be written in twice as many blocks (512), because identical uncorrelated subqueries share one. One expression still nests at most `-Dexpr-depth` deep: about 63 operands in one AND, OR or arithmetic chain, 31 nested scalar subqueries | 54001 (the message names the limit) |

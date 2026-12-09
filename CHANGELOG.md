@@ -37,6 +37,16 @@ published as a full release. Landed so far:
   [dbMeter run 48012762482](https://github.com/benor1470/dbMeter/actions/runs/48012762482),
   where engines run earlier left 4.2 GB available and the 3.24 GB plan was
   refused by 41 MB of default headroom.
+- Wider statements, with memory following the statement rather than the
+  build's maximum (ZPM feat/runtime-schemas). GROUP BY, ORDER BY and DISTINCT
+  keys, aggregates and window definitions have their own build options
+  (`-Dlist-keys`, `-Dblock-aggregates`, `-Dwindows`, `-Dwindow-keys`,
+  `-Dwindow-key-pool`, `-Dblock-windows`, `-Dblock-window-keys`) instead of the
+  select-list width. `-Dprojection-columns` accepts up to 1664 (PostgreSQL's
+  target-list limit): result storage is sized at 48 cells a row, and a wider
+  row takes more of it, so result memory per client no longer grows with the
+  option (a 1664-column build keeps 58.8 MB). DDL and DML at 600 columns run in
+  under 2.5 MB of stack.
 - Typed row storage is the default in hosted builds (`--row-storage typed`).
   Each table's rows are packed by its schema and charged to the memory budget
   at `CREATE TABLE`, and returned at `DROP TABLE`; empty table slots cost no row

@@ -97,8 +97,8 @@ fn execute(statement: []const u8) !void {
         try write(result.column_names[i].slice());
     }
     try write("\n");
-    for (result.rows[0..result.row_count]) |*row| {
-        for (row.cells[0..result.column_count], 0..) |*cell, i| {
+    for (0..result.row_count) |row| {
+        for (result.row(row)[0..result.column_count], 0..) |*cell, i| {
             if (i != 0) try write("\t");
             switch (cell.*) {
                 .null_value => try write("NULL"),

@@ -159,6 +159,9 @@ const config: sql.Config = storageConfig(.{
     .expr_nodes = profile.expr_nodes,
     .relations = profile.relations,
     .projection_columns = profile.projection_columns,
+    // Result storage is sized at 48 cells a row; wider rows take more of it
+    // (ZPM sizes result rows by the statement's width).
+    .result_width = @min(48, profile.projection_columns),
     .rows_per_table = profile.rows,
     .name_bytes = 63,
     .text_bytes = profile.text_bytes,
@@ -1187,13 +1190,13 @@ const Client = struct {
             };
         }
         var prepared=true;
-        if (!prepared_primary_key) if(source) |text| self.connection.prepareDetachedRead(context, text, snapshot, session.result.rows.len) catch |err| switch (err) {
+        if (!prepared_primary_key) if(source) |text| self.connection.prepareDetachedRead(context, text, snapshot, session.result.boundRows()) catch |err| switch (err) {
             error.QueryCanceled,error.QueryWorkLimit=>{prepared=false;},
             else=>return false,
         };
         // Responses spanning socket drains need a transaction-owned snapshot.
         // Detached contexts are borrowed only for the current codec call.
-        if (prepared and context.requiresResultStreaming(session.result.rows.len)) return false;
+        if (prepared and context.requiresResultStreaming(session.result.cells.len)) return false;
         // Dynamic named-zone resolution retains the existing serialized cache
         // ownership. Typed temporal values use the immutable session zone.
         if(source!=null and prepared and !prepared_primary_key and context.needsZoneResolver()) return false;
@@ -1549,11 +1552,14 @@ const Client = struct {
 
     fn noteUsage(self: *Client) void {
         self.output_high = @max(self.output_high, self.output_len);
-        const rows = switch (self.session) {
-            .postgres => |*session| session.result.row_count,
-            .mysql => |*session| session.result.row_count,
-            .mssql => |*session| session.result.row_count,
+        // Rows are counted at the default result width: a wide row takes
+        // its cells' worth of default-width rows (ZPM sizes rows by width).
+        const cells = switch (self.session) {
+            .postgres => |*session| session.result.row_count * session.result.row_width,
+            .mysql => |*session| session.result.row_count * session.result.row_width,
+            .mssql => |*session| session.result.row_count * session.result.row_width,
         };
+        const rows = std.math.divCeil(usize, cells, Raw.Result.default_width) catch unreachable;
         self.result_rows_high = @max(self.result_rows_high, rows);
         const values = switch (self.session) {
             .postgres => |*session| session.result.values.used,
@@ -1591,10 +1597,10 @@ const Client = struct {
             self.output_high = 0;
         }
         if (result_over) {
-            const keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
+            const keep = client_result_charge_rows * Raw.Result.default_row_bytes;
             if (self.result_region.memory.bytes.len > keep) {
                 self.result_region.memory.discard(keep, self.result_region.memory.bytes.len - keep) catch {};
-                noteReleased(self.result_rows_high * @sizeOf(Raw.Result.ResultRow) -| keep + self.result_values_high);
+                noteReleased(self.result_rows_high * Raw.Result.default_row_bytes -| keep + self.result_values_high);
             }
             self.result_rows_high = 0;
             self.result_values_high = 0;
@@ -1604,8 +1610,8 @@ const Client = struct {
 
     /// Bytes of result and response pages resident beyond their charges.
     fn residentSurplus(self: *const Client) u64 {
-        const result_keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
-        const rows = self.result_rows_high * @sizeOf(Raw.Result.ResultRow) + self.result_values_high;
+        const result_keep = client_result_charge_rows * Raw.Result.default_row_bytes;
+        const rows = self.result_rows_high * Raw.Result.default_row_bytes + self.result_values_high;
         return (rows -| result_keep) + (self.output_high -| client_output_charge);
     }
 };

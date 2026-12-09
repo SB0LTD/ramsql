@@ -13,7 +13,7 @@ fn measure(comptime name: []const u8, query: []const u8, count: usize) !void {
     for (0..count) |_| {
         try db.execute(query, &result);
         checksum +%= result.row_count + result.affected_rows;
-        if (result.row_count != 0) checksum +%= @as(u64, @intCast(result.rows[0].cells[0].integer));
+        if (result.row_count != 0) checksum +%= @as(u64, @intCast(result.row(0)[0].integer));
     }
     const elapsed: u64 = @intCast(sig.os.clockMonotonicNs() - start);
     if (elapsed == 0 or checksum == 0) return error.InvalidMeasurement;

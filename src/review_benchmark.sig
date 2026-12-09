@@ -26,7 +26,7 @@ fn answer(source: []const u8) !u64 {
         return 1;
     }
     var digest: u64 = result.row_count;
-    for (result.rows[0..result.row_count]) |*row| for (row.cells[0..result.column_count]) |*value| {
+    for (0..result.row_count) |row| for (result.row(row)[0..result.column_count]) |*value| {
         if (value.* != .integer) return error.WrongResultType;
         digest = cell(digest, @bitCast(value.integer));
     };

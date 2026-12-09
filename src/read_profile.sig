@@ -14,9 +14,9 @@ var result:DB.Result=.{};
 const count=10000;
 const query="SELECT id,value FROM lookup WHERE id=511";
 fn checked() !void {
-    if(result.row_count!=1 or result.column_count!=2 or result.rows[0].cells[0]!=.integer or
-        result.rows[0].cells[0].integer!=511 or result.rows[0].cells[1]!=.integer or
-        result.rows[0].cells[1].integer!=1533) return error.IncorrectRead;
+    if(result.row_count!=1 or result.column_count!=2 or result.row(0)[0]!=.integer or
+        result.row(0)[0].integer!=511 or result.row(0)[1]!=.integer or
+        result.row(0)[1].integer!=1533) return error.IncorrectRead;
 }
 pub fn main() !void {
     var storage=try pages.reserve(try DB.backingBytes(8192,16384,16384));defer storage.close();
