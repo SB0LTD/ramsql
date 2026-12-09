@@ -35,6 +35,31 @@ fn report(name: []const u8) void {
     io.File.stderr().writeStreamingAll(.{}, "\n") catch {};
 }
 
+/// A byte count with an optional unit, as PostgreSQL's memory settings
+/// read them: kB, MB, GB, TB (or KiB, MiB, GiB, TiB, K, M, G, T) are powers
+/// of 1024, case-insensitive, with no space before the unit ("4GiB", "512MB").
+fn byteSize(comptime T: type, value: []const u8) !T {
+    var digits: usize = 0;
+    while (digits < value.len and value[digits] >= '0' and value[digits] <= '9') digits += 1;
+    if (digits == 0) return error.InvalidCharacter;
+    const amount = try fmt.parseInt(T, value[0..digits], 10);
+    const unit = value[digits..];
+    const shift: u6 = if (unit.len == 0 or eqlUnit(unit, "b")) 0 else if (eqlUnit(unit, "k") or eqlUnit(unit, "kb") or eqlUnit(unit, "kib")) 10
+        else if (eqlUnit(unit, "m") or eqlUnit(unit, "mb") or eqlUnit(unit, "mib")) 20
+        else if (eqlUnit(unit, "g") or eqlUnit(unit, "gb") or eqlUnit(unit, "gib")) 30
+        else if (eqlUnit(unit, "t") or eqlUnit(unit, "tb") or eqlUnit(unit, "tib")) 40
+        else return error.InvalidCharacter;
+    const scaled = @shlWithOverflow(@as(u64, amount), shift);
+    if (scaled[1] != 0 or scaled[0] > std.math.maxInt(T)) return error.Overflow;
+    return @intCast(scaled[0]);
+}
+
+fn eqlUnit(unit: []const u8, comptime lower: []const u8) bool {
+    if (unit.len != lower.len) return false;
+    for (unit, lower) |a, b| if (std.ascii.toLower(a) != b) return false;
+    return true;
+}
+
 fn number(value: anytype) !void {
     var buf: [32]u8 = undefined;
     try write(try fmt.bufPrint(&buf, "{d}", .{value}));
@@ -325,8 +350,8 @@ fn run(init: std.process.Init.Minimal) !u8 {
                         if (options.workers == 0) return error.InvalidServerOptions;
                     }
                 },
-                .memory_budget => {const amount=try fmt.parseInt(u64,value,10);if(amount==0) return error.InvalidServerOptions;options.memory_budget=amount;},
-                .os_headroom => options.os_headroom = try fmt.parseInt(u64,value,10),
+                .memory_budget => {const amount=try byteSize(u64,value);if(amount==0) return error.InvalidServerOptions;options.memory_budget=amount;},
+                .os_headroom => options.os_headroom = try byteSize(u64,value),
                 .storage_rows => {
                     options.storage_rows = try fmt.parseInt(usize, value, 10);
                     explicit.rows = true;
@@ -346,14 +371,14 @@ fn run(init: std.process.Init.Minimal) !u8 {
                     explicit.work_rows = true;
                 },
                 .tx_writes => options.tx_writes = try fmt.parseInt(usize, value, 10),
-                .transaction_bytes => options.transaction_bytes = try fmt.parseInt(usize, value, 10),
-                .value_heap_bytes => options.value_heap_bytes = try fmt.parseInt(usize, value, 10),
-                .value_scratch_bytes => options.value_scratch_bytes = try fmt.parseInt(usize, value, 10),
-                .max_value_bytes => options.max_value_bytes = try fmt.parseInt(usize, value, 10),
+                .transaction_bytes => options.transaction_bytes = try byteSize(usize, value),
+                .value_heap_bytes => options.value_heap_bytes = try byteSize(usize, value),
+                .value_scratch_bytes => options.value_scratch_bytes = try byteSize(usize, value),
+                .max_value_bytes => options.max_value_bytes = try byteSize(usize, value),
                 .bulk_write_sets => options.bulk_write_sets = try fmt.parseInt(usize, value, 10),
                 .cursor_rows => options.cursor_rows = try fmt.parseInt(usize, value, 10),
                 .result_rows => options.result_rows = try fmt.parseInt(usize, value, 10),
-                .read_cache_bytes => options.read_cache_bytes = try fmt.parseInt(usize, value, 10),
+                .read_cache_bytes => options.read_cache_bytes = try byteSize(usize, value),
                 .max_query_work => options.max_query_work = try fmt.parseInt(u64, value, 10),
                 .max_prepared_transactions => options.max_prepared_transactions = try fmt.parseInt(usize, value, 10),
                 .idle_ms => options.idle_ms = try fmt.parseInt(u32, value, 10),
@@ -401,7 +426,7 @@ fn run(init: std.process.Init.Minimal) !u8 {
         return 0;
     }
     switch (mode) {
-        .help => try write("ramsql beta (controlled testing; not production)\nUsage: ramsql [--serve|--demo|--stdin|--version|--capabilities|--machine-capacity|--help]\nServer: --protocol postgres|mysql|mssql --port N --mysql-port N --mssql-port N\n        --postgres-compat 16|18 (tooling profile; default 18)\n        --max-clients N --workers auto|N (automatic PostgreSQL read workers by default) --idle-ms N --max-query-work N (0: unlimited); default loopback PostgreSQL:5432\n        --reactor-spin-us N (spin-before-sleep bound after socket traffic, default 200, 0: always sleep)\n        --reactor-stats (one JSON line of socket/request counters per reactor when it becomes idle)\n        --no-huge-pages (Linux: keep the store on 4 KiB pages instead of transparent huge pages)\nMachine: --machine-capacity (JSON native resources and byte plan; opens no database/listeners)\n         --capacity auto (size rows, work rows, clients, workers and the value heap from this machine; explicit options win)\n         --memory-budget BYTES --os-headroom BYTES (also apply to server region admission)\nRead cache: --read-cache-bytes BYTES (opt-in for parallel PostgreSQL autocommit read results)\nInspect: --capabilities (JSON; accepts runtime capacity options; opens no files/listeners)\nCapacity: --rows N --versions N --work-rows N --result-rows N (--work-rows defaults to the largest table's rows)\n          --tx-writes N --bulk-write-sets N --transaction-bytes BYTES (largest transaction; defaults follow --versions)\n          --cursor-rows N (shared cursor rows; defaults to 2 x --result-rows)\n          --fact-summaries N (exact fact-table summaries built on first use; default and ceiling = -Dfact-summaries)\n          --value-heap-bytes BYTES --value-scratch-bytes BYTES --max-value-bytes BYTES (values longer than -Dtext-bytes; a 0 heap keeps them at -Dtext-bytes)\n          --large-object-pages N (opt-in sparse PostgreSQL page capacity)\n          --table-rows n,n,... --table-versions n,n,... (one budget per table slot)\n          --row-storage typed|dense (typed: rows sized by each table's schema, charged at CREATE TABLE; default where available)\n          --table-integral-words n,n,... (experimental build, 0 selects dense storage)\n          --mixed-version-banks (typed rows with mixed scalars, text and binary values)\n          --typed-bank-memory-profile [--query-refs N] (typed slots omit optional scan/hash regions)\n          --packed-hash-load-75 (opt-in for typed-bank row and key hashes)\nPrepared transactions: --max-prepared-transactions N (PostgreSQL durable mode; default 0)\nStorage: --data WAL_PATH (default ramsql.wal; must exist) | --memory\n         --create-data (first start: create a missing WAL; without it a missing WAL fails startup)\n         --database-cluster (durable PostgreSQL, one reactor, four databases)\nBackup: --data EXISTING_WAL --backup-to NEW_PATH (offline)\nCheckpoint: --data EXISTING_WAL --bootstrap-checkpoint --checkpoint-stem STEM --checkpoint-id HEX32\n            --checkpoint-stem STEM --checkpoint-id HEX32 [--checkpoint-every COMMITS]\nAuth: --auth-user USER --auth-verifier-file PATH (PostgreSQL SCRAM verifier)\n      --auth-catalog-role binds USER to an eligible role in an existing durable database\n      --auth-credentials-file PATH authenticates multiple catalog roles in an existing durable database\nTLS: --tls-cert-der PATH --tls-key-raw PATH (authenticated PostgreSQL, MySQL and TDS logins; auto uses one worker)\nTime zones: --timezone-dir ZONEINFO_DIR (default /usr/share/zoneinfo on Linux/macOS)\n      --insecure-local explicitly enables unauthenticated loopback testing\n--stdin: one SQL statement per line. --demo: run the example and exit.\n"),
+        .help => try write("ramsql beta (controlled testing; not production)\nUsage: ramsql [--serve|--demo|--stdin|--version|--capabilities|--machine-capacity|--help]\nServer: --protocol postgres|mysql|mssql --port N --mysql-port N --mssql-port N\n        --postgres-compat 16|18 (tooling profile; default 18)\n        --max-clients N --workers auto|N (automatic PostgreSQL read workers by default) --idle-ms N --max-query-work N (0: unlimited); default loopback PostgreSQL:5432\n        --reactor-spin-us N (spin-before-sleep bound after socket traffic, default 200, 0: always sleep)\n        --reactor-stats (one JSON line of socket/request counters per reactor when it becomes idle)\n        --no-huge-pages (Linux: keep the store on 4 KiB pages instead of transparent huge pages)\nMachine: --machine-capacity (JSON native resources and byte plan; opens no database/listeners)\n         --capacity auto (size rows, work rows, clients, workers and the value heap from this machine; explicit options win)\n         --memory-budget SIZE --os-headroom SIZE (bytes, or with kB/MB/GB/TB = 1024-based units, e.g. 4GiB; also apply to server region admission)\nRead cache: --read-cache-bytes BYTES (opt-in for parallel PostgreSQL autocommit read results)\nInspect: --capabilities (JSON; accepts runtime capacity options; opens no files/listeners)\nCapacity: --rows N --versions N --work-rows N --result-rows N (--work-rows defaults to the largest table's rows)\n          --tx-writes N --bulk-write-sets N --transaction-bytes BYTES (largest transaction; defaults follow --versions)\n          --cursor-rows N (shared cursor rows; defaults to 2 x --result-rows)\n          --fact-summaries N (exact fact-table summaries built on first use; default and ceiling = -Dfact-summaries)\n          --value-heap-bytes BYTES --value-scratch-bytes BYTES --max-value-bytes BYTES (values longer than -Dtext-bytes; a 0 heap keeps them at -Dtext-bytes)\n          --large-object-pages N (opt-in sparse PostgreSQL page capacity)\n          --table-rows n,n,... --table-versions n,n,... (one budget per table slot)\n          --row-storage typed|dense (typed: rows sized by each table's schema, charged at CREATE TABLE; default where available)\n          --table-integral-words n,n,... (experimental build, 0 selects dense storage)\n          --mixed-version-banks (typed rows with mixed scalars, text and binary values)\n          --typed-bank-memory-profile [--query-refs N] (typed slots omit optional scan/hash regions)\n          --packed-hash-load-75 (opt-in for typed-bank row and key hashes)\nPrepared transactions: --max-prepared-transactions N (PostgreSQL durable mode; default 0)\nStorage: --data WAL_PATH (default ramsql.wal; must exist) | --memory\n         --create-data (first start: create a missing WAL; without it a missing WAL fails startup)\n         --database-cluster (durable PostgreSQL, one reactor, four databases)\nBackup: --data EXISTING_WAL --backup-to NEW_PATH (offline)\nCheckpoint: --data EXISTING_WAL --bootstrap-checkpoint --checkpoint-stem STEM --checkpoint-id HEX32\n            --checkpoint-stem STEM --checkpoint-id HEX32 [--checkpoint-every COMMITS]\nAuth: --auth-user USER --auth-verifier-file PATH (PostgreSQL SCRAM verifier)\n      --auth-catalog-role binds USER to an eligible role in an existing durable database\n      --auth-credentials-file PATH authenticates multiple catalog roles in an existing durable database\nTLS: --tls-cert-der PATH --tls-key-raw PATH (authenticated PostgreSQL, MySQL and TDS logins; auto uses one worker)\nTime zones: --timezone-dir ZONEINFO_DIR (default /usr/share/zoneinfo on Linux/macOS)\n      --insecure-local explicitly enables unauthenticated loopback testing\n--stdin: one SQL statement per line. --demo: run the example and exit.\n"),
         .version => try write("ramsql " ++ ram.version ++ "\n"),
         .capabilities => try server.describe(options),
         .machine_capacity => try server.describeMachine(options),

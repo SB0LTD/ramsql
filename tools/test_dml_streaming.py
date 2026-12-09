@@ -33,10 +33,12 @@ def expect(ids, text, group):
     return (len(ids), sum(ids), sum(group(i) for i in ids), sum(len(text(i)) for i in ids))
 
 
-def run(binary, count, work_rows):
+def run(binary, count, work_rows, memory_budget=None):
     rows = 4 * count + 64
     options = ("--rows", str(rows), "--versions", str(2 * rows), "--tx-writes", str(2 * rows),
                "--work-rows", str(work_rows), "--result-rows", str(work_rows), "--workers", "1")
+    if memory_budget:
+        options += ("--memory-budget", memory_budget)
     cases = []
     with running_ramsql(binary, extra_arguments=options) as endpoint:
         with psycopg.connect(**{**endpoint, "autocommit": True}, prepare_threshold=None) as db:
@@ -137,6 +139,9 @@ def run(binary, count, work_rows):
                 assert db.execute("SELECT count(*) FROM chk").fetchone()[0] == n
             assert fingerprint(db, "chk")[0] == 0
 
+            # Typed tables are charged to the memory budget at CREATE TABLE: return
+            # the finished ones so the probe needs no more memory than its peak.
+            db.execute("DROP TABLE joined, u, u2, tr, chk, ctas, ctas2, q, q2, ordered, counter")
             db.execute("CREATE TABLE copied (id int PRIMARY KEY, v text, g int)")
             start = time.monotonic()
             with db.cursor().copy("COPY copied FROM STDIN") as copy:
@@ -162,6 +167,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=50000)
     parser.add_argument("--work-rows", type=int, default=1024)
+    parser.add_argument("--memory-budget", help="server --memory-budget (default: the machine's available memory)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -172,7 +178,7 @@ def main():
     with binary.open("rb") as source:
         report["binary_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
     try:
-        report.update(run(binary, args.rows, args.work_rows))
+        report.update(run(binary, args.rows, args.work_rows, args.memory_budget))
         report["passed"] = True
     finally:
         if args.report is not None:
