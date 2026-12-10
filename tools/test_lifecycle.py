@@ -250,7 +250,9 @@ def graceful(binary, workdir, mode, extra):
             os.kill(reopened.process.pid, signal.CTRL_BREAK_EVENT)
             os.kill(reopened.process.pid, signal.CTRL_BREAK_EVENT)
         else:
-            os.kill(reopened.process.pid, signal.SIGINT)
+            # Two different signals: a second pending SIGINT would merge
+            # with the first (POSIX does not queue standard signals).
+            os.kill(reopened.process.pid, signal.SIGTERM)
             os.kill(reopened.process.pid, signal.SIGINT)
         status = reopened.wait()
         check(status == 1, f"immediate exit status {status}: {reopened.stderr!r}")
