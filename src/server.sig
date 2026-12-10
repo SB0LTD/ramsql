@@ -1922,18 +1922,21 @@ var memory_refresh_at:i64=0;
 /// Cells of one --cursor-rows row: the shared cursor pool holds
 /// --cursor-rows x this many cells (48, the pre-1600-column result width).
 pub const cursor_row_cells: usize = @min(48, config.columns);
-/// Reactor stack (main.sig hands it to ZPM worker_thread): twice ZPM's
-/// default (8 MiB optimized, 32 MiB Debug). ZPM keeps statement lists, plan
-/// columns and executor scratch in its pools and workspace, so frames no
-/// longer grow with -Dprojection-columns: ZPM's contract-sql-wide-select and
-/// contract-sql-wide-ddl hold every statement under 8 MiB at 1664 output and
-/// 1600 stored columns (deepest 2.5 MiB ReleaseSafe, 5.7 MiB Debug). Frames
-/// still hold stored rows, so long text cells scale it by the stored row's
-/// bytes over 48 cells of 128 text bytes. A reservation, committed as touched.
-pub const worker_stack_bytes: usize = threads.default_stack_bytes * @max(
-    2,
-    (config.columns * (config.text_bytes + 16) + 6911) / 6912,
-);
+/// Reactor stack (main.sig hands it to ZPM worker_thread), measured with
+/// ZPM 0.5.0 at -Dcolumns=1600 and 128 text bytes (Linux ReleaseSafe, the
+/// resident part of the reactor stack): a plain statement 2.7 MiB, a wide
+/// trigger 4.3 MiB, one PL/pgSQL call 3.7 MiB, and recursion stopped by
+/// routine_depth (16) at 10.7 MiB (PL/pgSQL), 12.8 MiB (triggers) and
+/// 17.7 MiB (a trigger calling a function that fires it). ZPM keeps
+/// statement, DDL and row-shape scratch off the stack; each nesting level
+/// still holds a few stored rows (about 4 rows a trigger-plus-function
+/// level). So: twice ZPM's default (8 MiB optimized, 32 MiB Debug; it also
+/// covers the 3.9 MiB parallel-lane task) plus 5 stored rows per routine
+/// level, 25.6 MiB at the defaults (was 136 MiB). Deeper than that, ZPM's
+/// stack guard ends the statement with 54001. A reservation, committed as
+/// touched, and charged to the memory budget per reactor.
+pub const worker_stack_bytes: usize = threads.default_stack_bytes * 2 +
+    config.routine_depth * 5 * config.columns * (config.text_bytes + 16);
 // Each reactor: its native stack (ZPM worker_thread.stack_bytes, 16 MiB in
 // Debug and 4 MiB optimized) plus the 1 MiB margin the former fixed 5 MiB
 // grant carried above the 4 MiB stack.
