@@ -1,5 +1,9 @@
 # dbMeter requirement qualification
 
+> **0.5.0 status.** The `matched_performance` gate is still unproven and is
+> deferred to 0.5.1. No result below was measured on the 0.5.0 binary; each
+> qualifies only the image and Sig version it names.
+
 ## Shipped consolidation
 
 ZPM #391 and RamSQL #137 are merged to main. Complete ZPM platform/native CI

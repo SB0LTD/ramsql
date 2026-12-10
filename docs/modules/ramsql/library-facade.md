@@ -23,7 +23,7 @@ requires this facade to stay thin: SQL behavior belongs in ZPM.
 
 | Symbol | Kind | Contract (one line) |
 | --- | --- | --- |
-| `version` (4) | const | `"0.3.0-beta.2"`; must equal `build.sig.zon` `.version` (checked by `tools/release_matrix.py:60-65`) |
+| `version` (4) | const | `"0.5.0"` since the 0.5.0 release (`"0.3.0-beta.2"` at the audited revision); must equal `build.sig.zon` and `zpm.pkg.zon` `.version` (checked by `tools/release_matrix.py` `source_version`) |
 | `Config` (5) | type | alias of ZPM `sql.Config` |
 | `Error` (6) | type | alias of ZPM `sql.Error` |
 | `Database` (7) | fn → type | alias of ZPM `sql.Database(config)`; storage is inline unless `external_*` is set |

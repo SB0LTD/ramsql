@@ -6,7 +6,9 @@ the same engine. This page explains how the pieces fit together. Per-module
 detail lives in [`docs/modules/`](../modules/README.md).
 
 Baseline: RAMSQL `origin/main` 6d677ee (PR #35), pinning ZPM `2f060c2`, built
-with Sig 0.6.6 (`sig-0.6.6-zig0.17.0.a31d24c`).
+with Sig 0.6.6 (`sig-0.6.6-zig0.17.0.a31d24c`). The 0.5.0 release is built
+with Sig 0.6.11 (`sig-0.6.11-zig0.17.0.277105d`), and its SB0X image is the
+full server rather than the memory-channel app described below.
 
 ## 1. Layers
 

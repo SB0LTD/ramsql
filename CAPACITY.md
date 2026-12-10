@@ -319,6 +319,17 @@ that many distinct rows change while the snapshot is open.
 | `-Dfact-summaries` | 32 | Exact fact-table summaries and key dictionaries that readers build on first use and keep until the table changes. This is the compiled ceiling; `--fact-summaries N` lowers it at startup. Slots live in runtime memory, not in the executable: the server reserves about 44 MiB of address space per slot at startup and charges the memory budget only when a summary is built. A summary the budget cannot cover is skipped and that query scans instead. 0 compiles the feature out. |
 | `-Dcompact-integral-scans` | true | Committed integer projection for narrow scans (any column count) |
 
+### SB0X (Galaxy app) profile
+
+The SB0X image is the full server with a smaller profile, sized for a Galaxy
+app's heap (`tools/build_sb0.py`, `SB0_PROFILE` and `SB0_CAPACITY_ARGS`):
+`-Dtables=256`, `-Drow-locks=4096`, 1,600 columns per table, and
+`--rows 1024 --work-rows 256 --result-rows 64 --cursor-rows 256
+--table-memory 8MiB --value-heap-bytes 4MiB --value-scratch-bytes 2MiB
+--max-value-bytes 256KiB --fact-summaries 0 --max-clients 6 --workers 1`.
+Startup regions come to about 56 MiB, leaving room for about five clients at
+once. See [Native SB0](docs/GUIDE.md#native-sb0).
+
 ## Fixed limits
 
 These are compiled constants with no option:

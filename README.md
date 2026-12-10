@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SB0LTD/ramsql/releases"><img alt="Release 0.4.9 prerelease" src="https://img.shields.io/badge/release-0.4.9%20prerelease-7b5cff?style=flat-square"></a>
-  <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof: 4.18x IRDB" src="https://img.shields.io/badge/cache--proof-4.18%C3%97%20IRDB-3dffa8?style=flat-square"></a>
+  <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0"><img alt="Release 0.5.0" src="https://img.shields.io/badge/release-0.5.0-7b5cff?style=flat-square"></a>
+  <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof, measured on 0.4.9: 4.18x IRDB" src="https://img.shields.io/badge/cache--proof%20(0.4.9)-4.18%C3%97%20IRDB-3dffa8?style=flat-square"></a>
   <img alt="Heap allocators: 0" src="https://img.shields.io/badge/heap%20allocators-0-38e8ff?style=flat-square">
   <img alt="Written in Sig" src="https://img.shields.io/badge/written%20in-Sig-ff4ecd?style=flat-square">
   <a href="LICENSE"><img alt="License: source-available" src="https://img.shields.io/badge/license-source--available-8b93a7?style=flat-square"></a>
@@ -28,7 +28,9 @@ memory you grant it. Clients connect over the PostgreSQL wire protocol.
 
 Every number below comes from public CI in [dbMeter](https://github.com/benor1470/dbMeter),
 the reviewers' own benchmark harness. Each engine runs on the same GitHub Actions runner,
-every answer is checked, and one wrong answer voids the run.
+every answer is checked, and one wrong answer voids the run. Each table names the
+binary it measured: these runs used the 0.4.9 and 0.4.8 releases. 0.5.0 has not
+been measured in dbMeter yet, so none of these numbers is a 0.5.0 result.
 
 **Cache-proof BI suite: RamSQL 0.4.9** ([CI run](https://github.com/benor1470/dbMeter/actions/runs/47993573496) ·
 [full results](https://ramsql.com/benchmarks)). Fourteen BI query templates are drawn
@@ -109,7 +111,10 @@ See [CAPACITY.md](CAPACITY.md) for every limit and option.
 
 ## Quick start
 
-Download your platform's archive from [Releases](https://github.com/SB0LTD/ramsql/releases),
+Download your platform's archive from the
+[0.5.0 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0)
+(`ramsql-0.5.0-x86_64-linux.tar.gz`, `-aarch64-linux.tar.gz`, `-x86_64-macos.tar.gz`,
+`-aarch64-macos.tar.gz`, `-x86_64-windows.zip` or `-aarch64-windows.zip`),
 check it against `SHA256SUMS.txt` and extract it. The server needs no runtime: no
 Python, .NET or libc on Windows and Linux. On Windows use `.\ramsql.exe`.
 
@@ -133,19 +138,25 @@ Production-style startup requires SCRAM credentials and a durable write-ahead lo
 Listeners bind 127.0.0.1 unless `--listen-addresses` (a literal IPv4/IPv6 list,
 `localhost` or `*`) opens them to the network; non-loopback listeners refuse
 `--insecure-local` ([network listeners](OPERATIONS.md#network-listeners)).
-The [user guide](docs/GUIDE.md#authenticated-persistent-beta) covers credentials, TLS,
+The [user guide](docs/GUIDE.md#authenticated-persistent-server) covers credentials, TLS,
 roles, clusters, checkpoints and backups.
 
 ## What works today
 
-RamSQL prereleases are for controlled testing, benchmarking and review.
+RamSQL 0.5.0 is a full release, built with Sig 0.6.11. Its
+[release gates](compatibility/release-gates.json) for durability, authentication,
+transport security, capacity and concurrency, backup and restore, operations and
+storage power failure passed. Two gates are open and move to 0.5.1: PostgreSQL
+compatibility is partial (RamSQL is not a complete PostgreSQL drop-in), and a
+matched performance advantage is unproven.
 PostgreSQL is the reference protocol and semantics.
 
 | Interface | Tested with | Scope |
 | --- | --- | --- |
-| PostgreSQL v3 (default) | psycopg 3, libpq, JDBC | SCRAM, TLS 1.3 preview, simple/extended queries, prepared statements, portals, COPY subset, cancellation |
+| PostgreSQL v3 (default) | psycopg 3, libpq, JDBC | SCRAM, TLS 1.3, simple/extended queries, prepared statements, portals, COPY subset, cancellation |
 | MySQL protocol 10 | PyMySQL, mysql-connector | Local trust or caching_sha2_password over TLS 1.3, text queries, experimental |
 | SQL Server TDS 7.2–7.4 | python-tds | Local trust or encrypted SQL logins (TDS 7 or TDS 8 strict), SQL batches, bounded RPC, experimental |
+| SB0X app on Galaxy | psycopg | The full server (TCP, SCRAM, optional TLS, durable WAL, `CHECKPOINT`, backup) in a smaller memory profile; see [native SB0](docs/GUIDE.md#native-sb0) |
 | Embedded Sig | `Database(Config)` | Caller-owned storage and results |
 
 The SQL subset covers typed CRUD with RETURNING, primary keys, defaults and generated

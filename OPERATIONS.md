@@ -1,12 +1,14 @@
-# Beta operations
+# Operations
 
-This beta supports evaluation with synchronous WAL. Listeners bind 127.0.0.1
+RamSQL 0.5.0 runs with a synchronous WAL; its durability, backup/restore,
+operations and storage power-failure
+[release gates](compatibility/release-gates.json) passed. Listeners bind 127.0.0.1
 unless `--listen-addresses` says otherwise (see
 [Network listeners](#network-listeners)).
 Linux and Windows builds with native workers can run concurrent PostgreSQL
 read sessions. Writes share one exclusive SQL lane. The default is one
-database with READ COMMITTED transaction isolation. Production qualification
-is still open.
+database with READ COMMITTED transaction isolation. PostgreSQL compatibility is
+still partial: qualify your own schema, drivers and workload before relying on it.
 
 ### Concurrency and durability with several workers
 
@@ -378,7 +380,7 @@ inherits directory ACLs: restrict them yourself. For automation only, explicit
 or source control. The helper accepts printable ASCII passwords; externally
 provision PostgreSQL SCRAM verifiers for other encodings. With an existing WAL,
 use `--auth-catalog-role` for one configured identity or `--auth-credentials-file`
-with the [credential list setup](docs/GUIDE.md#authenticated-persistent-beta) for
+with the [credential list setup](docs/GUIDE.md#authenticated-persistent-server) for
 multiple identities. Create their SQL roles and privileges before startup.
 Every configured role must resolve to an eligible login before the listener opens.
 The listener accepts up to 512 credential records, subject to the available
@@ -867,7 +869,7 @@ fixture with the published 0.4.9 archive for the host platform first.
 
 Current commits use typed kind-3 records inside version-1 framing. Frozen legacy
 kind-1/2 SQL logs have restricted recovery support; old binaries cannot read
-kind 3. The beta does not introduce another WAL format, but a comprehensive
+kind 3. 0.5.0 does not introduce another WAL format, but a comprehensive
 cross-version migration/downgrade matrix is still absent. Preserve the old
 binary/WAL and test an unchanged copied WAL with this version before upgrading.
 Never downgrade the only copy of data or assume a successful open proves every
@@ -889,7 +891,7 @@ change record into that buffer and refuses to start otherwise.
   COMMIT may still have reached storage; reconcile outcomes before retrying.
 - Row/result/value/workspace/write-set/version/lock exhaustion are independent.
   Preserve the exact SQLSTATE and `--capabilities` output when reporting a failure.
-- There is no metrics endpoint or configurable listen address. Collect stderr
+- There is no metrics endpoint. Collect stderr
   (structured events, see [Logging and statistics](#logging-and-statistics))
   with your supervisor, query `ramsql_stat_server` / `ramsql_stat_memory` or
   use `--stats-interval`, and monitor host memory/disk externally.
