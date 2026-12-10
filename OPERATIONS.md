@@ -686,7 +686,15 @@ complete committed frames. A complete frame with damaged checksums, headers or
 payload fails startup and backup with `CorruptLogHeader` or `CorruptLogRecord`,
 including the final frame; the WAL remains unchanged. A final frame may have
 been acknowledged before later corruption, so its position does not authorize
-discarding it. Unproven zero-filled tails also fail closed. ZPM's separate
+discarding it. One exception: a power cut can persist the WAL's new length
+before the appended bytes (ext4 does), so the cut append reads as zeros from
+where the last synced append ended, or from a disk sector boundary inside it,
+to the end of the file. When those zeros cover bytes a written frame must
+hold (its magic or sequence, or its `CMIT` commit marker), the append was
+never synced and never acknowledged: recovery trims it and opens. The same
+bytes would also result if the disk later zeroed an acknowledged final
+frame; that commit is then lost, as in PostgreSQL, which treats zeros as the
+end of its WAL. Any other damage still fails closed. ZPM's separate
 corrupt-tail salvage policy is not selected by the server.
 A running server can be backed up only in checkpoint mode (see
 [online backup](#online-backup-and-checkpoint) below). There is no
