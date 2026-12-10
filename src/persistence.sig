@@ -425,7 +425,9 @@ fn copyGeneration(source: CheckpointLayout, target: CheckpointLayout, selection:
 /// A record appended but not yet flushed by the source may be included:
 /// crash recovery of the source replays every intact record it finds the
 /// same way. Each target pathname is created exclusively; on failure only
-/// files this call created are removed.
+/// files this call created are removed, unless the manifest was already
+/// renamed into place (its directory sync failed): the copy is complete
+/// then, so its files stay and the target opens.
 pub fn copyCheckpoint(source_stem: []const u8, target_stem: []const u8, identity: manifest.DatabaseIdentity, scratch: []u8) !BackupPoint {
     if (scratch.len < manifest.record_size) return error.InvalidWorkspace;
     const source = try CheckpointLayout.init(source_stem);
@@ -455,10 +457,12 @@ pub fn copyCheckpoint(source_stem: []const u8, target_stem: []const u8, identity
     var wal_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
     const image_path = try target.generationPath(&image_buffer, point.generation, .image);
     const wal_path = try target.generationPath(&wal_buffer, point.generation, .wal);
-    errdefer disk.remove(image_path) catch {};
-    errdefer disk.remove(wal_path) catch {};
+    // Set once the manifest may name these files: from then on they stay.
+    var published = false;
+    errdefer if (!published) disk.remove(image_path) catch {};
+    errdefer if (!published) disk.remove(wal_path) catch {};
     var lock = try disk.File.createExclusive(lock_path);
-    errdefer disk.remove(lock_path) catch {};
+    errdefer if (!published) disk.remove(lock_path) catch {};
     defer lock.close();
     try lock.sync();
     const pending = try temporaryManifestPath(target, point.generation, &pending_buffer);
@@ -467,7 +471,13 @@ pub fn copyCheckpoint(source_stem: []const u8, target_stem: []const u8, identity
     defer file.close();
     try selection.write(&file);
     file.close();
-    try disk.publishNew(pending, target_manifest);
+    disk.publishNew(pending, target_manifest) catch |err| {
+        // The rename can land before the directory sync that follows it
+        // fails. A manifest in place names a complete copy: keep its
+        // files so the target opens, and still report the failure.
+        published = pathOccupied(target_manifest) catch true;
+        return err;
+    };
     return point;
 }
 
