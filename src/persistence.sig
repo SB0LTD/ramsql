@@ -726,10 +726,22 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
         }
 
         const ImageWriter = snapshot.Writer(disk.File);
+        /// Image bytes go to `staging` (when given) and reach the file in
+        /// flushRotationImage, which the caller runs without the store
+        /// lock: a slow disk (dirty-page throttling) then stalls no writer.
+        /// Only bytes that do not fit are written at once.
         const ImageSink = struct {
-            writer: *ImageWriter,
+            rotation: *Rotation,
             pub fn appendAll(self: @This(), bytes: []const u8) !void {
-                try self.writer.append(bytes);
+                const rotation = self.rotation;
+                const writer = &rotation.writer.?;
+                if (bytes.len > rotation.staging.len - rotation.staged and rotation.staged != 0) {
+                    try writer.append(rotation.staging[0..rotation.staged]);
+                    rotation.staged = 0;
+                }
+                if (bytes.len > rotation.staging.len) return writer.append(bytes);
+                @memcpy(rotation.staging[rotation.staged..][0..bytes.len], bytes);
+                rotation.staged += bytes.len;
             }
         };
 
@@ -752,6 +764,9 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             next_wal: disk.File = .{},
             wal_open: bool = false,
             wal_published: bool = false,
+            /// Image bytes not yet written (ImageSink).
+            staging: []u8 = &.{},
+            staged: usize = 0,
         };
 
         /// Switch an already running checkpoint database to a fresh WAL in
@@ -761,7 +776,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
         pub fn rotateCheckpoint(self: *Self, scratch: []u8, observer: ?CheckpointObserver) !void {
             try self.beginRotation(observer);
             errdefer self.abandonRotation();
-            try self.writeRotationImage(scratch, null);
+            try self.writeRotationImage(scratch, &.{}, null);
             try self.publishRotationImage(observer);
             try self.finishRotation(scratch, std.math.maxInt(u64), observer);
         }
@@ -803,7 +818,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
         /// between rows (Raw.BaseSnapshot.writePinned); a structural
         /// transaction meanwhile ends it with SnapshotInterrupted. Unpins
         /// once the image is read: its versions may then be reclaimed.
-        pub fn writeRotationImage(self: *Self, scratch: []u8, pause: ?Raw.BaseSnapshot.Pause) !void {
+        pub fn writeRotationImage(self: *Self, scratch: []u8, staging: []u8, pause: ?Raw.BaseSnapshot.Pause) !void {
             const rotation = if (self.rotation) |*value| value else return error.InvalidCheckpointStore;
             const layout = self.checkpoint_layout orelse return error.InvalidCheckpointStore;
             const previous = self.checkpoint_selection orelse return error.InvalidCheckpointStore;
@@ -818,9 +833,26 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
                 .database_id = previous.identity.database, .generation = rotation.generation,
                 .wal_sequence = rotation.base_sequence, .sql_csn = self.frozen.csn,
             });
-            try Raw.BaseSnapshot.writePinned(&store.database, &self.frozen, ImageSink{ .writer = &rotation.writer.? }, scratch, pause);
+            rotation.staging = staging;
+            rotation.staged = 0;
+            try Raw.BaseSnapshot.writePinned(&store.database, &self.frozen, ImageSink{ .rotation = rotation }, scratch, pause);
             Raw.BaseSnapshot.unpin(&store.database);
             rotation.pinned = false;
+        }
+
+        /// Image bytes staged but not yet written.
+        pub fn rotationStaged(self: *const Self) usize {
+            const rotation = self.rotation orelse return 0;
+            return rotation.staged;
+        }
+
+        /// Writes the staged image bytes; no lock needed (only this
+        /// rotation's file and staging, owned by the caller's thread).
+        pub fn flushRotationImage(self: *Self) !void {
+            const rotation = if (self.rotation) |*value| value else return;
+            if (rotation.staged == 0) return;
+            try rotation.writer.?.append(rotation.staging[0..rotation.staged]);
+            rotation.staged = 0;
         }
 
         /// Phase 3, no gate needed (only this rotation's files): seal and
@@ -834,6 +866,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             var names: [2][CheckpointLayout.path_capacity]u8 = undefined;
             const image_path = try layout.generationPath(&names[0], rotation.generation, .image);
             const pending_image = std.fmt.bufPrint(&names[1], "{s}.pending", .{image_path}) catch return error.PathTooLong;
+            try self.flushRotationImage();
             const seal = try rotation.writer.?.finish();
             rotation.writer = null;
             rotation.image.close();

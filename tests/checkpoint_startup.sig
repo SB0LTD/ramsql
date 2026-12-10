@@ -34,6 +34,8 @@ var buffers: [2][4096]u8 = undefined;
 /// A rotation's own scratch: the store encodes commits into buffers[1]
 /// while the image is written and the WAL tail copied.
 var rotation_scratch: [4096]u8 = undefined;
+/// Staged image bytes (written by publishRotationImage).
+var rotation_staging: [64 * 1024]u8 = undefined;
 var result: Raw.Result = .{};
 var assertions: usize = 0;
 
@@ -165,7 +167,7 @@ fn crashFixture(action: []const u8, stem: []const u8, phase_name: []const u8) !v
         try durable.beginRotation(&crashBoundary);
         try sql_client.execute("INSERT INTO journal VALUES (3)", &result);
         var between_rows: RowWriter = .{ .client = &sql_client };
-        try durable.writeRotationImage(&rotation_scratch, .{ .context = &between_rows, .run = RowWriter.run });
+        try durable.writeRotationImage(&rotation_scratch, &rotation_staging, .{ .context = &between_rows, .run = RowWriter.run });
         try check(between_rows.done);
         try durable.publishRotationImage(&crashBoundary);
         try check(try durable.catchUpRotation(&rotation_scratch) == 0);

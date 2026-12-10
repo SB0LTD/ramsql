@@ -455,9 +455,14 @@ there) runs on a checkpoint worker thread in phases:
 1. Cut (write gate): commits waiting for group commit are flushed, the MVCC
    snapshot is pinned and the old WAL's end recorded. No row is read.
 2. Image (store lock only; readers keep running): rows visible at the pinned
-   snapshot are written between writers' turns. Whenever a writer waits, the
-   worker lets it in after the current row. Versions the snapshot can see are
-   not reclaimed until the image is read. DDL committed or open meanwhile
+   snapshot are written between writers' turns. When a writer waits and the
+   image has held the store for 0.5 ms, the worker lets it in after the
+   current row, so the image keeps moving under a steady stream of writes.
+   Only the row slots in use at the cut are scanned; a table that moves to a
+   larger block meanwhile (table banks) is read from its new block. Image
+   bytes collect in a 1 MiB staging buffer and are written to the file with
+   the store lock released, so a slow disk does not stall writers. Versions
+   the snapshot can see are not reclaimed until the image is read. DDL committed or open meanwhile
    ends this image ("checkpoint deferred"); the next rotation tries again.
 3. The image and the new WAL's anchor are synced and published under their
    generation names (nothing selects them yet).

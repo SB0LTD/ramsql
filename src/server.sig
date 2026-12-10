@@ -1863,6 +1863,8 @@ const RotationWorker = struct {
     /// The worker's image and record scratch: the store encodes commits
     /// into recovery_buffer meanwhile. Holds any record (transaction_bytes).
     scratch: []u8 = &.{},
+    /// Image bytes waiting for their file write (image_staging_bytes).
+    staging: []u8 = &.{},
 };
 var rotation_worker: RotationWorker = .{};
 /// Writers take store_mutex in every mode while the worker exists (it reads
@@ -1882,9 +1884,10 @@ fn startRotationWorker(transaction_bytes: usize) !void {
         memory_ledger.release(worker.stack.?) catch @panic("lost checkpoint worker grant");
         worker.stack = null;
     }
-    try worker.scratch_region.reserve(&memory_ledger, transaction_bytes);
+    try worker.scratch_region.reserve(&memory_ledger, transaction_bytes + image_staging_bytes);
     errdefer worker.scratch_region.close() catch @panic("lost checkpoint worker scratch");
     worker.scratch = worker.scratch_region.memory.bytes[0..transaction_bytes];
+    worker.staging = worker.scratch_region.memory.bytes[transaction_bytes..][0..image_staging_bytes];
     worker.busy.store(false, .release);
     worker.wanted.store(false, .release);
     worker.stop.store(false, .release);
@@ -1906,6 +1909,7 @@ fn stopRotationWorker() void {
     persistence.abandonRotation();
     store_locking = false;
     worker.scratch = &.{};
+    worker.staging = &.{};
     worker.scratch_region.close() catch @panic("lost checkpoint worker scratch");
     if (worker.stack) |token| memory_ledger.release(token) catch @panic("lost checkpoint worker grant");
     worker.stack = null;
@@ -1925,20 +1929,40 @@ fn rotationWorkerEntry(_: ?*anyopaque) void {
 }
 
 /// The image's pause between rows (store mutex held): when a writer waits
-/// for the store, let it in, then take the store back.
+/// for the store and the image has held it for image_quantum_ns, let the
+/// writers in, then take the store back. The quantum keeps the image
+/// moving under a saturating writer (a writer's stall grows by at most it).
 fn yieldImage(_: ?*anyopaque) bool {
     if (rotation_worker.stop.load(.acquire)) {
         // Ends the image at once (SnapshotInterrupted) on shutdown.
         store.database.catalog_epoch +%= 1;
         return true;
     }
-    if (store_waiters.load(.acquire) == 0) return false;
+    const flush = persistence.rotationStaged() >= image_flush_bytes;
+    const waiting = store_waiters.load(.acquire) != 0 and sig.os.clockMonotonicNs() - image_held_since >= image_quantum_ns;
+    if (!flush and !waiting) return false;
     store_mutex.unlock();
+    // The staged image bytes are copies: writing them needs no store.
+    const flushed = if (flush) persistence.flushRotationImage() else {};
     var spins: usize = 0;
-    while (store_waiters.load(.acquire) != 0 and spins < 1024) : (spins += 1) threads.yieldProcessor();
+    while (waiting and store_waiters.load(.acquire) != 0 and spins < 1024) : (spins += 1) threads.yieldProcessor();
     store_mutex.lock();
+    image_held_since = sig.os.clockMonotonicNs();
+    flushed catch |err| {
+        // Ends the image (SnapshotInterrupted); the rotation is abandoned.
+        image_flush_error = err;
+        store.database.catalog_epoch +%= 1;
+    };
     return true;
 }
+/// Staged image bytes are written at the next pause once this many collect.
+const image_flush_bytes: usize = 256 * 1024;
+/// Image bytes staged before their file write (RotationWorker.staging).
+const image_staging_bytes: usize = 1024 * 1024;
+var image_flush_error: ?anyerror = null;
+/// Store time the image takes before letting waiting writers in.
+const image_quantum_ns: i64 = 500 * std.time.ns_per_us;
+var image_held_since: i64 = 0;
 
 fn abandonBackground(err: anyerror) void {
     lockStore();
@@ -1963,9 +1987,11 @@ fn backgroundRotation(scratch: []u8) void {
     unlockStore();
 
     store_mutex.lock();
-    const written = persistence.writeRotationImage(scratch, .{ .context = null, .run = &yieldImage });
+    image_held_since = sig.os.clockMonotonicNs();
+    image_flush_error = null;
+    const written = persistence.writeRotationImage(scratch, rotation_worker.staging, .{ .context = null, .run = &yieldImage });
     store_mutex.unlock();
-    written catch |err| return abandonBackground(err);
+    written catch |err| return abandonBackground(image_flush_error orelse err);
     persistence.publishRotationImage(null) catch |err| return abandonBackground(err);
     var round: usize = 0;
     while (round < max_catch_up_rounds) : (round += 1) {

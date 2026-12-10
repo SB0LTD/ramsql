@@ -296,6 +296,75 @@ def background_rotations(binary, root):
     assert not missing, sorted(missing)[:20]
 
 
+def banked_growth(binary, root):
+    """Table banks under a worker image (--checkpoint-inline-rows 0): tables
+    that start at --initial-rows 16 move to doubled blocks while the image
+    is written, an unrelated DROP releases its storage during another one,
+    and the reopened database holds exactly what was acknowledged."""
+    original = root / "banked.wal"
+    stem = root / "banked"
+    banks = ("--initial-rows", "16", "--rows", "200000", "--versions", "260000")
+    with DurableServer(binary, original, create=True, storage_options=("--workers", "1", *banks)) as server:
+        execute(server, "CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, pad TEXT)")
+        for start in range(1, 100001, 50000):
+            execute(server, f"INSERT INTO big SELECT i, i % 89, 'pad-' || i FROM generate_series({start}, {start + 49999}) i")
+        execute(server, "CREATE TABLE doomed (id INT PRIMARY KEY, pad TEXT)")
+        execute(server, "INSERT INTO doomed SELECT i, repeat('d', 64) FROM generate_series(1, 20000) i")
+    bootstrap = subprocess.run(
+        [str(binary), "--data", str(original), "--bootstrap-checkpoint",
+         "--checkpoint-stem", str(stem), "--checkpoint-id", IDENTITY, *banks],
+        capture_output=True, text=True, timeout=300,
+    )
+    assert bootstrap.returncode == 0, bootstrap.stderr
+    options = ("--workers", "1", "--checkpoint-inline-rows", "0", *KEEP_ALL, *banks)
+    acknowledged = {}
+    during = 0
+    with CheckpointServer(binary, stem, storage_options=options) as server:
+        pg = server.connect()
+        control = server.connect()
+        try:
+            for round_index, table in enumerate(("grow_a", "grow_b")):
+                pg.ok(f"CREATE TABLE {table} (id INT PRIMARY KEY, v INT NOT NULL)")
+                acknowledged[table] = []
+                before = selector(stem)
+                control.ok("CHECKPOINT")
+                # Rows arrive in growing batches (16 -> 32 -> ... slots)
+                # while the worker writes the 100,000-row image.
+                next_id, batch = 1, 8
+                while selector(stem) == before:
+                    pg.ok(f"INSERT INTO {table} SELECT i, i * 7 FROM generate_series({next_id}, {next_id + batch - 1}) i")
+                    acknowledged[table].extend(range(next_id, next_id + batch))
+                    during += 1
+                    next_id += batch
+                    batch = min(batch * 2, 512)
+                    if round_index == 1 and next_id > 64 and "doomed" not in acknowledged:
+                        # Ends this image (deferred); its storage returns to
+                        # the bank arena while the pinned image may read it.
+                        pg.ok("DROP TABLE doomed")
+                        acknowledged["doomed"] = None
+                        control.ok("CHECKPOINT")
+                    assert next_id < 90_000, "no generation selected"
+                pg.ok(f"UPDATE {table} SET v = v + 1 WHERE id % 3 = 0 AND id <= 3000")
+        finally:
+            pg.close()
+            control.close()
+    # 16 slots doubled at least six times (1,024 rows) during each image.
+    assert during >= 8 and len(acknowledged["grow_a"]) >= 1024 and len(acknowledged["grow_b"]) >= 1024, during
+    with CheckpointServer(binary, stem, storage_options=("--workers", "1", *banks)) as server:
+        pg = server.connect()
+        try:
+            pg.ok("SELECT count(*), sum(id), sum(v), sum(length(pad)) FROM big",
+                  [["100000", str(100000 * 100001 // 2), str(sum(i % 89 for i in range(1, 100001))),
+                    str(sum(len(f"pad-{i}") for i in range(1, 100001)))]])
+            for table in ("grow_a", "grow_b"):
+                ids = acknowledged[table]
+                pg.ok(f"SELECT count(*), sum(id), sum(v) FROM {table}",
+                      [[str(len(ids)), str(sum(ids)), str(sum(i * 7 + (1 if i % 3 == 0 and i <= 3000 else 0) for i in ids))]])
+            assert errors(pg.query("SELECT 1 FROM doomed")), "dropped table came back"
+        finally:
+            pg.close()
+
+
 def boundary_crashes(fixture, root):
     for phase in PHASES:
         stem = root / phase
@@ -348,6 +417,7 @@ def main():
     if options.concurrent:
         concurrent_writers(options.binary.resolve(), output)
         background_rotations(options.binary.resolve(), output)
+        banked_growth(options.binary.resolve(), output)
     if options.fixture:
         boundary_crashes(options.fixture.resolve(), output)
         selector_failure(options.fixture.resolve(), output)
@@ -358,6 +428,7 @@ def main():
                       "publication_boundary_crashes": len(PHASES) if options.fixture else 0,
                       "concurrent_writers": 4 if options.concurrent else 0,
                       "background_rotation_kills": 6 if options.concurrent else 0,
+                      "banked_growth_tested": options.concurrent,
                       "selector_failure_tested": options.fixture is not None,
                       "evidence_directory": str(output)}, sort_keys=True))
 
