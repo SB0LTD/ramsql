@@ -247,6 +247,83 @@ is still open.
   and gen_salt, and random()'s first seed read the operating system's
   CSPRNG (getrandom on Linux, BCryptGenRandom on Windows).
 
+### Logging and statistics
+
+A serving process writes one structured event per line on stderr
+(`--log-format text`, the default, or `json` for one JSON object per line):
+
+```
+2026-12-10T08:15:02.113Z INFO startup version=0.5.0 listeners=postgres:5432 storage=wal workers=4 max_connections=64 tls=false memory_budget_bytes=... memory_granted_bytes=... log_level=info stats_interval_s=60
+2026-12-10T08:15:02.113Z INFO ready listeners=postgres:5432
+2026-12-10T08:15:07.410Z WARNING auth_failure role=app database=orders client_addr=127.0.0.1 client_port=50122 method=scram-sha-256 protocol=postgres
+{"ts":"2026-12-10T08:16:02.114Z","level":"info","event":"stats","uptime_s":60,"connections":12,...}
+```
+
+Timestamps are UTC with milliseconds. A text value with spaces, quotes or
+`=` is double-quoted with backslash escapes; invalid UTF-8 bytes become `?`.
+Lines are formatted in a fixed 2 KiB stack buffer and written with one write
+(no allocation; an overlong line drops its last fields and ends with
+`truncated=true`). Passwords, SCRAM proofs, keys and statement text are never
+logged. `--log-level error|warning|info|debug` (default `info`) drops events
+below the level. The ad-hoc lines tools depend on stay as they were: the
+`RAMSQL <protocol> <address>` lines on stdout, `ramsql: data file ...` and
+`ramsql: startup needs ...` on stderr, and the `--reactor-stats` /
+`--storage-stats` JSON lines. `--capabilities`, `--help`, backups and the CLI
+modes write no events.
+
+| Event | Level | Fields |
+|---|---|---|
+| `startup` | info | version, listeners, storage (memory, wal, checkpoint, cluster), workers, max_connections, tls, memory_budget_bytes (ledger limit), memory_granted_bytes (granted at startup), log_level, stats_interval_s |
+| `ready` | info | listeners: bound and accepting connections (the readiness signal for log-based supervisors) |
+| `startup_failed` | error | reason (the error name `error: ...` also prints) |
+| `shutdown` | info (error when the server stopped on an error) | reason, uptime_s; written when the serving loop returns. A process killed by a signal writes none |
+| `auth_success` | info (debug for `trust` logins of `--insecure-local`) | role, database, client_addr, client_port, method (scram-sha-256, caching_sha2_password, sql_login, trust), protocol |
+| `auth_failure` | warning | the same fields; PostgreSQL wrong passwords, unknown roles and roles refused after the password (NOLOGIN, CONNECTION LIMIT, no CONNECT); MySQL and TDS logins the server refused |
+| `connection_rejected` | warning | reason (`connection_limit`, `memory_limit` or the admission error), protocol, max_connections, suppressed (refusals folded into this line: at most one line per second) |
+| `checkpoint_begin` | info | mode (inline_rotation, background), wal_sequence, image_rows (inline) |
+| `checkpoint_publish` | info | generation, duration_ms, stall_ms (time writers waited: the whole rotation inline; the cut and the final hand-off with the worker) |
+| `checkpoint_abandon` | warning, error when writes are disabled | reason, duration_ms, stall_ms, writes_disabled |
+| `wal_error` | error | step (append, fsync), reason, writes_disabled: the writer is poisoned |
+| `wal_poisoned` | error | step (group_commit_flush, checkpoint_settle), reason |
+| `memory_exhausted` | warning | refusals (since the last summary), refusals_total, window_s: at most one summary per 10 s while the memory ledger or a table bank refuses allocations (statements see 53200) |
+| `invariant_breach` | error | reason (InvalidReply: a protocol session broke its reply contract), protocol, client_addr, action (that connection is closed) |
+| `fatal` | error | reason, message: a panic, written just before the process aborts |
+| `stats` | info | every ramsql_stat_server counter, plus memory_used_bytes and memory_budget_bytes, every `--stats-interval SECONDS` (0 = off, the default; at most 86400) |
+| `connection_error` | debug | reason, protocol, client_addr: a connection closed because serving it failed (a peer reset, an oversized request) |
+
+**SQL views.** `ramsql_stat_server` (one row: uptime, connections current,
+maximum and total, admission rejections, authentication failures,
+statements, commits and rollbacks, WAL bytes, fsync count and average and
+maximum latency, checkpoints published and abandoned, the last checkpoint's
+duration and writer stall, refused memory allocations) and
+`ramsql_stat_memory` (the ledger's budget and granted bytes, the client
+result and response regions, the query workspace, and per database its table
+banks, schema region, value heap, cursor pool and WAL buffer) are described
+in [SQL_REFERENCE.md](SQL_REFERENCE.md#server-statistics-views). Counters
+start at zero with each server start. Both views run on the exclusive lane.
+
+**What to alert on.**
+
+- Any `error` event: `wal_error`, `wal_poisoned`, `checkpoint_abandon` with
+  `writes_disabled=true` (writes are refused until a restart recovers the
+  WAL), `invariant_breach`, `fatal`, `startup_failed`.
+- `memory_exhausted`, or `memory_refusals` growing: statements fail with
+  53200. Raise `--memory-budget`, `--table-memory`, `--schema-memory` or the
+  value heap, or lower per-client capacities.
+- `connection_rejected`, or `admission_rejections` growing: clients see 53300
+  (or a closed socket on TLS, MySQL and TDS listeners). Raise `--max-clients`
+  or the memory budget, or pool connections.
+- `auth_failures` growing quickly from one `client_addr`: password guessing.
+- `checkpoint_abandon` (warning) repeating, `checkpoints` not advancing with
+  `--checkpoint-every`, or `checkpoint_last_stall_us` near the latency budget.
+- `wal_fsync_max_us` or a rising `wal_fsync_avg_us`: the disk under the WAL
+  is slow; every durable commit waits for an fsync.
+- `connections` near `max_connections`.
+- No `ready` line within the startup timeout after a (re)start.
+
+`tools/test_monitoring.py` checks the events in both formats, the levels,
+both views and `--stats-interval` against a running server.
+
 PostgreSQL simple Query messages can carry multiple supported SQL commands.
 The server checks the entire frame before running its first command and
 streams one command's response at a time. Implicit segments commit at the end
@@ -660,8 +737,10 @@ change record into that buffer and refuses to start otherwise.
   COMMIT may still have reached storage; reconcile outcomes before retrying.
 - Row/result/value/workspace/write-set/version/lock exhaustion are independent.
   Preserve the exact SQLSTATE and `--capabilities` output when reporting a failure.
-- There is no structured metrics endpoint or configurable listen address. Collect
-  stdout/stderr with your supervisor and monitor host memory/disk externally.
+- There is no metrics endpoint or configurable listen address. Collect stderr
+  (structured events, see [Logging and statistics](#logging-and-statistics))
+  with your supervisor, query `ramsql_stat_server` / `ramsql_stat_memory` or
+  use `--stats-interval`, and monitor host memory/disk externally.
 
 Named time zones use `--timezone-dir`, default `/usr/share/zoneinfo` on Linux/macOS.
 Windows/native SB0 default to UTC, offsets and POSIX TZ strings unless zone data
