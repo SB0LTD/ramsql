@@ -41,6 +41,7 @@ const database_catalog = @import("database_catalog.sig");
 const disk = @import("db_file");
 const postgres_tls = @import("postgres_tls.sig");
 const monitor = @import("monitor.sig");
+const lifecycle = @import("lifecycle.sig");
 
 pub const Protocol = enum { postgres, mysql, mssql };
 pub const table_capacity = profile.tables;
@@ -817,7 +818,9 @@ var monitor_serving = false;
 fn logStopped(outcome: ?anyerror) void {
     const uptime_s = @divFloor(@max(monotonicClock() - monitor.start_monotonic_ns, 0), std.time.ns_per_s);
     if (monitor_serving) {
-        monitor.event(if (outcome != null) .err else .info, "shutdown", .{ .reason = if (outcome) |err| @errorName(err) else "stopped", .uptime_s = uptime_s });
+        // A graceful shutdown (lifecycle) names its request: SIGTERM, CTRL_BREAK_EVENT, ...
+        const reason = if (outcome) |err| @errorName(err) else if (lifecycle.requested()) lifecycle.requestName() else "stopped";
+        monitor.event(if (outcome != null) .err else .info, "shutdown", .{ .reason = reason, .uptime_s = uptime_s });
     } else if (outcome) |err| monitor.event(.err, "startup_failed", .{ .reason = @errorName(err) });
 }
 
@@ -2939,8 +2942,17 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
     const now = monotonicClock();
     if (now < next_interrupt_poll) return;
     next_interrupt_poll = now + 1000000;
-    if (running_client) |client| if (client.peerGone()) client.connection.requestCancel();
-    for (interrupt_listeners) |listener|
+    if (running_client) |client| {
+        // Shutting down: end the running statement and then the session
+        // with FATAL 57P01 only (its 57014 reply is dropped), as a
+        // PostgreSQL backend does on SIGTERM.
+        if (lifecycle.requested()) {
+            const key = client.cancel_key.load(.acquire);
+            if (client.protocol == .postgres and key != 0) client.terminate_request.store(key, .release);
+            client.connection.requestCancel();
+        } else if (client.peerGone()) client.connection.requestCancel();
+    }
+    if (!lifecycle.requested()) for (interrupt_listeners) |listener|
         acceptConnections(listener, .postgres, interrupt_max_clients, 4, null) catch {};
     pollOverflowCancels(now);
     for (clients[0..interrupt_max_clients]) |*client| {
@@ -3209,6 +3221,71 @@ var notification_sequence: std.atomic.Value(u64) = .init(0);
 var reactor_failed: std.atomic.Value(bool) = .init(false);
 var reactors: [max_reactors]Reactor = @splat(.{});
 
+/// Graceful shutdown (OPERATIONS.md "Service lifecycle"). After SIGTERM,
+/// SIGINT, a Windows console event or a service stop, every loop stops
+/// accepting; each PostgreSQL session ends like pg_terminate_backend (its
+/// transaction rolls back, FATAL 57P01) and other sessions close; a running
+/// statement is canceled at its next checkpoint. Connections still open
+/// after the grace period are closed. Then the reactors and the checkpoint
+/// worker join (an unselected background rotation is abandoned: the old
+/// generation stays complete) and the WAL closes. Commits are durable before
+/// they are acknowledged, so nothing is left to flush.
+const shutdown_grace_ns: i64 = 5 * std.time.ns_per_s;
+/// 0 while serving, then when remaining connections are closed.
+var shutdown_deadline: std.atomic.Value(i64) = .init(0);
+
+/// True once a shutdown was requested; the first caller starts it.
+fn shuttingDown(now: i64) bool {
+    if (!lifecycle.requested()) return false;
+    if (shutdown_deadline.load(.acquire) == 0 and
+        shutdown_deadline.cmpxchgStrong(0, now + shutdown_grace_ns, .acq_rel, .acquire) == null)
+    {
+        const sessions = liveClients();
+        monitor.event(.info, "shutdown_requested", .{ .source = lifecycle.requestName(), .sessions = sessions });
+        lifecycle.stopping(sessions);
+    }
+    return true;
+}
+
+fn liveClients() usize {
+    var live: usize = 0;
+    for (clients) |*client| {
+        const state = client.state.load(.acquire);
+        if (state == 1 or state == 2) live += 1;
+    }
+    return live;
+}
+
+/// The connection's owner loop, while shutting down.
+fn shutdownClient(client: *Client, now: i64) void {
+    if (client.socket == tcp.invalid_socket) return;
+    if (now >= shutdown_deadline.load(.acquire)) return client.close();
+    if (client.closing or client.terminateRequested()) return;
+    const key = client.cancel_key.load(.acquire);
+    if (client.protocol == .postgres and key != 0) {
+        client.terminate_request.store(key, .release);
+    } else client.close();
+}
+
+/// Parallel acceptor: interrupt statements running on reactors (the
+/// pg_terminate_backend path), until every connection has ended.
+fn drainReactors() void {
+    while (!reactor_stop.load(.acquire)) {
+        const now = monotonicClock();
+        _ = shuttingDown(now);
+        for (clients) |*client| {
+            if (client.state.load(.acquire) != 2 or client.protocol != .postgres) continue;
+            const key = client.cancel_key.load(.acquire);
+            if (key == 0 or client.terminate_request.load(.acquire) == key) continue;
+            client.terminate_request.store(key, .release);
+            client.cancel_request.store(key, .release);
+        }
+        for (reactors[0..reactor_count]) |*reactor| reactor.signal.notify();
+        if (liveClients() == 0 or now >= shutdown_deadline.load(.acquire) + std.time.ns_per_s) return;
+        sleepMicroseconds(10000);
+    }
+}
+
 fn validateWorkers(options: Options) !void {
     if (options.workers == 0 or options.workers > max_reactors or options.workers > options.max_clients) return error.InvalidServerOptions;
     if (options.database_cluster and options.workers != 1) return error.InvalidServerOptions;
@@ -3335,7 +3412,7 @@ const Reactor = struct {
         self.received = false;
         const start = sig.os.clockMonotonicNs();
         if (local_admission) {
-            const listener = if (overflowRoom(start)) self.inline_listener else tcp.invalid_socket;
+            const listener = if (overflowRoom(start) and !lifecycle.requested()) self.inline_listener else tcp.invalid_socket;
             if (try waitServer(listener, sockets, readable, writable, timeout_ms))
                 self.set_built = start - full_pass_interval_ns;
             return;
@@ -3438,7 +3515,8 @@ const Reactor = struct {
                 @memcpy(owners[0..active], self.set_owners[0..active]);
                 poll_timeout_ms = self.set_timeout_ms;
             } else {
-                if (local_admission) {
+                const stopping = shuttingDown(now);
+                if (local_admission and !stopping) {
                     try acceptConnections(self.inline_listener, .postgres, self.inline_clients, capacity, null);
                     pollOverflowCancels(now);
                 }
@@ -3489,6 +3567,10 @@ const Reactor = struct {
                     const client = &clients[slot];
                     if (!self.owns(client)) continue;
                     if (!client.activeAfterService()) continue;
+                    if (stopping) {
+                        shutdownClient(client, now);
+                        if (!client.activeAfterService()) continue;
+                    }
                     client.pollResultStream(now);
                     client.expireSessionTimeout(now);
                     if (!client.activeAfterService()) continue;
@@ -3509,6 +3591,9 @@ const Reactor = struct {
                     owners[active] = slot;
                     active += 1;
                 }
+                // Inline admission owns the listener: done once every
+                // connection has ended (parallel: the acceptor decides).
+                if (stopping and local_admission and active == 0) return;
                 if (active == 0) {
                     self.settled = false;
                     reportReactorStats(self.index, &self.reader);
@@ -3610,6 +3695,10 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
     }
     if (tls_slots.len != 0) return runTlsAcceptor(listeners, protocols, options.max_clients);
     while (!reactor_stop.load(.acquire)) {
+        if (shuttingDown(sig.os.clockMonotonicNs())) {
+            drainReactors();
+            break;
+        }
         for (listeners,protocols) |listener,protocol| try acceptConnections(listener,protocol,options.max_clients,capacity,null);
         const now = sig.os.clockMonotonicNs();
         pollOverflowCancels(now);
@@ -3657,6 +3746,15 @@ fn runTlsAcceptor(listeners: []const tcp.Socket, protocols: []const Protocol, ma
         if (listener == primary) break protocol;
     } else .postgres;
     while (!reactor_stop.load(.acquire)) {
+        if (shuttingDown(monotonicClock())) {
+            // TLS handshakes in progress here have no session yet.
+            for (pending[0..max_clients], 0..) |*deadline, slot| if (deadline.* != null) {
+                clients[slot].close();
+                deadline.* = null;
+            };
+            drainReactors();
+            break;
+        }
         try acceptConnections(primary, primary_protocol, max_clients, capacity, if (primary_protocol == .postgres) &pending else null);
         for (others[0..other_count], other_protocols[0..other_count]) |listener, protocol|
             try acceptConnections(listener, protocol, max_clients, capacity, if (protocol == .postgres) &pending else null);
@@ -4336,6 +4434,15 @@ pub fn describe(requested: Options) !void {
     try out.writeStreamingAll(.{},try std.fmt.bufPrint(&policy_buffer,
         "],\"integral_version_banks\":{s},\"server_region_budgeting\":true,\"memory_budget_bytes\":{?d},\"os_headroom_bytes\":{?d},\"parallel_extended_reads\":{s}",
         .{if (profile.integral_version_banks) "true" else "false",options.memory_budget,options.os_headroom,if(options.workers>1) "true" else "false"}));
+    // Operations: monitoring (--log-level/--log-format/--stats-interval) and
+    // the service lifecycle (graceful shutdown, --pid-file, --health, --service).
+    var operations_buffer: [512]u8 = undefined;
+    const os_tag = @import("builtin").os.tag;
+    try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&operations_buffer,
+        ",\"log_level\":\"{s}\",\"log_format\":\"{s}\",\"stats_interval_s\":{d},\"monitor_views\":[\"ramsql_stat_server\",\"ramsql_stat_memory\"]" ++
+            ",\"graceful_shutdown\":true,\"pid_file\":true,\"health_probe\":true,\"windows_service\":{s},\"systemd_notify\":{s}",
+        .{ if (monitor.level == .err) "error" else @tagName(monitor.level), @tagName(monitor.format), @divFloor(monitor.stats_interval_ns, std.time.ns_per_s),
+            if (os_tag == .windows) "true" else "false", if (os_tag == .linux) "true" else "false" }));
     try writeStorageDetails(out, options, &plan, read_payload);
 }
 
@@ -5511,6 +5618,7 @@ fn runServer(requested: Options) !void {
     defer for (overflow_cancels) |*pending| pending.close();
     try announceListeners(options, listeners[0..count], protocols[0..count]);
     logStartup(options, listeners[0..count], protocols[0..count]);
+    lifecycle.ready();
     defer for (clients) |*client| if (client.socket != tcp.invalid_socket) {
         client.close();
     };
@@ -5521,9 +5629,10 @@ fn runServer(requested: Options) !void {
     // separate execution hook still accepts CancelRequests during long SQL.
     var listener_ready: [listening.max_listeners]bool = @splat(true);
     while (true) {
+        const stopping = shuttingDown(sig.os.clockMonotonicNs());
         // Bound accept work so connection churn cannot monopolize the reactor.
         for (listeners[0..count], protocols[0..count], listener_ready[0..count]) |listener, protocol, ready| {
-            if (ready) try acceptConnections(listener, protocol, options.max_clients, capacity, null);
+            if (ready and !stopping) try acceptConnections(listener, protocol, options.max_clients, capacity, null);
         }
         pollOverflowCancels(sig.os.clockMonotonicNs());
         monitorTick(sig.os.clockMonotonicNs());
@@ -5554,6 +5663,10 @@ fn runServer(requested: Options) !void {
         }
         for (clients[0..options.max_clients], 0..) |*client, index| {
             if (client.socket == tcp.invalid_socket) continue;
+            if (stopping) {
+                shutdownClient(client, now);
+                if (client.socket == tcp.invalid_socket) continue;
+            }
             client.pollResultStream(now);
             client.expireSessionTimeout(now);
             if (client.socket == tcp.invalid_socket) continue;
@@ -5570,8 +5683,17 @@ fn runServer(requested: Options) !void {
             readable[index] = client.wantsRead();
             writable[index] = client.wantsWrite();
         }
+        // Shutting down: done once no connection is left to wait on (a
+        // wait without listeners and sockets is invalid).
+        if (stopping) {
+            const waiting = for (sockets[0..options.max_clients]) |socket| {
+                if (socket != tcp.invalid_socket) break true;
+            } else false;
+            if (!waiting) break;
+        }
         const listener_offset = if (comptime capacity <= standard_capacity) capacity else options.max_clients;
         for (1..count) |index| {
+            if (stopping) continue;
             // A full PostgreSQL pre-startup queue keeps every PostgreSQL
             // listener out of the wait (backlog backpressure, RB-22).
             if (!listenerOpen(protocols[index], now)) continue;
@@ -5599,12 +5721,12 @@ fn runServer(requested: Options) !void {
         // Pre-startup sockets join the wait (PERF-07); a full queue keeps
         // the PostgreSQL listener out of it (backlog backpressure, RB-22).
         const poll_count = base_count + overflowWaitSet(sockets[base_count..], readable[base_count..], writable[base_count..]);
-        const primary = if (options.protocol != .postgres or tls_slots.len != 0 or overflowRoom(poll_now)) listeners[0] else tcp.invalid_socket;
+        const primary = if (stopping) tcp.invalid_socket else if (options.protocol != .postgres or tls_slots.len != 0 or overflowRoom(poll_now)) listeners[0] else tcp.invalid_socket;
         listener_ready[0] = if (poll_count == base_count and count <= 3)
             try waitServer(primary, sockets[0..poll_count], readable[0..poll_count], writable[0..poll_count], if (buffered) 0 else timeout)
         else
             try waitAcceptor(primary, sockets[0..poll_count], readable[0..poll_count], writable[0..poll_count], if (buffered) 0 else timeout);
-        for (1..count) |index| listener_ready[index] = readable[listener_offset + index - 1];
+        for (1..count) |index| listener_ready[index] = !stopping and readable[listener_offset + index - 1];
         for (clients[0..options.max_clients], 0..) |*client, index| {
             if (client.socket == tcp.invalid_socket) continue;
             if (writable[index]) {

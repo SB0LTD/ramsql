@@ -322,6 +322,18 @@ def shutdown(binary):
     check("ramsql: data file" in result.stderr, f"data file notice kept: {result.stderr!r}")
 
 
+def capabilities(binary):
+    """--capabilities reports the monitoring and lifecycle settings."""
+    result = subprocess.run([str(binary), "--capabilities", "--log-level", "debug", "--log-format", "json", "--stats-interval", "5"],
+                            capture_output=True, text=True, timeout=60)
+    check(result.returncode == 0, f"capabilities: {result.stderr!r}")
+    described = json.loads(result.stdout)
+    check(described["log_level"] == "debug" and described["log_format"] == "json" and described["stats_interval_s"] == 5, f"capabilities: {described}")
+    check(described["monitor_views"] == ["ramsql_stat_server", "ramsql_stat_memory"], f"capabilities: {described}")
+    check(described["graceful_shutdown"] is True and described["pid_file"] is True and described["health_probe"] is True, f"capabilities: {described}")
+    check(described["windows_service"] is (os.name == "nt"), f"capabilities: {described}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     default = Path(__file__).resolve().parents[1] / "sig-out" / "bin" / ("ramsql.exe" if os.name == "nt" else "ramsql")
@@ -337,6 +349,7 @@ def main():
         durable(binary, root)
         checkpoints(binary, root)
         shutdown(binary)
+        capabilities(binary)
     print(json.dumps({"suite": "monitoring", "pass": True, "seconds": round(time.monotonic() - started, 2)}))
 
 

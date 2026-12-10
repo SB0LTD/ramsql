@@ -43,6 +43,8 @@ DOCUMENTS.update({'compatibility/RELEASE.md': 'RELEASE.md',
                   'compatibility/REVIEWER_BETA_2.md': 'REVIEWER_BETA_2.md'})
 
 LOCAL_LAUNCHER = "pg-local-launcher"
+SERVICE_UNITS = {"linux": ROOT / "packaging/systemd/ramsql.service",
+                 "macos": ROOT / "packaging/launchd/com.sb0.ramsql.plist"}
 
 
 def packaged_document(source: str, revision: str) -> bytes:
@@ -231,6 +233,11 @@ def package(args: argparse.Namespace) -> dict:
     for source, destination in DOCUMENTS.items():
         files[destination] = (packaged_document(source, args.revision), 0o644)
     files["create_verifier.py"] = ((ROOT / "tools/create_verifier.py").read_bytes(), 0o644)
+    # Service manager examples (OPERATIONS.md "Service lifecycle"); Windows
+    # services are created with sc.exe, documented there.
+    service_unit = SERVICE_UNITS.get(entry.get("runtime"))
+    if service_unit is not None:
+        files[service_unit.name] = (service_unit.read_bytes(), 0o644)
     launcher_path = getattr(args, "local_launcher", None)
     if launcher_path is not None:
         if entry["slug"] != "x86_64-linux":

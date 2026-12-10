@@ -253,8 +253,8 @@ A serving process writes one structured event per line on stderr
 (`--log-format text`, the default, or `json` for one JSON object per line):
 
 ```
-2026-12-10T08:15:02.113Z INFO startup version=0.5.0 listeners=postgres:5432 storage=wal workers=4 max_connections=64 tls=false memory_budget_bytes=... memory_granted_bytes=... log_level=info stats_interval_s=60
-2026-12-10T08:15:02.113Z INFO ready listeners=postgres:5432
+2026-12-10T08:15:02.113Z INFO startup version=0.5.0 listeners=postgres:127.0.0.1:5432 storage=wal workers=4 max_connections=64 tls=false memory_budget_bytes=... memory_granted_bytes=... log_level=info stats_interval_s=60
+2026-12-10T08:15:02.113Z INFO ready listeners=postgres:127.0.0.1:5432
 2026-12-10T08:15:07.410Z WARNING auth_failure role=app database=orders client_addr=127.0.0.1 client_port=50122 method=scram-sha-256 protocol=postgres
 {"ts":"2026-12-10T08:16:02.114Z","level":"info","event":"stats","uptime_s":60,"connections":12,...}
 ```
@@ -273,10 +273,11 @@ modes write no events.
 
 | Event | Level | Fields |
 |---|---|---|
-| `startup` | info | version, listeners, storage (memory, wal, checkpoint, cluster), workers, max_connections, tls, memory_budget_bytes (ledger limit), memory_granted_bytes (granted at startup), log_level, stats_interval_s |
+| `startup` | info | version, listeners (`protocol:address:port`, comma-separated, one per bound listener), storage (memory, wal, checkpoint, cluster), workers, max_connections, tls, memory_budget_bytes (ledger limit), memory_granted_bytes (granted at startup), log_level, stats_interval_s |
 | `ready` | info | listeners: bound and accepting connections (the readiness signal for log-based supervisors) |
 | `startup_failed` | error | reason (the error name `error: ...` also prints) |
-| `shutdown` | info (error when the server stopped on an error) | reason, uptime_s; written when the serving loop returns. A process killed by a signal writes none |
+| `shutdown_requested` | info | source (SIGTERM, SIGINT, CTRL_BREAK_EVENT, SERVICE_CONTROL_STOP, ...), sessions: a graceful shutdown began (see [Service lifecycle](#service-lifecycle)) |
+| `shutdown` | info (error when the server stopped on an error) | reason (the shutdown request's source after a graceful stop, `stopped`, or the error), uptime_s; written when the serving loop returns, before `ramsql: shutdown complete`. A second signal, SIGKILL or a crash writes none |
 | `auth_success` | info (debug for `trust` logins of `--insecure-local`) | role, database, client_addr, client_port, method (scram-sha-256, caching_sha2_password, sql_login, trust), protocol |
 | `auth_failure` | warning | the same fields; PostgreSQL wrong passwords, unknown roles and roles refused after the password (NOLOGIN, CONNECTION LIMIT, no CONNECT); MySQL and TDS logins the server refused |
 | `connection_rejected` | warning | reason (`connection_limit`, `memory_limit` or the admission error), protocol, max_connections, suppressed (refusals folded into this line: at most one line per second) |
@@ -519,11 +520,136 @@ would leave different slots free, and later `CREATE TABLE` placements would
 diverge. Run migrations on a server started without integral words, then
 restart it with them.
 
+## Service lifecycle
+
+Runbook for starting, stopping, restarting and probing a server. Tested by
+`python tools/test_lifecycle.py` (every serving mode; `--service` adds the
+Windows service on an elevated shell).
+
+### Start and readiness
+
+Start with the same capacity and storage options every time (see
+[Installation and startup](#installation-and-startup)). Add
+`--pid-file PATH` to record the process id: the file is created exclusively
+(an existing file fails startup before anything opens) and removed when the
+server exits after a shutdown request. A pid file left behind means the
+previous process crashed, was killed, or exited immediately on a second
+signal: confirm no RamSQL process holds that id, then delete it.
+
+After every listener is bound the server prints its listener lines to stdout
+(`RAMSQL postgres 127.0.0.1:5432`, `RAMSQL postgres [::1]:5432`: one per
+`--listen-addresses` entry and protocol), the `startup` and `ready` monitoring
+events ([Logging and statistics](#logging-and-statistics)), and then one
+readiness line to stderr:
+
+```
+ramsql: ready to accept connections
+```
+
+Under systemd (`Type=notify`, `NOTIFY_SOCKET` set) it also sends `READY=1`;
+under the Windows Service Control Manager it reports `SERVICE_RUNNING`.
+
+### Health probe
+
+```sh
+ramsql --health [--host 127.0.0.1] [--port 5432] [--timeout-ms 3000] [--user ramsql]
+```
+
+Like `pg_isready`, the probe sends a PostgreSQL startup message and needs no
+credentials: an authentication request (or any error other than
+"cannot connect now" 57P03 / "shutting down" 57P01) proves the server accepts
+sessions. Nothing authenticates; it sends Terminate and closes. It prints one
+line (`127.0.0.1:5432 - accepting connections`) and exits 0 when accepting,
+1 when the port is unreachable, does not answer within the timeout, or the
+server is shutting down (it accepts no new connections then), and 2 for bad
+arguments. `--host` takes an IPv4 address or `localhost`. It probes the
+PostgreSQL listener only; for MySQL/TDS listeners use a TCP check.
+
+### Stop (graceful) and immediate stop
+
+SIGTERM or SIGINT (POSIX), Ctrl-C, Ctrl-Break or closing the console
+(Windows), or a service stop request starts a graceful shutdown, like
+PostgreSQL's fast shutdown:
+
+1. stderr: `ramsql: shutdown requested (SIGTERM): no new connections, ending N session(s)`
+   and the monitoring event `shutdown_requested source=SIGTERM sessions=N`;
+   systemd gets `STOPPING=1`, the Windows service reports `STOP_PENDING`.
+2. Every listener (all `--listen-addresses`, every protocol) stops accepting. A statement still running is canceled at its
+   next execution checkpoint (`pg_sleep`, scans, sorts and loops all have
+   them); a statement waiting for a lock stops waiting.
+3. Every PostgreSQL session ends as with `pg_terminate_backend`: its open
+   transaction rolls back, its locks are released, replies already complete
+   are still sent, and the client receives
+   `FATAL 57P01 terminating connection due to administrator command`. MySQL
+   and TDS sessions, and connections that have not started up, are closed
+   (open transactions roll back).
+4. Connections that do not drain within 5 seconds are closed.
+5. Reactor threads and the checkpoint worker join. A background checkpoint
+   rotation that has not selected its new generation is abandoned; the old
+   generation stays complete and selected. The WAL closes. Every acknowledged
+   commit was flushed before it was acknowledged, so nothing is written late.
+6. stderr: the monitoring event `shutdown reason=SIGTERM uptime_s=...`, then
+   `ramsql: shutdown complete`; the pid file is removed; exit status 0.
+
+A second signal or console event during that sequence ends the process at
+once (status 1, `ramsql: second shutdown request: exiting immediately`). That
+is as safe as a crash: acknowledged commits are durable, recovery replays the
+WAL and fails closed on damage, and uncommitted work is gone. SIGKILL or
+`TerminateProcess` behaves the same; the pid file then stays behind.
+
+Restart = stop, wait for the process to exit (the writer lock is released at
+exit), start. A second server on the same data fails with `DataDirectoryBusy`
+while the first still runs.
+
+### systemd and launchd
+
+Examples ship in hosted release archives and in the source tree:
+[`packaging/systemd/ramsql.service`](packaging/systemd/ramsql.service)
+(`Type=notify`, `PIDFile=`, `TimeoutStopSec=30`) for Linux and
+[`packaging/launchd/com.sb0.ramsql.plist`](packaging/launchd/com.sb0.ramsql.plist)
+(`ExitTimeOut` 30) for macOS. Both run `--serve` with SCRAM authentication on
+an existing WAL; create the WAL and verifier first and keep capacity options
+identical between starts.
+
+```sh
+sudo systemctl enable --now ramsql
+systemctl status ramsql          # "ready to accept connections" in the journal
+ramsql --health --port 5432
+sudo systemctl stop ramsql       # SIGTERM, graceful
+sudo systemctl restart ramsql
+```
+
+### Windows service
+
+`ramsql --service <server options>` runs under the Service Control Manager.
+A service has no console: `--service-log PATH` appends standard output and
+error (listener lines, readiness, notices, the shutdown lines) to a file;
+without it they are discarded. STOP and system SHUTDOWN controls start the
+graceful shutdown above; logoff and console events are ignored. A failed
+start or a non-zero exit is reported as service-specific exit code 1.
+Started from a console, `--service` exits 1 and says it needs the Service
+Control Manager. From an elevated prompt (note the space after each `=`):
+
+```bat
+sc.exe create RamSQL binPath= "\"C:\Program Files\RamSQL\ramsql.exe\" --service --service-log C:\ProgramData\RamSQL\ramsql.log --serve --data C:\ProgramData\RamSQL\ramsql.wal --auth-user postgres --auth-verifier-file C:\ProgramData\RamSQL\postgres.verifier --port 5432 --pid-file C:\ProgramData\RamSQL\ramsql.pid" start= auto obj= "NT AUTHORITY\LocalService"
+sc.exe description RamSQL "RamSQL in-memory SQL server"
+sc.exe failure RamSQL reset= 86400 actions= restart/5000
+sc.exe start RamSQL
+ramsql.exe --health --port 5432
+sc.exe stop RamSQL
+sc.exe query RamSQL      &REM STATE 1 STOPPED, WIN32_EXIT_CODE 0
+sc.exe delete RamSQL
+```
+
+Grant the service account (here LocalService) modify rights on the data
+directory, and create the WAL once beforehand (`--create-data`, from a
+console as that account or before restricting the ACL). PowerShell's
+`New-Service` / `Stop-Service` work the same way.
+
 ## Stop, backup, restore and upgrade
 
-There is no service-manager installer, graceful drain command or checkpoint
-shutdown facility. Stop clients and the process using your OS service/process
-tools. Acknowledged writes were already flushed; uncommitted transactions do not
+Stop the server as described in [Service lifecycle](#service-lifecycle).
+Acknowledged writes were already flushed; uncommitted transactions do not
 publish. A process termination test is not proof of physical power-loss safety.
 
 With the writer stopped:

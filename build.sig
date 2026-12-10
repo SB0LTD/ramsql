@@ -142,6 +142,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     var wall_clock_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const wall_clock_path = try zpm.modulePath("src/platform/wall_clock.sig", &wall_clock_buf);
     _ = try ctx.addModule("wall_clock", wall_clock_path);
+    // Service lifecycle: signals, Windows service control, systemd
+    // readiness, and the TCP client of `ramsql --health`.
+    var lifecycle_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const lifecycle_path = try zpm.modulePath("src/platform/process_lifecycle.sig", &lifecycle_buf);
+    _ = try ctx.addModule("process_lifecycle", lifecycle_path);
+    var tcp_client_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const tcp_client_path = try zpm.modulePath("src/platform/tcp_client.sig", &tcp_client_buf);
     var pg_types_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const pg_types_path = try zpm.modulePath("src/db/pg_types.sig", &pg_types_buf);
     var pages_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
@@ -170,6 +177,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const region_module=try ctx.addModule("budgeted_region",budgeted_region_path);
     try ctx.addImport(region_module,"page_region",pages_path);
     try ctx.addImport(region_module,"resource_budget",resource_budget_path);
+    const tcp_client_module = try ctx.addModule("tcp_client", tcp_client_path);
+    try ctx.addImport(tcp_client_module, "tcp_server", tcp_path);
     const pg_module = try ctx.addModule("postgres", pg_path);
     try ctx.addImport(pg_module, "scram", scram_path);
     try ctx.addImport(pg_module, "sql", sql_path);
@@ -286,6 +295,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("mysql", mysql_path),
             importEntry("tds", tds_path),
             importEntry("tcp_server", tcp_path),
+            importEntry("tcp_client", tcp_client_path),
+            importEntry("process_lifecycle", lifecycle_path),
             importEntry("db_store", store_path),
             importEntry("database_registry", registry_path),
             importEntry("scram", scram_path),

@@ -36,7 +36,8 @@ def running_server(binary,workers=1):
         except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=5)
         errors = process.stderr.read()
         # Structured events below ERROR (monitor.sig) are expected.
-        unexpected = [line for line in errors.splitlines() if not re.match(r"^\S+ (?:INFO|DEBUG|WARNING) [a-z_]+(?: |$)", line)]
+        unexpected = [line for line in errors.splitlines() if not re.match(r"^\S+ (?:INFO|DEBUG|WARNING) [a-z_]+(?: |$)", line)
+                      and not re.match(r"^ramsql: (?:ready to accept connections|shutdown requested |shutdown complete)", line)]
         assert not unexpected, errors
 
 @contextmanager
