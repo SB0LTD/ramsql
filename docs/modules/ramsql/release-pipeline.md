@@ -81,7 +81,7 @@ publishing to a package registry, deployment, and installers.
 ## 5. Current status and evidence
 
 > **0.5.0 update.** v0.5.0 is published as a full release built with Sig
-> 0.6.11. Seven gates passed (implemented_subset_durability, authentication,
+> 0.6.12. Seven gates passed (implemented_subset_durability, authentication,
 > transport_security, capacity_concurrency, backup_restore, operations,
 > storage_power_failure); postgres_compatibility (partial) and
 > matched_performance (unproven) are deferred to 0.5.1. Archives are

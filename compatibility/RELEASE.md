@@ -3,7 +3,7 @@
 RamSQL 0.5.0 (PostgreSQL 18.7 protocol) is a full release. PostgreSQL is the
 default protocol. The allocator-free Sig runtime includes shared SQL, MVCC, WAL
 and SCRAM, and every memory budget is planned at startup. MySQL and SQL
-Server/TDS remain experimental. Built with Sig 0.6.11.
+Server/TDS remain experimental. Built with Sig 0.6.12.
 
 Full list of changes: [CHANGELOG.md](../CHANGELOG.md#050-2026-12-10).
 

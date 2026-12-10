@@ -6,7 +6,7 @@ requires executable evidence, not a version label. No dates are promised here.
 
 ## Releases
 
-**0.5.0: shipped.** A full release (not a prerelease), built with Sig 0.6.11.
+**0.5.0: shipped.** A full release (not a prerelease), built with Sig 0.6.12.
 Seven of the nine [release gates](compatibility/release-gates.json) passed:
 implemented-subset durability, authentication, transport security,
 capacity and concurrency, backup and restore, operations (including native SB0

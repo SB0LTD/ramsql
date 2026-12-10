@@ -1,7 +1,7 @@
 # RAMSQL hardening and professionalization plan
 
 **0.5.0 release, December 2026:** v0.5.0 is published as a full release (not a
-prerelease), built with Sig 0.6.11. Gates passed: implemented_subset_durability,
+prerelease), built with Sig 0.6.12. Gates passed: implemented_subset_durability,
 authentication, transport_security, capacity_concurrency, backup_restore,
 operations and storage_power_failure. Native SB0 parity is closed by the SB0X
 Galaxy app, which runs the full server (local Galaxy evidence; CI cannot boot

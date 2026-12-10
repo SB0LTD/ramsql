@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "archive": "https://github.com/SB0LTD/sig/archive/277105de133bce750b88ac829630d49a92805b5b.tar.gz",
-  "sha256": "b6d34813346654288efed1edb71d2e854cb8f5cbc1681c0f0ed53e49d80c490e",
-  "stdlib_base_revision": "277105de133bce750b88ac829630d49a92805b5b",
-  "compiler_release": "sig-0.6.11-zig0.17.0.277105d",
+  "archive": "https://github.com/SB0LTD/sig/archive/0d06e290ebda938fa405d1ee89d0f11fc102521d.tar.gz",
+  "sha256": "a24c70007add3e4418b6dc5ae9e709cfca3bc9247d468f492d634bfc7ffc8611",
+  "stdlib_base_revision": "0d06e290ebda938fa405d1ee89d0f11fc102521d",
+  "compiler_release": "sig-0.6.12-zig0.17.0.0d06e29",
   "scope": "Hosted Sig public runtime and build support from the released compiler source; installed stdlib sources must match"
 }

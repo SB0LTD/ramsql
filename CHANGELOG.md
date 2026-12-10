@@ -78,11 +78,13 @@ claim). MySQL and SQL Server/TDS remain experimental.
   options. See
   [CAPACITY.md](CAPACITY.md#table-and-schema-memory-table-banks).
 
-- Built with Sig 0.6.11 (hosted SDKs, public runtime and the SB0 native
-  compiler source, 277105d), up from 0.6.7. 0.6.10 completed the native
+- Built with Sig 0.6.12 (hosted SDKs, public runtime and the SB0 native
+  compiler source, 0d06e29), up from 0.6.7. 0.6.10 completed the native
   aarch64-sb0 backend (vectors, integers to 4096 bits, threads and TLS,
-  128-bit atomics, Debug builds); 0.6.11 fixes four silent wrong-code bugs in
-  it found running the full server on Galaxy.
+  128-bit atomics, Debug builds); 0.6.11 and 0.6.12 fix five silent
+  wrong-code bugs in it found running the full server on Galaxy, the last of
+  which also made SB0X builds differ from run to run. The SB0X image is now
+  reproducible.
 - `--database-cluster` accepts `--auth-credentials-file` and
   `--auth-catalog-role` (with `--auth-verifier-file`) and PostgreSQL TLS.
   Each login binds a role of the database it names (roles, SQL-set passwords

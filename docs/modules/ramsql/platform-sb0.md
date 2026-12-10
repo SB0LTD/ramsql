@@ -18,7 +18,7 @@
 > Options come from the Boot Handoff Block argument block (APP.MFT `arg=`
 > lines, bytes 112..127 of the BHB) or, when absent, from arguments baked into
 > the image (`SB0_DEFAULT_ARGS`, `--sb0-arg`). Per-OS calls outside ZPM live in
-> `src/platform/host.sig`. Built with Sig 0.6.11, it passes
+> `src/platform/host.sig`. Built with Sig 0.6.12, it passes
 > `tools/test_sb0_server.py` on Galaxy (SCRAM over TLS/TCP, cancel, concurrent
 > clients, CHECKPOINT, hard kill and reboot, online backup); release CI cannot
 > boot Galaxy, so that evidence is local
