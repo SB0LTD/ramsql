@@ -913,18 +913,22 @@ const Client = struct {
                 cancelBackend(key); self.consume(16); self.closing = true; return;
             }
         }
-        if (!self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
-        if (!self.queuedSimpleQuery() and try self.dispatchRead(false)) return;
+        // While this serve turn holds the exclusive lane, its next frames
+        // stay on it: the shared gate cannot be taken under the lane.
+        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
+        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchRead(false)) return;
         const flushes = lazy_flushes;
-        lockStore();
+        if (lane_held) lane_held = false else lockStore();
         reactor_stats.exclusive += 1;
         // A writer entering the lane gave other sessions' lazy blocks their
         // transaction slots (flushLazyBlocks), installing their sessions.
         if (lazy_flushes != flushes) self.connection.installSession();
         var locked = true;
+        // The lane is kept for the turn's next frame (releaseLane): the
+        // Bind, Describe, Execute and Sync of one pipelined statement drain
+        // the readers once, not once per protocol message.
         defer if (locked) {
-            maybeCheckpoint();
-            unlockStore();
+            lane_held = true;
         };
         if (parallel) {
             store.interrupt_context = self;
@@ -1542,7 +1546,13 @@ const Client = struct {
         reactor_stats.turns += 1;
         var frames: usize = 0;
         while (frames < 32) : (frames += 1) {
-            if (self.sessionDeadline() != null) self.expireSessionTimeout(monotonicClock());
+            // Readers queued behind the lane get it back at least as often
+            // as a statement's own execution checkpoints yield it (RB-12).
+            if (lane_held and monotonicClock() >= next_reader_yield) releaseLane();
+            if (self.sessionDeadline() != null) {
+                releaseLane();
+                self.expireSessionTimeout(monotonicClock());
+            }
             if (self.socket == tcp.invalid_socket) return false;
             const before = self.input_len;
             const previous_output = self.output_len;
@@ -1553,16 +1563,20 @@ const Client = struct {
             const dispatched = self.dispatch();
             if (owner) |reader| execution_activity.leave(reader.slot);
             dispatched catch {
+                releaseLane();
                 self.close();
                 return false;
             };
             if (!self.closing and self.terminateRequested()) {
+                releaseLane();
                 self.applyTerminate(previous_output);
                 break;
             }
             self.noteUsage();
             if (self.blocked or (before == self.input_len and previous_output == self.output_len) or self.closing) break;
         }
+        // The lane a frame kept is released before anything else locks.
+        releaseLane();
         if (self.transport) |transport| {
             if (transport.peer_closed) {
                 if (self.blocked) { self.close(); return false; }
@@ -1872,6 +1886,18 @@ fn unlockStore() void {
         data_gate.unlockWrite();
         store_mutex.unlock();
     }
+}
+/// The exclusive lane a serve turn kept after a frame (Client.dispatch):
+/// its next frame runs on it without another reader drain. Released by
+/// releaseLane at the end of the turn, before anything else locks, and
+/// once readers have waited reader_yield_interval_ns.
+threadlocal var lane_held: bool = false;
+
+fn releaseLane() void {
+    if (!lane_held) return;
+    lane_held = false;
+    maybeCheckpoint();
+    unlockStore();
 }
 /// The store_mutex holder is between lockStore and unlockStore, including
 /// while it yields the data gate to readers at a checkpoint.

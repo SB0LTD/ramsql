@@ -113,6 +113,19 @@ published as a full release. Landed so far:
   16,384 row locks and 4,096 advisory locks.
 - CAPACITY.md's protocol limits now match the code: 256 named statements and 64
   portals per session, 65,535 bound parameters, 64 SQL PREPAREs per session.
+- Writers beside readers (capacity_concurrency, in progress): a pipelined
+  statement's Bind, Describe, Execute and Sync share one exclusive-lane
+  acquisition, so a writer waits for in-flight reads once per statement
+  instead of once per protocol message; the lane goes back to queued readers
+  within the same 1 ms bound as a statement's own checkpoints. A dimension
+  update that keeps each row's key and class values (ZPM) no longer
+  invalidates the fact-summary dictionaries over that dimension, so readers
+  stop rebuilding summaries after every customer update and stop holding
+  writers behind long reads. `tools/test_mixed_concurrency.py` adds a
+  single-row write phase (autocommit UPDATE/INSERT and short transactions)
+  under concurrent readers with a write-rate floor
+  (`--min-writes-per-second`, default 15, a stall guard) and exact counters across clean
+  and crash restarts. Writers still take the exclusive lane.
 
 ## 0.4.9
 
