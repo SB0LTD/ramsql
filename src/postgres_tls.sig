@@ -45,10 +45,7 @@ pub const Credentials = struct {
 };
 
 fn readFile(path: []const u8, buffer: []u8) !usize {
-    const file = try sig.io.Dir.cwd().openFile(.{}, path, .{});
-    defer file.close(.{});
-    var reader = file.reader(.{}, &.{});
-    return reader.interface.readSliceShort(buffer);
+    return @import("platform/host.sig").readSmallFile(path, buffer);
 }
 
 /// How a connection reaches its TLS handshake.

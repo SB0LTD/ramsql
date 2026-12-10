@@ -22,6 +22,13 @@ fn fatalPanic(message: []const u8, first_trace_address: ?usize) noreturn {
 /// ZPM worker_thread reads this: every reactor runs SQL on its own stack.
 pub const worker_stack_bytes: usize = server.worker_stack_bytes;
 
+/// Sig's std has no page size for aarch64-sb0 yet; SB0X pages are 4 KiB.
+/// Hosted targets keep std's defaults (identical to declaring nothing).
+pub const std_options: std.Options = if (@import("builtin").os.tag == .sb0)
+    .{ .page_size_min = 4096, .page_size_max = 4096 }
+else
+    .{};
+
 // All-zero backing (.bss in every build mode; `undefined` would be 0xaa
 // bytes in Debug), given defaults once by initDatabase (ZPM
 // mem_init.initFresh: only the non-zero parts): a `.{}` initializer would
@@ -262,7 +269,7 @@ fn serviceBody() u8 {
 /// `ramsql --health [--host H] [--port N] [--timeout-ms N] [--user U]`:
 /// exits 0 when a PostgreSQL listener answers a startup message, 1 when it
 /// is unreachable, does not answer in time, or is shutting down.
-fn health(args: *process.Argv_Iterator) !u8 {
+fn health(args: anytype) !u8 {
     var options: lifecycle.HealthOptions = .{};
     while (try args.next()) |arg| {
         // Decide by the name before reading the value: the iterator may
@@ -300,11 +307,18 @@ fn health(args: *process.Argv_Iterator) !u8 {
 fn run(init: std.process.Init.Minimal) !u8 {
     var args = process.Argv_Iterator.init(init.args.vector, &args_buf);
     _ = try args.next();
-    var pending_arg = try args.next();
-    if (pending_arg) |arg| if (same(arg, "--health")) return health(&args);
     if (@import("builtin").os.tag == .linux) {
         if (std.process.Environ.getPosix(init.environ, "NOTIFY_SOCKET")) |path| lifecycle.setNotifySocket(path);
     }
+    return runArguments(&args);
+}
+
+/// The command line after the program name. `args.next()` yields
+/// `?[:0]const u8` (hosted argv, or the SB0 argument block of
+/// platform/sb0_entry.sig).
+pub fn runArguments(args: anytype) !u8 {
+    var pending_arg = try args.next();
+    if (pending_arg) |arg| if (same(arg, "--health")) return health(args);
     var life: Lifecycle = .{};
     var options: server.Options = .{};
     var data_buffer: [4096]u8 = undefined;
@@ -331,7 +345,7 @@ fn run(init: std.process.Init.Minimal) !u8 {
         const arg = (if (pending_arg) |first| first else try args.next()) orelse break;
         pending_arg = null;
         // --log-level, --log-format, --stats-interval (monitor.sig).
-        if (try monitor.parseOption(arg, &args)) {
+        if (try monitor.parseOption(arg, args)) {
             has_server_options = true;
             continue;
         }
@@ -632,6 +646,14 @@ const MainRun = struct {
         };
     }
 };
+
+/// Native SB0 has no argv or C runtime start: the SB0X entry (`_start`)
+/// takes the Boot Handoff Block and runs the same option parser and server
+/// over its argument block. See platform/sb0_entry.sig.
+pub const sb0_entry = if (@import("builtin").os.tag == .sb0) @import("platform/sb0_entry.sig") else struct {};
+comptime {
+    if (@import("builtin").os.tag == .sb0) @export(&sb0_entry.start, .{ .name = "_start" });
+}
 
 pub fn main(init: std.process.Init.Minimal) void {
     var outcome: MainRun = .{ .init = init };

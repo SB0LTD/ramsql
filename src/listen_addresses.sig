@@ -28,7 +28,10 @@ pub const List = struct {
 
     pub const default: List = blk: {
         var list: List = .{};
-        list.entries[0] = .{ .address = .loopback_ipv4 };
+        // A native SB0 image has no loopback interface: its one interface is
+        // the device's (QEMU user networking forwards to it), so it binds
+        // that by default and --insecure-local stays refused.
+        list.entries[0] = .{ .address = if (@import("builtin").os.tag == .sb0) .any_ipv4 else .loopback_ipv4 };
         list.len = 1;
         break :blk list;
     };

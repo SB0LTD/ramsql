@@ -40,6 +40,8 @@ const database_registry = @import("database_registry");
 const database_catalog = @import("database_catalog.sig");
 const disk = @import("db_file");
 const postgres_tls = @import("postgres_tls.sig");
+/// Per-OS calls outside ZPM (sleep, peer address, path spelling).
+const host = @import("platform/host.sig");
 const monitor = @import("monitor.sig");
 const lifecycle = @import("lifecycle.sig");
 
@@ -181,7 +183,10 @@ pub const Options = struct {
     work_rows: usize = profile.work_rows,
     result_rows: usize = profile.result_rows,
     memory_budget: ?u64 = null,
-    os_headroom: ?u64 = null,
+    // Native SB0: the memory is the process heap Galaxy maps for this
+    // process alone (the kernel takes only thread TLS from it), so keep 1 MiB
+    // rather than a hosted OS's share.
+    os_headroom: ?u64 = if (@import("builtin").os.tag == .sb0) 1024 * 1024 else null,
     /// zoneinfo directory for named time zones (null: UTC, offsets and
     /// POSIX TZ strings only).
     timezone_dir: ?[]const u8 = default_timezone_dir,
@@ -356,11 +361,6 @@ fn entropySource(out: []u8) bool {
     return true;
 }
 
-var sleep_word: std.atomic.Value(u32) = .init(0);
-const DarwinSleep = struct {
-    extern "c" fn usleep(microseconds: c_uint) c_int;
-};
-
 /// The execution control of the statement this thread runs (dispatch and
 /// dispatchRead set it), for the sleep hook.
 threadlocal var running_control: ?*Raw.ExecutionControl = null;
@@ -433,39 +433,11 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
 /// execution checkpoint per step. Without this hook it would spin on the
 /// wall clock for the whole sleep.
 fn sleepMicroseconds(microseconds: u64) void {
-    const target = @import("builtin");
-    const bounded: u64 = @max(@min(microseconds, 1000000), 1);
-    if (target.os.tag == .linux) {
-        const request: std.os.linux.timespec = .{ .sec = @intCast(bounded / 1000000), .nsec = @intCast((bounded % 1000000) * 1000) };
-        _ = std.os.linux.nanosleep(&request, null);
-    } else if (target.os.tag == .macos) {
-        _ = DarwinSleep.usleep(@intCast(bounded));
-    } else {
-        // Nothing wakes this word: a bounded wait of at least 1 ms.
-        threads.waitForChange(&sleep_word, 0, @intCast(@max(bounded / 1000, 1)));
-    }
+    host.sleepMicroseconds(microseconds);
     // A checkpoint polls for cancel requests and statement_timeout only
     // every poll_interval (256) checkpoints, which would be 2.56 s of
     // sleep: poll at the next one, so both take effect within one step.
     if (running_control) |control| control.until_poll = 0;
-}
-
-const ThreadYield = struct {
-    extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
-    extern "c" fn sched_yield() c_int;
-};
-
-/// Offer the rest of this time slice to another runnable thread. Returns at
-/// once when none is runnable on this processor.
-fn yieldProcessor() void {
-    const target = @import("builtin");
-    if (target.os.tag == .linux) {
-        _ = std.os.linux.sched_yield();
-    } else if (target.os.tag == .windows) {
-        _ = ThreadYield.SwitchToThread();
-    } else if (target.os.tag == .macos) {
-        _ = ThreadYield.sched_yield();
-    } else std.atomic.spinLoopHint();
 }
 
 /// pg_stat_activity, pg_locks and the backend signal functions see every
@@ -955,7 +927,9 @@ const Client = struct {
     /// (0: none), so a request never spills into a reused slot.
     terminate_request: std.atomic.Value(u64) = .init(0),
     socket: tcp.Socket = tcp.invalid_socket,
-    connection: DB = .{ .store = store, .id = 0 },
+    // Client slots are zeroed page_region memory; acceptClient binds the
+    // store (connection.initInPlace), so no default store is ever read.
+    connection: DB = .{ .store = undefined, .id = 0 },
     /// The active member of `session`. Tag tests read this field: comparing
     /// the union by value (`session == .postgres`) copies the whole
     /// ~1.1 MiB session into the frame in Debug builds, which overflowed
@@ -1984,17 +1958,39 @@ const Client = struct {
 // `.{}` would embed each type's default image in the executable
 // (test_reviewer_runtime), and a zero fill would make all of the store
 // resident at once.
-var store_memory: [@sizeOf(Store)]u8 align(@alignOf(Store)) = @splat(0);
-var persistence_memory: [@sizeOf(Persistence)]u8 align(@alignOf(Persistence)) = @splat(0);
-var overflow_memory: [@sizeOf([capacity + 4]OverflowCancel)]u8 align(@alignOf(OverflowCancel)) = @splat(0);
-const store: *Store = @ptrCast(&store_memory);
-const persistence: *Persistence = @ptrCast(&persistence_memory);
+//
+// Native SB0 caps an image (code, data and .bss) at 124 MiB and the store
+// alone is larger at the hosted profile, so there the three live in one
+// page_region reservation (the kernel's memory objects, zero-filled like
+// .bss) taken by the first resetGlobals; the pointers are set then.
+const globals_in_region = @import("builtin").os.tag == .sb0;
+const store_bytes = if (globals_in_region) 0 else @sizeOf(Store);
+const persistence_bytes = if (globals_in_region) 0 else @sizeOf(Persistence);
+const overflow_bytes = if (globals_in_region) 0 else @sizeOf([capacity + 4]OverflowCancel);
+var store_memory: [store_bytes]u8 align(@alignOf(Store)) = @splat(0);
+var persistence_memory: [persistence_bytes]u8 align(@alignOf(Persistence)) = @splat(0);
+var overflow_memory: [overflow_bytes]u8 align(@alignOf(OverflowCancel)) = @splat(0);
+var store: *Store = if (globals_in_region) undefined else @ptrCast(&store_memory);
+var persistence: *Persistence = if (globals_in_region) undefined else @ptrCast(&persistence_memory);
 var globals_fresh = true;
+var globals_region: pages.Region = .{};
+
+/// SB0: the store, persistence and overflow queue in one reservation.
+fn reserveGlobals() !void {
+    const persistence_at = std.mem.alignForward(usize, @sizeOf(Store), @alignOf(Persistence));
+    const overflow_at = std.mem.alignForward(usize, persistence_at + @sizeOf(Persistence), @alignOf(OverflowCancel));
+    globals_region = try pages.reserve(overflow_at + @sizeOf([capacity + 4]OverflowCancel));
+    const base = globals_region.bytes.ptr;
+    store = @ptrCast(@alignCast(base));
+    persistence = @ptrCast(@alignCast(base + persistence_at));
+    overflow_cancels = @ptrCast(@alignCast(base + overflow_at));
+}
 
 /// Defaults of the large globals, without a default image. The first call
 /// of the process finds them still all zero (.bss) and writes only their
 /// non-zero defaults (initFresh); a later one resets them in place.
-fn resetGlobals() void {
+fn resetGlobals() !void {
+    if (globals_in_region and globals_fresh) try reserveGlobals();
     if (globals_fresh) {
         store.initFresh();
         Store.mem_init.initFresh(Persistence, persistence);
@@ -2276,7 +2272,7 @@ const image_flush_bytes: usize = 256 * 1024;
 const image_staging_bytes: usize = 1024 * 1024;
 var image_flush_error: ?anyerror = null;
 /// Store time the image takes before letting waiting writers in.
-const image_quantum_ns: i64 = 500 * std.time.ns_per_us;
+const image_quantum_ns: i64 = 500 * 1000;
 var image_held_since: i64 = 0;
 
 fn abandonBackground(err: anyerror) void {
@@ -2871,7 +2867,7 @@ const OverflowCancel = struct {
     }
 };
 // In overflow_memory; resetGlobals sets the defaults (no 4 MiB image).
-const overflow_cancels: *[capacity + 4]OverflowCancel = @ptrCast(&overflow_memory);
+var overflow_cancels: *[capacity + 4]OverflowCancel = if (globals_in_region) undefined else @ptrCast(&overflow_memory);
 /// A pre-startup socket that has sent nothing for this long may be replaced
 /// by a new connection when the queue is full (RB-22). Clients send their
 /// SSLRequest or StartupMessage immediately, so silent sockets cannot crowd
@@ -2973,7 +2969,13 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
         }
         if (pg.parseCancel(client.input[0..client.input_len])) |key| {
             cancelBackend(key);
-            client.close();
+            // Over TLS, end with close_notify as PostgreSQL does: libpq fails
+            // a cancel whose TLS stream just stops ("unexpected eof").
+            if (client.transport != null) {
+                client.input_len = 0;
+                client.closing = true;
+                client.flush() catch client.close();
+            } else client.close();
         }
     }
 }
@@ -3432,7 +3434,7 @@ const Reactor = struct {
                     const before = sig.os.clockMonotonicNs();
                     if (before >= until) break;
                     reactor_stats.yields += 1;
-                    yieldProcessor();
+                    threads.yieldProcessor();
                     // Nothing else wanted this processor: pace the next
                     // probe with pause hints instead of back-to-back system
                     // calls, leaving a sibling hardware thread its units.
@@ -4836,28 +4838,7 @@ pub fn describeMachine(requested:Options) !void {
     }
     try writeStorageDetails(out, options, &plan, read_payload);
 }
-/// Absolute spelling of a data path for operator messages; the file need not
-/// exist. Falls back to `path` itself when it cannot be resolved into `out`.
-fn absolutePath(path: []const u8, out: *[4096]u8) []const u8 {
-    const target = @import("builtin");
-    if (target.os.tag == .windows) {
-        var wide: [4096]u16 = undefined;
-        var full: [4096]u16 = undefined;
-        if (path.len >= wide.len) return path;
-        const len = std.unicode.utf8ToUtf16Le(&wide, path) catch return path;
-        wide[len] = 0;
-        const bytes = std.os.windows.ntdll.RtlGetFullPathName_U(wide[0..len :0].ptr, full.len * 2, &full, null);
-        if (bytes == 0 or bytes >= full.len * 2) return path;
-        return out[0 .. sig.os.wideToUtf8(full[0 .. bytes / 2], out) orelse return path];
-    }
-    if (path.len != 0 and path[0] == '/') return path;
-    var cwd: [4096]u8 = undefined;
-    const cwd_len = if (target.os.tag == .linux and !target.link_libc) blk: {
-        if (std.os.linux.errno(std.os.linux.getcwd(&cwd, cwd.len)) != .SUCCESS) return path;
-        break :blk std.mem.indexOfScalar(u8, &cwd, 0) orelse return path;
-    } else (sig.process.getCwd(&cwd) catch return path).len;
-    return sig.fs.joinPath(out, &.{ cwd[0..cwd_len], path }) catch path;
-}
+const absolutePath = host.absolutePath;
 
 fn dataNotice(path: []const u8, state: []const u8) void {
     const stderr = sig.io.File.stderr();
@@ -5301,10 +5282,7 @@ fn configureStore(target: *Store, options: Options) void {
 }
 
 fn readCredentialFile(path: []const u8, buffer: []u8) ![]u8 {
-    const file = try sig.io.Dir.cwd().openFile(.{}, path, .{});
-    defer file.close(.{});
-    var reader = file.reader(.{}, &.{});
-    const used = try reader.interface.readSliceShort(buffer);
+    const used = try host.readSmallFile(path, buffer);
     if (used == 0 or used == buffer.len) return error.InvalidVerifier;
     return buffer[0..used];
 }
@@ -5460,7 +5438,7 @@ pub fn run(requested: Options) !void {
 
 fn runServer(requested: Options) !void {
     pages.transparent_huge_pages = requested.huge_pages;
-    resetGlobals();
+    try resetGlobals();
     selected_postgres_compat = requested.postgres_compat;
     var options = requested;
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
@@ -5743,7 +5721,7 @@ fn runServer(requested: Options) !void {
 
 /// Offline backup validates/replays the existing source before publishing a copy.
 pub fn bootstrapCheckpoint(options: Options) !void {
-    resetGlobals();
+    try resetGlobals();
     if (options.checkpoint_stem == null or options.checkpoint_id == null or options.checkpoint_every != 0 or
         options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
     const plan = try storagePlan(options);
@@ -5764,7 +5742,7 @@ pub fn bootstrapCheckpoint(options: Options) !void {
 /// server may keep running. Needs only the transaction buffer, never the
 /// table storage, so the host does not hold a second copy of the database.
 pub fn backupCheckpoint(options: Options, target: []const u8) !@import("persistence.sig").BackupPoint {
-    resetGlobals();
+    try resetGlobals();
     const stem = options.checkpoint_stem orelse return error.InvalidServerOptions;
     if (options.checkpoint_id == null or options.checkpoint_every != 0 or options.memory or options.create_data or
         options.database_cluster or options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
@@ -5776,7 +5754,7 @@ pub fn backupCheckpoint(options: Options, target: []const u8) !@import("persiste
 }
 
 pub fn backup(options: Options, target: []const u8) !void {
-    resetGlobals();
+    try resetGlobals();
     if (options.checkpoint_stem != null) return error.InvalidServerOptions;
     if (options.memory or options.database_cluster or options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
     _ = try initializeMemory(options);

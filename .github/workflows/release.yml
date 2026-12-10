@@ -338,7 +338,10 @@ jobs:
             slug="aarch64-sb0-$format"
             directory=".sig-cache/release/$slug"
             binary="$directory/bin/ramsql.$format"
-            python tools/build_sb0.py --format "$format" --optimize ReleaseSmall --output "$binary"
+            # SB0X ships the transitional channel session until the full
+            # server (build_sb0.py's default SB0X app) compiles natively and
+            # passes tools/test_sb0_server.py; SB0K is always the UART session.
+            python tools/build_sb0.py --format "$format" --app channel --optimize ReleaseSmall --output "$binary"
             python tools/test_sb0.py --format "$format" --image "$binary" --report "$directory/runtime-test.json"
             python tools/package_release.py package --target "$slug" --binary "$binary" --output "dist/$slug" \
               --revision "$SOURCE_REVISION" --source-date-epoch "$SOURCE_DATE_EPOCH" --optimize ReleaseSmall \
