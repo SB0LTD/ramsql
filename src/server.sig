@@ -183,7 +183,10 @@ pub const Options = struct {
     work_rows: usize = profile.work_rows,
     result_rows: usize = profile.result_rows,
     memory_budget: ?u64 = null,
-    os_headroom: ?u64 = null,
+    // Native SB0: the memory is the process heap Galaxy maps for this
+    // process alone (the kernel takes only thread TLS from it), so keep 1 MiB
+    // rather than a hosted OS's share.
+    os_headroom: ?u64 = if (@import("builtin").os.tag == .sb0) 1024 * 1024 else null,
     /// zoneinfo directory for named time zones (null: UTC, offsets and
     /// POSIX TZ strings only).
     timezone_dir: ?[]const u8 = default_timezone_dir,
@@ -924,7 +927,9 @@ const Client = struct {
     /// (0: none), so a request never spills into a reused slot.
     terminate_request: std.atomic.Value(u64) = .init(0),
     socket: tcp.Socket = tcp.invalid_socket,
-    connection: DB = .{ .store = store, .id = 0 },
+    // Client slots are zeroed page_region memory; acceptClient binds the
+    // store (connection.initInPlace), so no default store is ever read.
+    connection: DB = .{ .store = undefined, .id = 0 },
     /// The active member of `session`. Tag tests read this field: comparing
     /// the union by value (`session == .postgres`) copies the whole
     /// ~1.1 MiB session into the frame in Debug builds, which overflowed
@@ -1953,17 +1958,39 @@ const Client = struct {
 // `.{}` would embed each type's default image in the executable
 // (test_reviewer_runtime), and a zero fill would make all of the store
 // resident at once.
-var store_memory: [@sizeOf(Store)]u8 align(@alignOf(Store)) = @splat(0);
-var persistence_memory: [@sizeOf(Persistence)]u8 align(@alignOf(Persistence)) = @splat(0);
-var overflow_memory: [@sizeOf([capacity + 4]OverflowCancel)]u8 align(@alignOf(OverflowCancel)) = @splat(0);
-const store: *Store = @ptrCast(&store_memory);
-const persistence: *Persistence = @ptrCast(&persistence_memory);
+//
+// Native SB0 caps an image (code, data and .bss) at 124 MiB and the store
+// alone is larger at the hosted profile, so there the three live in one
+// page_region reservation (the kernel's memory objects, zero-filled like
+// .bss) taken by the first resetGlobals; the pointers are set then.
+const globals_in_region = @import("builtin").os.tag == .sb0;
+const store_bytes = if (globals_in_region) 0 else @sizeOf(Store);
+const persistence_bytes = if (globals_in_region) 0 else @sizeOf(Persistence);
+const overflow_bytes = if (globals_in_region) 0 else @sizeOf([capacity + 4]OverflowCancel);
+var store_memory: [store_bytes]u8 align(@alignOf(Store)) = @splat(0);
+var persistence_memory: [persistence_bytes]u8 align(@alignOf(Persistence)) = @splat(0);
+var overflow_memory: [overflow_bytes]u8 align(@alignOf(OverflowCancel)) = @splat(0);
+var store: *Store = if (globals_in_region) undefined else @ptrCast(&store_memory);
+var persistence: *Persistence = if (globals_in_region) undefined else @ptrCast(&persistence_memory);
 var globals_fresh = true;
+var globals_region: pages.Region = .{};
+
+/// SB0: the store, persistence and overflow queue in one reservation.
+fn reserveGlobals() !void {
+    const persistence_at = std.mem.alignForward(usize, @sizeOf(Store), @alignOf(Persistence));
+    const overflow_at = std.mem.alignForward(usize, persistence_at + @sizeOf(Persistence), @alignOf(OverflowCancel));
+    globals_region = try pages.reserve(overflow_at + @sizeOf([capacity + 4]OverflowCancel));
+    const base = globals_region.bytes.ptr;
+    store = @ptrCast(@alignCast(base));
+    persistence = @ptrCast(@alignCast(base + persistence_at));
+    overflow_cancels = @ptrCast(@alignCast(base + overflow_at));
+}
 
 /// Defaults of the large globals, without a default image. The first call
 /// of the process finds them still all zero (.bss) and writes only their
 /// non-zero defaults (initFresh); a later one resets them in place.
-fn resetGlobals() void {
+fn resetGlobals() !void {
+    if (globals_in_region and globals_fresh) try reserveGlobals();
     if (globals_fresh) {
         store.initFresh();
         Store.mem_init.initFresh(Persistence, persistence);
@@ -2840,7 +2867,7 @@ const OverflowCancel = struct {
     }
 };
 // In overflow_memory; resetGlobals sets the defaults (no 4 MiB image).
-const overflow_cancels: *[capacity + 4]OverflowCancel = @ptrCast(&overflow_memory);
+var overflow_cancels: *[capacity + 4]OverflowCancel = if (globals_in_region) undefined else @ptrCast(&overflow_memory);
 /// A pre-startup socket that has sent nothing for this long may be replaced
 /// by a new connection when the queue is full (RB-22). Clients send their
 /// SSLRequest or StartupMessage immediately, so silent sockets cannot crowd
@@ -2942,7 +2969,13 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
         }
         if (pg.parseCancel(client.input[0..client.input_len])) |key| {
             cancelBackend(key);
-            client.close();
+            // Over TLS, end with close_notify as PostgreSQL does: libpq fails
+            // a cancel whose TLS stream just stops ("unexpected eof").
+            if (client.transport != null) {
+                client.input_len = 0;
+                client.closing = true;
+                client.flush() catch client.close();
+            } else client.close();
         }
     }
 }
@@ -5405,7 +5438,7 @@ pub fn run(requested: Options) !void {
 
 fn runServer(requested: Options) !void {
     pages.transparent_huge_pages = requested.huge_pages;
-    resetGlobals();
+    try resetGlobals();
     selected_postgres_compat = requested.postgres_compat;
     var options = requested;
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
@@ -5688,7 +5721,7 @@ fn runServer(requested: Options) !void {
 
 /// Offline backup validates/replays the existing source before publishing a copy.
 pub fn bootstrapCheckpoint(options: Options) !void {
-    resetGlobals();
+    try resetGlobals();
     if (options.checkpoint_stem == null or options.checkpoint_id == null or options.checkpoint_every != 0 or
         options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
     const plan = try storagePlan(options);
@@ -5709,7 +5742,7 @@ pub fn bootstrapCheckpoint(options: Options) !void {
 /// server may keep running. Needs only the transaction buffer, never the
 /// table storage, so the host does not hold a second copy of the database.
 pub fn backupCheckpoint(options: Options, target: []const u8) !@import("persistence.sig").BackupPoint {
-    resetGlobals();
+    try resetGlobals();
     const stem = options.checkpoint_stem orelse return error.InvalidServerOptions;
     if (options.checkpoint_id == null or options.checkpoint_every != 0 or options.memory or options.create_data or
         options.database_cluster or options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
@@ -5721,7 +5754,7 @@ pub fn backupCheckpoint(options: Options, target: []const u8) !@import("persiste
 }
 
 pub fn backup(options: Options, target: []const u8) !void {
-    resetGlobals();
+    try resetGlobals();
     if (options.checkpoint_stem != null) return error.InvalidServerOptions;
     if (options.memory or options.database_cluster or options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
     _ = try initializeMemory(options);

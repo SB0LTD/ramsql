@@ -32,7 +32,7 @@ def dependency():
     return url, digest, revision.group(1)
 
 
-def resolve_zpm(override=None):
+def resolve_zpm(override=None, unverified=None):
     url, digest, revision = dependency()
     if override:
         source = Path(override).resolve()
@@ -43,6 +43,9 @@ def resolve_zpm(override=None):
         if tracked:
             raise RuntimeError("--zpm-root has modified tracked source; build the verified archive instead")
         return source
+    if unverified:
+        # Development only: a ZPM source tree as it is (no git, no pin check).
+        return Path(unverified).resolve()
     cache = ROOT / ".sig-cache" / "native-dependencies" / digest
     archive = cache / "zpm.tar.gz"
     source = cache / f"zpm-{revision}"
@@ -75,6 +78,8 @@ SERVER_MODULES = {
     "mysql": ("src/db/mysql.sig", ("scram",)),
     "tds": ("src/db/tds.sig", ("scram",)),
     "tcp_server": ("src/platform/tcp_server.sig", ()),
+    "tcp_client": ("src/platform/tcp_client.sig", ("tcp_server",)),
+    "process_lifecycle": ("src/platform/process_lifecycle.sig", ()),
     "db_store": ("src/db/store.sig", ()),
     "database_registry": ("src/db/database_registry.sig", ()),
     "scram": ("src/db/scram.sig", ()),
@@ -103,25 +108,42 @@ SERVER_MODULES = {
     "chacha20poly1305": ("src/core/crypto/chacha20poly1305.sig", ()),
     "x25519": ("src/core/crypto/x25519.sig", ()),
     "tls13_keys": ("src/core/crypto/tls13_keys.sig", ("hkdf", "hmac", "sha256")),
-    "sb0_stream": ("src/platform/sb0_stream.sig", ()),
+    # The SB0 system-call adapter and the ABI it speaks (ZPM
+    # tools/check_sb0_platform.sh): every platform module with an SB0
+    # backend imports `sb0_sys`, wired below (SB0_PLATFORM_MODULES).
+    "sb0_sys": ("src/platform/sb0/sys.sig", ("sb0_abi",)),
+    "sb0_abi": ("src/platform/sb0/abi_v0.sig", ()),
 }
+SB0_PLATFORM_MODULES = ("db_file", "tcp_server", "entropy", "wall_clock", "page_region", "worker_thread", "machine_resources")
 SERVER_ROOT_IMPORTS = ("ramsql", "sig", "sql", "postgres", "postgres_tls_stream", "mysql", "tds", "tcp_server", "db_store",
                        "database_registry", "scram", "durable_log", "db_file", "snapshot_envelope", "checkpoint_manifest",
                        "entropy", "wall_clock", "profile", "page_region", "worker_thread", "lane_pool", "machine_resources",
-                       "resource_budget", "budgeted_region", "sb0_stream", "sb0_args")
+                       "resource_budget", "budgeted_region", "tcp_client", "process_lifecycle", "sb0_sys", "sb0_args")
 
 # Native SB0 capacity profile: build.sig's -D options, applied over its
-# defaults. Per-column bit sets are integers one bit per column wide, and the
-# self-hosted AArch64 backend (the only one serving aarch64-sb0) lowers
-# @ctz/@clz only up to 128 bits and no integer wider than 1024 bits, so
-# columns stay at 128 here (hosted: 1600) until it does.
-SB0_PROFILE = {"columns": 128, "projection-columns": 128}
+# defaults: the hosted profile (table banks, 1600 columns per table) with 256
+# table slots and 4096 row locks. Galaxy gives a process one 240 MiB heap
+# (compat window at 0x8100_0000) for its memory objects, reactor stack and
+# TLS; the hosted 4096 slots and 16384 locks need a 152 MiB Store and >64 MiB
+# of schema memory before any table exists. Here the Store is 96 MiB.
+SB0_PROFILE = {"tables": 256, "row-locks": 4096}
+
+# Runtime budgets that fit the rest of that heap.
+# SB0 backs every reservation at once (no lazily committed address space),
+# so the 44 MiB fact-summary cache is off, and each client's result and
+# response buffers with their admission share (about 25 MiB at 512 result
+# rows and 1 MiB values) are cut to about 10 MiB: 64 result rows, 256 KiB
+# values. Startup regions come to about 56 MiB, which leaves the 116 MiB
+# budget room for five clients at once.
+SB0_CAPACITY_ARGS = ("--max-clients", "6", "--rows", "1024", "--work-rows", "256", "--result-rows", "64",
+                     "--cursor-rows", "256", "--table-memory", "8MiB", "--value-heap-bytes", "4MiB",
+                     "--value-scratch-bytes", "2MiB", "--max-value-bytes", "256KiB", "--fact-summaries", "0")
 
 # Arguments baked into the image, used when the Boot Handoff Block carries no
 # argument block (src/platform/sb0_entry.sig): a durable PostgreSQL server
 # with SCRAM on the device interface. File names address ZPM db_file extents.
 SB0_DEFAULT_ARGS = ("--serve", "--workers", "1", "--data", "ramsql.wal", "--create-data",
-                    "--auth-user", "ramsql", "--auth-verifier-file", "ramsql.scram")
+                    "--auth-user", "ramsql", "--auth-verifier-file", "ramsql.scram", *SB0_CAPACITY_ARGS)
 
 CAPACITY_OPTION = re.compile(r'\.\{ \.name = "([^"]+)", \.field = "([^"]+)", \.help = "[^"]*", '
                              r'\.default = (\d+), \.min = (\d+), \.max = (\d+) \}')
@@ -210,9 +232,11 @@ def server_command(args, zpm, cache, output):
     args_path.write_text("pub const arguments = [_][:0]const u8{ " +
                          "".join(json.dumps(argument) + ", " for argument in arguments) + "};\n", encoding="utf-8")
     library = sig_library(args)
-    # SB0 runs SQL on the process stack (no worker threads): the reactor stack
-    # server.sig would give a worker, plus 1 MiB for the entry, in whole MiB.
-    stack_bytes = (stack + 2 * 1024 * 1024 - 1) // (1024 * 1024) * (1024 * 1024)
+    # SB0 runs SQL on one reactor (no worker threads), on a stack of
+    # server.worker_stack_bytes (`stack`, larger than Galaxy's 16 MiB process
+    # stack cap) that platform/sb0_entry.sig reserves from page_region. The
+    # process stack only carries the entry.
+    stack_bytes = 1024 * 1024
     command = [args.sig, "build-exe", "-target", "aarch64-sb0", "-mcpu=baseline", "-O" + args.optimize,
                "--stack", str(stack_bytes), "-fno-stack-check", "-fno-stack-protector", "-fno-unwind-tables", "-fstrip",
                "-ffunction-sections"]
@@ -221,7 +245,8 @@ def server_command(args, zpm, cache, output):
     for name in SERVER_ROOT_IMPORTS:
         command += ["--dep", name]
     command.append(f"-Mroot={ROOT / 'src/main.sig'}")
-    modules = {name: (str(zpm / path), deps) for name, (path, deps) in SERVER_MODULES.items()}
+    modules = {name: (str(zpm / path), deps + (("sb0_sys",) if name in SB0_PLATFORM_MODULES else ()))
+               for name, (path, deps) in SERVER_MODULES.items()}
     modules["ramsql"] = (str(ROOT / "src/root.sig"), ("sql",))
     modules["sig"] = (str(library / "sig/sig.sig"), ())
     modules["profile"] = (str(profile_path), ())
@@ -231,7 +256,7 @@ def server_command(args, zpm, cache, output):
             command += ["--dep", dep]
         command.append(f"-M{name}={path}")
     command.append(f"-femit-bin={output}")
-    return command, stack_bytes, arguments
+    return command, (stack_bytes, stack), arguments
 
 
 def channel_command(args, zpm, cache, output):
@@ -268,6 +293,8 @@ def main():
                         help="server: one argument baked into the image (repeat; replaces the defaults)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--zpm-root", type=Path, help="exact manifest-pinned clean ZPM checkout")
+    parser.add_argument("--zpm-unverified", type=Path,
+                        help="development only: build against this ZPM source tree as it is (the metadata says so)")
     parser.add_argument("--sig", default=os.environ.get("SIG", "sig"))
     parser.add_argument("--sig-lib-dir", type=Path, default=os.environ.get("SIG_LIB_DIR"))
     parser.add_argument("--optimize", choices=("Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"), default="ReleaseSmall")
@@ -277,7 +304,7 @@ def main():
         parser.error("SB0K is the privileged UART boot profile; it carries only the channel session")
     if app != "server" and args.sb0_arg:
         parser.error("--sb0-arg applies to the server image")
-    zpm = resolve_zpm(args.zpm_root)
+    zpm = resolve_zpm(args.zpm_root, args.zpm_unverified)
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     cache = ROOT / ".sig-cache" / "native-options" / f"{args.format}-{app}"
@@ -298,7 +325,8 @@ def main():
     if app == "server":
         capabilities = {"program": "src/main.sig", "postgres_wire": True, "mysql_wire": True, "tds_wire": True,
                         "transport": "tcp", "tcp": True, "durable_storage": True, "scram": True, "tls": True,
-                        "in_memory": False, "reactors": 1, "threads": False, "stack_bytes": stack_bytes,
+                        "in_memory": False, "reactors": 1, "threads": False, "process_stack_bytes": stack_bytes[0],
+                        "reactor_stack_bytes": stack_bytes[1],
                         "capacity_profile": SB0_PROFILE,
                         "options": {"runtime": "Boot Handoff Block argument block (APP.MFT arg= lines)",
                                     "baked": arguments}}
@@ -308,7 +336,8 @@ def main():
                         "in_memory": True, "tcp": False, "durable_storage": False, "scram": False,
                         "role": "SB0K UART boot profile" if args.format == "sb0k" else "transitional SB0X channel session"}
     metadata = {"target": "aarch64-sb0", "format": args.format, "app": app, "sig": version, "optimize": args.optimize,
-                "zpm_revision": revision, "zpm_archive_sha256": digest,
+                "zpm_revision": revision if not args.zpm_unverified else "unverified:" + str(zpm),
+                "zpm_archive_sha256": digest if not args.zpm_unverified else None,
                 "image_sha256": hashlib.sha256(image).hexdigest(), "image_bytes": len(image),
                 "capabilities": capabilities}
     output.with_suffix(output.suffix + ".json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
