@@ -9,7 +9,14 @@ Inputs (Galaxy's server artifact, galaxy/scripts/build-server-artifact.sh):
   --stick        stick.img (UEFI loader + Galaxy kernel) the twin boots
   --galaxy-root  a Galaxy checkout, for galaxy/bench/qemu.sh (edk2 twin)
   --image        a prebuilt ramsql.sbx (else tools/build_sb0.py builds one)
-Without --stick it skips with a clear message and exit status 0.
+Without --stick it skips with a clear message and exit status 0. The report
+names the exact image (SHA-256) and its header layout; a release commits
+passed ones in compatibility/evidence/sb0x-server-runtime.json ("reports").
+
+--evidence REPORT (release CI, which cannot boot Galaxy): no boot; check
+--image against the header limits Galaxy's loader enforces and require that
+REPORT is a passed run of exactly that image, then write it to --report as
+the package's runtime evidence.
 
 App disk (galaxy sb0_app_loader.sig, sb0_server_storage.sig): a 32 MiB FAT16
 volume with APP.SBX and APP.MFT (profile=server, one arg= line per server
@@ -20,6 +27,7 @@ with ZPM tools/sb0_block_fs_seed.sig, built from the pinned ZPM for the host.
 Needs mkfs.fat and mtools, openssl and psycopg.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -27,6 +35,7 @@ import signal
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,6 +51,75 @@ HOST_PORT = 15432
 PASSWORD = "sb0-native-secret"
 CHECKPOINT_ID = "5b0" + "0" * 29
 GALAXY_IMAGE_CEILING = 32 * 1024 * 1024  # galaxy sb0_app_loader: disk-app SB0X file
+# galaxy sb0_address_space: header image_size must fit IMAGE_BASE (4 MiB) up
+# to the board's user_image_limit (128 MiB on QEMU virt and Galaxy's boards).
+GALAXY_IMAGE_BASE = 0x0040_0000
+GALAXY_USER_IMAGE_LIMIT = 0x0800_0000
+EVIDENCE_KEYS = ("suite", "status", "passed", "image_sha256", "image_bytes", "boots", "assertions")
+
+
+def image_layout(image):
+    """The SB0X header checks Galaxy's loader makes before running an app:
+    format and ABI, a sane segment table, the file under the loader's 32 MiB
+    buffer and the runtime size inside the user image window."""
+    if len(image) < 64 or image[:4] != b"SB0X":
+        raise ValueError("not an SB0X image")
+    if image[4] != 1 or image[5] != 0 or struct.unpack_from("<H", image, 6)[0] > 1:
+        raise ValueError("unsupported SB0X ABI")
+    entry, = struct.unpack_from("<Q", image, 8)
+    count, = struct.unpack_from("<H", image, 16)
+    memory_size, = struct.unpack_from("<Q", image, 32)
+    if not 1 <= count <= 8 or 64 + count * 40 > len(image):
+        raise ValueError("invalid SB0X segment table")
+    segments = []
+    for index in range(count):
+        file_at, virtual, file_size, mem_size, flags, reserved = struct.unpack_from("<QQQQII", image, 64 + index * 40)
+        if (reserved or flags & ~7 or file_size > mem_size or virtual + mem_size > memory_size
+                or file_at + file_size > len(image)):
+            raise ValueError(f"invalid SB0X segment {index}")
+        segments.append({"file_bytes": file_size, "memory_bytes": mem_size, "flags": flags})
+    if entry >= memory_size:
+        raise ValueError("SB0X entry outside the image")
+    if len(image) > GALAXY_IMAGE_CEILING:
+        raise ValueError(f"SB0X file is {len(image)} bytes, over Galaxy's {GALAXY_IMAGE_CEILING}-byte app loader buffer")
+    if GALAXY_IMAGE_BASE + memory_size > GALAXY_USER_IMAGE_LIMIT:
+        raise ValueError(f"SB0X runtime size {memory_size} does not fit Galaxy's user image window")
+    return {"image_bytes": len(image), "image_memory_bytes": memory_size, "segments": segments,
+            "galaxy_file_ceiling": GALAXY_IMAGE_CEILING,
+            "galaxy_window_bytes": GALAXY_USER_IMAGE_LIMIT - GALAXY_IMAGE_BASE}
+
+
+def check_evidence(image, image_path, evidence_path, report_path):
+    """CI cannot boot Galaxy, so the release ships local Galaxy runs of exact
+    images. EVIDENCE is one passed report or {"reports": [...]}: one per image
+    the pinned native compiler has been seen to produce from this source (it
+    does not yet build reproducibly). The image CI built must pass the header
+    checks and carry the SHA-256 of a passed run, otherwise the evidence is
+    stale and the release stops."""
+    layout = image_layout(image)
+    digest = hashlib.sha256(image).hexdigest()
+    document = json.loads(evidence_path.read_text(encoding="utf-8"))
+    reports = document.get("reports", [document]) if isinstance(document, dict) else []
+    for evidence in reports:
+        missing = [key for key in EVIDENCE_KEYS if key not in evidence]
+        if (missing or evidence["suite"] != "sb0x-server" or evidence["passed"] is not True
+                or evidence["status"] != "passed"):
+            raise SystemExit(f"{evidence_path}: not a passed sb0x-server report (missing {missing})")
+    matching = [evidence for evidence in reports if evidence["image_sha256"] == digest]
+    if not matching:
+        tested = ", ".join(evidence["image_sha256"] for evidence in reports) or "none"
+        raise SystemExit(f"{image_path} (sha256 {digest}) is not an image {evidence_path} tested ({tested}): "
+                         "run tools/test_sb0_server.py on Galaxy with this image and commit its report "
+                         "before releasing")
+    result = dict(matching[0])
+    result["ci_check"] = {"image_header_and_galaxy_limits": "passed", "image_sha256_matches_evidence": "passed",
+                          "evidence": str(evidence_path), **layout}
+    print(json.dumps({"suite": "sb0x-server", "passed": True, "image_sha256": digest,
+                      "evidence": str(evidence_path)}), flush=True)
+    if report_path:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return 0
 
 
 def skip(report, reason):
@@ -257,7 +335,16 @@ def main():
     parser.add_argument("--boot-timeout", type=float, default=900.0)
     parser.add_argument("--keep", type=Path, help="keep the disk and serial logs in this directory")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--evidence", type=Path,
+                        help="no Galaxy boot: check --image's header and Galaxy limits and that this passed "
+                             "report tested exactly that image, then write it (plus the checks) to --report")
+    parser.add_argument("--provenance", action="append", default=[], metavar="KEY=VALUE",
+                        help="recorded in the report (compiler, Galaxy and source revisions)")
     args = parser.parse_args()
+    if args.evidence:
+        if not args.image:
+            raise SystemExit("--evidence needs --image")
+        return check_evidence(args.image.read_bytes(), args.image, args.evidence, args.report)
     if not args.stick:
         return skip(args.report, "no Galaxy server artifact (--stick or SB0_GALAXY_STICK, from "
                                  "galaxy/scripts/build-server-artifact.sh)")
@@ -283,9 +370,7 @@ def main():
                 command += ["--sig-lib-dir", str(args.sig_lib_dir)]
             subprocess.run(command, cwd=ROOT, check=True)
         image = image_path.read_bytes()
-        assert image[:4] == b"SB0X", "not an SB0X image"
-        if len(image) > GALAXY_IMAGE_CEILING:
-            print(f"warning: ramsql.sbx is {len(image)} bytes, over the Galaxy loader's {GALAXY_IMAGE_CEILING}", flush=True)
+        layout = image_layout(image)
         import build_sb0  # noqa: E402
         zpm = args.zpm_root.resolve() if args.zpm_root else build_sb0.resolve_zpm()
         seed_tool = build_seed_tool(zpm, args.host_sig, work)
@@ -341,9 +426,17 @@ def main():
     finally:
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
-    result = {"suite": "sb0x-server", "pass": True, "status": "passed", "boots": counts["boots"],
+    provenance = dict(item.split("=", 1) for item in args.provenance)
+    build_info = args.stick.parent / "BUILD-INFO"
+    if build_info.is_file():
+        provenance["galaxy_build_info"] = build_info.read_text(encoding="utf-8").strip().splitlines()
+    result = {"suite": "sb0x-server", "pass": True, "passed": True, "status": "passed", "boots": counts["boots"],
               "assertions": counts["assertions"], "seconds": round(time.monotonic() - started, 3),
-              "image_bytes": len(image), "stick": str(args.stick)}
+              "image_sha256": hashlib.sha256(image).hexdigest(), **layout,
+              "stick_sha256": hashlib.sha256(args.stick.read_bytes()).hexdigest(),
+              "tests": ["scram-tls-tcp", "cancel", "concurrent-clients", "checkpoint", "hard-kill-reboot-keeps-rows",
+                        "online-backup-boots"],
+              "provenance": provenance}
     print(json.dumps(result), flush=True)
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

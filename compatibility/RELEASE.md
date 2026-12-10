@@ -63,8 +63,12 @@ The bundle records exact-image PostgreSQL qualification and durable benchmarks.
   streaming and opt-in checkpoint publication with WAL rotation. General
   migration, replication and power-loss qualification remain open.
 - Six hosted x86_64/AArch64 Linux/macOS/Windows targets have TCP/WAL/SCRAM.
-  Native SB0X/SB0K targets use trusted memory-only process-channel/UART transport;
-  no hosted TCP, durable files or SCRAM is claimed for them.
+  The native SB0X target is the same server as a Galaxy app: PostgreSQL over
+  TCP with SCRAM and optional TLS, cancel, concurrent clients, durable WAL,
+  CHECKPOINT and online backup, verified by tools/test_sb0_server.py booting
+  Galaxy in QEMU (a local run of the exact image; release CI checks the image
+  header and Galaxy's limits and that the image matches that run). The SB0K
+  target is the trusted memory-only UART session, run under QEMU in CI.
 
 The README, CHANGELOG, ROADMAP, OPERATIONS, CAPACITY, SQL_REFERENCE and
 BETA_USABILITY documents ship in each package. Beta publication requires real
