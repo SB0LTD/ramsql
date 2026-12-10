@@ -222,6 +222,9 @@ jobs:
       - name: Test SCRAM authentication with independent clients
         if: matrix.lane == 'clients'
         run: python tools/test_auth.py
+      - name: Test structured logging, statistics views and --stats-interval
+        if: matrix.lane == 'clients'
+        run: python tools/test_monitoring.py
       - name: Install Microsoft ODBC Driver 18 for SQL Server (Linux)
         if: matrix.lane == 'clients' && runner.os == 'Linux'
         shell: bash
@@ -251,6 +254,9 @@ jobs:
         run: |
           if ($env:RUNNER_OS -eq 'macOS') { python tools/test_auth_mysql_tds.py }
           else { python tools/test_auth_mysql_tds.py --require-odbc }
+      - name: Test listen addresses (non-loopback IPv4, IPv6), exclusive binds and the login deadline
+        if: matrix.lane == 'clients'
+        run: python tools/test_listen.py --require-remote
       - name: Test shared-store writes and durable restart
         if: matrix.lane == 'clients' && env.QUICK == 'true'
         run: python tools/test_workers.py --smoke
@@ -355,6 +361,15 @@ jobs:
       - name: Test durable commits, process crashes, corruption and offline restore
         if: matrix.lane == 'durability'
         run: python tools/test_persistence.py
+      - name: Stop gracefully on SIGTERM and Ctrl-Break, pid file, health probe and Windows service
+        if: matrix.lane == 'durability'
+        # GitHub's Windows runners are elevated: --service installs, starts
+        # and stops a temporary service with sc.exe.
+        run: |
+          $arguments = @('--report', 'sig-out/lifecycle.json')
+          if ($env:RUNNER_OS -eq 'Windows') { $arguments += '--service' }
+          python tools/test_lifecycle.py @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Kill RAMSQL at checkpoint publication and WAL handoff boundaries
         if: matrix.lane == 'durability'
         run: |

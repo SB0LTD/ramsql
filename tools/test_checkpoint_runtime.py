@@ -316,8 +316,11 @@ def banked_growth(binary, root):
     and the reopened database holds exactly what was acknowledged."""
     original = root / "banked.wal"
     stem = root / "banked"
-    # One table grows: size the region for it, not for every table at --rows.
-    banks = ("--initial-rows", "16", "--rows", "200000", "--versions", "260000", "--table-memory", "1GiB")
+    # One table grows: size the region for it, not for every table at --rows,
+    # and the query workspace for the largest result here (99,999 rows); the
+    # defaults asked 3.25 GiB of a 3.19 GiB macOS runner.
+    banks = ("--initial-rows", "16", "--rows", "200000", "--versions", "260000", "--table-memory", "1GiB",
+             "--work-rows", "100000")
     with DurableServer(binary, original, create=True, storage_options=("--workers", "1", *banks)) as server:
         execute(server, "CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, pad TEXT)")
         for start in range(1, 100001, 50000):

@@ -1,0 +1,46 @@
+# RamSQL under systemd (example). Install the binary as /usr/local/bin/ramsql,
+# create the ramsql user and /var/lib/ramsql (owned by it, mode 0700), the
+# SCRAM verifier (create_verifier.py) and the WAL once:
+#   sudo -u ramsql /usr/local/bin/ramsql --data /var/lib/ramsql/ramsql.wal --create-data ...
+# then copy this file to /etc/systemd/system/ramsql.service, adjust ExecStart
+# (capacity options must match the ones the data was created with) and run
+#   systemctl daemon-reload && systemctl enable --now ramsql
+#
+# Type=notify: RamSQL sends READY=1 once every listener is bound and
+# STOPPING=1 when a shutdown starts. `systemctl stop` sends SIGTERM: sessions
+# end with FATAL 57P01, open transactions roll back, the WAL closes and the
+# process exits 0. A second signal (or SIGKILL after TimeoutStopSec) ends it
+# at once; the next start recovers from the WAL.
+[Unit]
+Description=RamSQL in-memory SQL server (PostgreSQL wire protocol)
+Documentation=https://ramsql.com
+After=network.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=ramsql
+Group=ramsql
+WorkingDirectory=/var/lib/ramsql
+ExecStart=/usr/local/bin/ramsql --serve \
+    --data /var/lib/ramsql/ramsql.wal \
+    --auth-user postgres --auth-verifier-file /var/lib/ramsql/postgres.verifier \
+    --port 5432 \
+    --pid-file /run/ramsql/ramsql.pid
+RuntimeDirectory=ramsql
+PIDFile=/run/ramsql/ramsql.pid
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2
+# The data must stay in RAM: let the kernel keep it resident.
+LimitMEMLOCK=infinity
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ramsql
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,8 @@
 # Beta operations
 
-This beta supports evaluation on trusted loopback hosts with synchronous WAL.
+This beta supports evaluation with synchronous WAL. Listeners bind 127.0.0.1
+unless `--listen-addresses` says otherwise (see
+[Network listeners](#network-listeners)).
 Linux and Windows builds with native workers can run concurrent PostgreSQL
 read sessions. Writes share one exclusive SQL lane. The default is one
 database with READ COMMITTED transaction isolation. Production qualification
@@ -245,6 +247,84 @@ is still open.
   and gen_salt, and random()'s first seed read the operating system's
   CSPRNG (getrandom on Linux, BCryptGenRandom on Windows).
 
+### Logging and statistics
+
+A serving process writes one structured event per line on stderr
+(`--log-format text`, the default, or `json` for one JSON object per line):
+
+```
+2026-12-10T08:15:02.113Z INFO startup version=0.5.0 listeners=postgres:127.0.0.1:5432 storage=wal workers=4 max_connections=64 tls=false memory_budget_bytes=... memory_granted_bytes=... log_level=info stats_interval_s=60
+2026-12-10T08:15:02.113Z INFO ready listeners=postgres:127.0.0.1:5432
+2026-12-10T08:15:07.410Z WARNING auth_failure role=app database=orders client_addr=127.0.0.1 client_port=50122 method=scram-sha-256 protocol=postgres
+{"ts":"2026-12-10T08:16:02.114Z","level":"info","event":"stats","uptime_s":60,"connections":12,...}
+```
+
+Timestamps are UTC with milliseconds. A text value with spaces, quotes or
+`=` is double-quoted with backslash escapes; invalid UTF-8 bytes become `?`.
+Lines are formatted in a fixed 2 KiB stack buffer and written with one write
+(no allocation; an overlong line drops its last fields and ends with
+`truncated=true`). Passwords, SCRAM proofs, keys and statement text are never
+logged. `--log-level error|warning|info|debug` (default `info`) drops events
+below the level. The ad-hoc lines tools depend on stay as they were: the
+`RAMSQL <protocol> <address>` lines on stdout, `ramsql: data file ...` and
+`ramsql: startup needs ...` on stderr, and the `--reactor-stats` /
+`--storage-stats` JSON lines. `--capabilities`, `--help`, backups and the CLI
+modes write no events.
+
+| Event | Level | Fields |
+|---|---|---|
+| `startup` | info | version, listeners (`protocol:address:port`, comma-separated, one per bound listener), storage (memory, wal, checkpoint, cluster), workers, max_connections, tls, memory_budget_bytes (ledger limit), memory_granted_bytes (granted at startup), log_level, stats_interval_s |
+| `ready` | info | listeners: bound and accepting connections (the readiness signal for log-based supervisors) |
+| `startup_failed` | error | reason (the error name `error: ...` also prints) |
+| `shutdown_requested` | info | source (SIGTERM, SIGINT, CTRL_BREAK_EVENT, SERVICE_CONTROL_STOP, ...), sessions: a graceful shutdown began (see [Service lifecycle](#service-lifecycle)) |
+| `shutdown` | info (error when the server stopped on an error) | reason (the shutdown request's source after a graceful stop, `stopped`, or the error), uptime_s; written when the serving loop returns, before `ramsql: shutdown complete`. A second signal, SIGKILL or a crash writes none |
+| `auth_success` | info (debug for `trust` logins of `--insecure-local`) | role, database, client_addr, client_port, method (scram-sha-256, caching_sha2_password, sql_login, trust), protocol |
+| `auth_failure` | warning | the same fields; PostgreSQL wrong passwords, unknown roles and roles refused after the password (NOLOGIN, CONNECTION LIMIT, no CONNECT); MySQL and TDS logins the server refused |
+| `connection_rejected` | warning | reason (`connection_limit`, `memory_limit` or the admission error), protocol, max_connections, suppressed (refusals folded into this line: at most one line per second) |
+| `checkpoint_begin` | info | mode (inline_rotation, background), wal_sequence, image_rows (inline) |
+| `checkpoint_publish` | info | generation, duration_ms, stall_ms (time writers waited: the whole rotation inline; the cut and the final hand-off with the worker) |
+| `checkpoint_abandon` | warning, error when writes are disabled | reason, duration_ms, stall_ms, writes_disabled |
+| `wal_error` | error | step (append, fsync), reason, writes_disabled: the writer is poisoned |
+| `wal_poisoned` | error | step (group_commit_flush, checkpoint_settle), reason |
+| `memory_exhausted` | warning | refusals (since the last summary), refusals_total, window_s: at most one summary per 10 s while the memory ledger or a table bank refuses allocations (statements see 53200) |
+| `invariant_breach` | error | reason (InvalidReply: a protocol session broke its reply contract), protocol, client_addr, action (that connection is closed) |
+| `fatal` | error | reason, message: a panic, written just before the process aborts |
+| `stats` | info | every ramsql_stat_server counter, plus memory_used_bytes and memory_budget_bytes, every `--stats-interval SECONDS` (0 = off, the default; at most 86400) |
+| `connection_error` | debug | reason, protocol, client_addr: a connection closed because serving it failed (a peer reset, an oversized request) |
+
+**SQL views.** `ramsql_stat_server` (one row: uptime, connections current,
+maximum and total, admission rejections, authentication failures,
+statements, commits and rollbacks, WAL bytes, fsync count and average and
+maximum latency, checkpoints published and abandoned, the last checkpoint's
+duration and writer stall, refused memory allocations) and
+`ramsql_stat_memory` (the ledger's budget and granted bytes, the client
+result and response regions, the query workspace, and per database its table
+banks, schema region, value heap, cursor pool and WAL buffer) are described
+in [SQL_REFERENCE.md](SQL_REFERENCE.md#server-statistics-views). Counters
+start at zero with each server start. Both views run on the exclusive lane.
+
+**What to alert on.**
+
+- Any `error` event: `wal_error`, `wal_poisoned`, `checkpoint_abandon` with
+  `writes_disabled=true` (writes are refused until a restart recovers the
+  WAL), `invariant_breach`, `fatal`, `startup_failed`.
+- `memory_exhausted`, or `memory_refusals` growing: statements fail with
+  53200. Raise `--memory-budget`, `--table-memory`, `--schema-memory` or the
+  value heap, or lower per-client capacities.
+- `connection_rejected`, or `admission_rejections` growing: clients see 53300
+  (or a closed socket on TLS, MySQL and TDS listeners). Raise `--max-clients`
+  or the memory budget, or pool connections.
+- `auth_failures` growing quickly from one `client_addr`: password guessing.
+- `checkpoint_abandon` (warning) repeating, `checkpoints` not advancing with
+  `--checkpoint-every`, or `checkpoint_last_stall_us` near the latency budget.
+- `wal_fsync_max_us` or a rising `wal_fsync_avg_us`: the disk under the WAL
+  is slow; every durable commit waits for an fsync.
+- `connections` near `max_connections`.
+- No `ready` line within the startup timeout after a (re)start.
+
+`tools/test_monitoring.py` checks the events in both formats, the levels,
+both views and `--stats-interval` against a running server.
+
 PostgreSQL simple Query messages can carry multiple supported SQL commands.
 The server checks the entire frame before running its first command and
 streams one command's response at a time. Implicit segments commit at the end
@@ -309,7 +389,58 @@ The server prints each actual listener address. `--port 0` selects an ephemeral
 port. PostgreSQL defaults to 5432, MySQL to 3306, TDS to 1433 when selected by
 `--protocol`. Extra `--mysql-port`/`--mssql-port` listeners share the same data.
 Only `--insecure-local` permits unauthenticated adapters; it also disables PG
-authentication. Bind addresses are loopback only; TLS is not available.
+authentication and is refused unless every listen address is loopback.
+
+### Network listeners
+
+`--listen-addresses LIST` chooses the addresses of every listener (PostgreSQL,
+MySQL and TDS), like PostgreSQL's `listen_addresses`. The list is
+comma-separated; each entry is a literal IPv4 or IPv6 address (`10.0.0.5`,
+`::1`, `[fe80::1%3]`), `localhost` (127.0.0.1 and ::1) or `*` (every IPv4 and
+IPv6 address: 0.0.0.0 and an IPv6-only ::). A lone `::` without IPv4 entries is
+dual-stack: IPv4 clients reach it as IPv4-mapped addresses and appear as IPv4 in
+`pg_stat_activity.client_addr`. The default is `127.0.0.1`. Host names other
+than `localhost` are not resolved; at most eight addresses after expansion; a
+wildcard cannot be listed with another address of its family. With `--port 0`
+one ephemeral port is chosen per protocol and shared by its addresses.
+
+```sh
+./ramsql --data ramsql.wal --auth-user postgres --auth-verifier-file postgres.verifier \
+  --tls-cert-der server.der --tls-key-raw server.key --listen-addresses '*' --port 5432
+# RAMSQL postgres 0.0.0.0:5432
+# RAMSQL postgres [::]:5432
+```
+
+The server prints one `RAMSQL <protocol> <address>:<port>` line per listener,
+with the address it actually bound (IPv6 in brackets); `--capabilities`
+reports the configured list as `listen_addresses` (and its first entry as
+`bind`). The ::1 and :: halves of `localhost` and `*` are skipped with a
+stderr notice on hosts without IPv6; any other address that cannot be bound
+fails startup (`AddressUnavailable` when the host lacks it, `BindFailed` when
+it is in use).
+
+Non-loopback listeners admit remote clients, so:
+
+- `--insecure-local` with a non-loopback address fails startup with
+  `InsecureListenAddresses` (exit status 2). Without credentials startup
+  fails with `AuthenticationRequired` as before.
+- With authentication but no TLS (`--tls-cert-der`/`--tls-key-raw`) the server
+  starts and warns on stderr: SCRAM protects the password, but queries and
+  results cross the network in cleartext. MySQL and TDS logins require TLS in
+  any case.
+- `--authentication-timeout-ms N` (default 10000) closes a connection that
+  has not completed its login (PostgreSQL startup and SCRAM exchange, MySQL
+  handshake, TDS PRELOGIN/LOGIN7) N ms after it took a client slot, even if
+  it keeps sending bytes. Connections waiting in the pre-startup queue (and
+  TLS handshakes) keep their shorter admission deadline of
+  `min(--idle-ms, 1000)` ms.
+- On Windows every listener sets `SO_EXCLUSIVEADDRUSE`: no other process can
+  bind the same port and address, not even with `SO_REUSEADDR` or a more
+  specific address under a wildcard. A second server on a live port fails with
+  `BindFailed` on every platform.
+
+Firewalls, per-source connection limits and client certificate checks are not
+provided by RAMSQL; restrict who can reach the port at the network layer.
 
 Use client connect/query timeouts. `--idle-ms` expires idle sessions, with special
 treatment for parked lock waits. `--max-query-work` limits execution checkpoints;
@@ -389,11 +520,136 @@ would leave different slots free, and later `CREATE TABLE` placements would
 diverge. Run migrations on a server started without integral words, then
 restart it with them.
 
+## Service lifecycle
+
+Runbook for starting, stopping, restarting and probing a server. Tested by
+`python tools/test_lifecycle.py` (every serving mode; `--service` adds the
+Windows service on an elevated shell).
+
+### Start and readiness
+
+Start with the same capacity and storage options every time (see
+[Installation and startup](#installation-and-startup)). Add
+`--pid-file PATH` to record the process id: the file is created exclusively
+(an existing file fails startup before anything opens) and removed when the
+server exits after a shutdown request. A pid file left behind means the
+previous process crashed, was killed, or exited immediately on a second
+signal: confirm no RamSQL process holds that id, then delete it.
+
+After every listener is bound the server prints its listener lines to stdout
+(`RAMSQL postgres 127.0.0.1:5432`, `RAMSQL postgres [::1]:5432`: one per
+`--listen-addresses` entry and protocol), the `startup` and `ready` monitoring
+events ([Logging and statistics](#logging-and-statistics)), and then one
+readiness line to stderr:
+
+```
+ramsql: ready to accept connections
+```
+
+Under systemd (`Type=notify`, `NOTIFY_SOCKET` set) it also sends `READY=1`;
+under the Windows Service Control Manager it reports `SERVICE_RUNNING`.
+
+### Health probe
+
+```sh
+ramsql --health [--host 127.0.0.1] [--port 5432] [--timeout-ms 3000] [--user ramsql]
+```
+
+Like `pg_isready`, the probe sends a PostgreSQL startup message and needs no
+credentials: an authentication request (or any error other than
+"cannot connect now" 57P03 / "shutting down" 57P01) proves the server accepts
+sessions. Nothing authenticates; it sends Terminate and closes. It prints one
+line (`127.0.0.1:5432 - accepting connections`) and exits 0 when accepting,
+1 when the port is unreachable, does not answer within the timeout, or the
+server is shutting down (it accepts no new connections then), and 2 for bad
+arguments. `--host` takes an IPv4 address or `localhost`. It probes the
+PostgreSQL listener only; for MySQL/TDS listeners use a TCP check.
+
+### Stop (graceful) and immediate stop
+
+SIGTERM or SIGINT (POSIX), Ctrl-C, Ctrl-Break or closing the console
+(Windows), or a service stop request starts a graceful shutdown, like
+PostgreSQL's fast shutdown:
+
+1. stderr: `ramsql: shutdown requested (SIGTERM): no new connections, ending N session(s)`
+   and the monitoring event `shutdown_requested source=SIGTERM sessions=N`;
+   systemd gets `STOPPING=1`, the Windows service reports `STOP_PENDING`.
+2. Every listener (all `--listen-addresses`, every protocol) stops accepting. A statement still running is canceled at its
+   next execution checkpoint (`pg_sleep`, scans, sorts and loops all have
+   them); a statement waiting for a lock stops waiting.
+3. Every PostgreSQL session ends as with `pg_terminate_backend`: its open
+   transaction rolls back, its locks are released, replies already complete
+   are still sent, and the client receives
+   `FATAL 57P01 terminating connection due to administrator command`. MySQL
+   and TDS sessions, and connections that have not started up, are closed
+   (open transactions roll back).
+4. Connections that do not drain within 5 seconds are closed.
+5. Reactor threads and the checkpoint worker join. A background checkpoint
+   rotation that has not selected its new generation is abandoned; the old
+   generation stays complete and selected. The WAL closes. Every acknowledged
+   commit was flushed before it was acknowledged, so nothing is written late.
+6. stderr: the monitoring event `shutdown reason=SIGTERM uptime_s=...`, then
+   `ramsql: shutdown complete`; the pid file is removed; exit status 0.
+
+A second signal or console event during that sequence ends the process at
+once (status 1, `ramsql: second shutdown request: exiting immediately`). That
+is as safe as a crash: acknowledged commits are durable, recovery replays the
+WAL and fails closed on damage, and uncommitted work is gone. SIGKILL or
+`TerminateProcess` behaves the same; the pid file then stays behind.
+
+Restart = stop, wait for the process to exit (the writer lock is released at
+exit), start. A second server on the same data fails with `DataDirectoryBusy`
+while the first still runs.
+
+### systemd and launchd
+
+Examples ship in hosted release archives and in the source tree:
+[`packaging/systemd/ramsql.service`](packaging/systemd/ramsql.service)
+(`Type=notify`, `PIDFile=`, `TimeoutStopSec=30`) for Linux and
+[`packaging/launchd/com.sb0.ramsql.plist`](packaging/launchd/com.sb0.ramsql.plist)
+(`ExitTimeOut` 30) for macOS. Both run `--serve` with SCRAM authentication on
+an existing WAL; create the WAL and verifier first and keep capacity options
+identical between starts.
+
+```sh
+sudo systemctl enable --now ramsql
+systemctl status ramsql          # "ready to accept connections" in the journal
+ramsql --health --port 5432
+sudo systemctl stop ramsql       # SIGTERM, graceful
+sudo systemctl restart ramsql
+```
+
+### Windows service
+
+`ramsql --service <server options>` runs under the Service Control Manager.
+A service has no console: `--service-log PATH` appends standard output and
+error (listener lines, readiness, notices, the shutdown lines) to a file;
+without it they are discarded. STOP and system SHUTDOWN controls start the
+graceful shutdown above; logoff and console events are ignored. A failed
+start or a non-zero exit is reported as service-specific exit code 1.
+Started from a console, `--service` exits 1 and says it needs the Service
+Control Manager. From an elevated prompt (note the space after each `=`):
+
+```bat
+sc.exe create RamSQL binPath= "\"C:\Program Files\RamSQL\ramsql.exe\" --service --service-log C:\ProgramData\RamSQL\ramsql.log --serve --data C:\ProgramData\RamSQL\ramsql.wal --auth-user postgres --auth-verifier-file C:\ProgramData\RamSQL\postgres.verifier --port 5432 --pid-file C:\ProgramData\RamSQL\ramsql.pid" start= auto obj= "NT AUTHORITY\LocalService"
+sc.exe description RamSQL "RamSQL in-memory SQL server"
+sc.exe failure RamSQL reset= 86400 actions= restart/5000
+sc.exe start RamSQL
+ramsql.exe --health --port 5432
+sc.exe stop RamSQL
+sc.exe query RamSQL      &REM STATE 1 STOPPED, WIN32_EXIT_CODE 0
+sc.exe delete RamSQL
+```
+
+Grant the service account (here LocalService) modify rights on the data
+directory, and create the WAL once beforehand (`--create-data`, from a
+console as that account or before restricting the ACL). PowerShell's
+`New-Service` / `Stop-Service` work the same way.
+
 ## Stop, backup, restore and upgrade
 
-There is no service-manager installer, graceful drain command or checkpoint
-shutdown facility. Stop clients and the process using your OS service/process
-tools. Acknowledged writes were already flushed; uncommitted transactions do not
+Stop the server as described in [Service lifecycle](#service-lifecycle).
+Acknowledged writes were already flushed; uncommitted transactions do not
 publish. A process termination test is not proof of physical power-loss safety.
 
 Power loss and storage faults are qualified separately on Linux
@@ -455,7 +711,8 @@ RAMSQL_CHECKPOINT_ID=$(python -c "import secrets; print(secrets.token_hex(16))")
 ```
 
 The last command uses loopback-only unauthenticated access for evaluation. Use
-the authentication and listener flags described above for your deployment.
+the authentication, TLS and `--listen-addresses` flags described above for
+your deployment.
 Once checkpoint mode is serving, archive the original WAL and route all
 restarts through the checkpoint stem. Each later commit belongs to the selected
 generation, so restarting from the original WAL would serve stale data.
@@ -624,8 +881,10 @@ change record into that buffer and refuses to start otherwise.
   COMMIT may still have reached storage; reconcile outcomes before retrying.
 - Row/result/value/workspace/write-set/version/lock exhaustion are independent.
   Preserve the exact SQLSTATE and `--capabilities` output when reporting a failure.
-- There is no structured metrics endpoint or configurable listen address. Collect
-  stdout/stderr with your supervisor and monitor host memory/disk externally.
+- There is no metrics endpoint or configurable listen address. Collect stderr
+  (structured events, see [Logging and statistics](#logging-and-statistics))
+  with your supervisor, query `ramsql_stat_server` / `ramsql_stat_memory` or
+  use `--stats-interval`, and monitor host memory/disk externally.
 
 Named time zones use `--timezone-dir`, default `/usr/share/zoneinfo` on Linux/macOS.
 Windows/native SB0 default to UTC, offsets and POSIX TZ strings unless zone data
