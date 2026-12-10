@@ -44,10 +44,10 @@
     },
     {
       "id": "transport_security",
-      "status": "partial",
-      "evidence": "https://github.com/SB0LTD/ramsql/actions/runs/44346300626",
+      "status": "passed",
+      "evidence": "https://github.com/SB0LTD/ramsql/actions/runs/48306987386",
       "requirement": "Finish exact-artifact TLS qualification across hosted platforms, including documented worker, cluster and listener gaps.",
-      "qualified": "PostgreSQL TLS 1.3 preview with channel binding, encrypted cancellation and explicit native workers qualified with libpq on Linux."
+      "qualified": "PostgreSQL TLS 1.3 (SSLRequest and PostgreSQL 17+ direct negotiation with ALPN) with channel binding, encrypted cancellation, OpenSSL KeyUpdate, automatic and explicit workers (2 and 4), the read cache and CPU locality, qualified with stock psql/libpq and OpenSSL on Linux x64, Linux arm64, macOS and Windows Server (tools/test_postgres_tls.py, reports postgres-tls-*); MySQL and TDS over TLS 1.3 and --database-cluster TLS in the same run (tools/test_auth_mysql_tds.py, tools/test_database_cluster.py)."
     },
     {
       "id": "capacity_concurrency",
