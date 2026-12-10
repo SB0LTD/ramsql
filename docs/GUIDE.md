@@ -521,7 +521,7 @@ See [reproduction commands](../benchmarks/production-20261026/README.md) and
 
 ## Build, test and review
 
-Use the complete [Sig 0.6.9 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.9-zig0.17.0.cd187cf).
+Use the complete [Sig 0.6.10 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.10-zig0.17.0.e963004).
 `sig build` resolves ZPM through its immutable archive and SHA-256 pin.
 Prepare the pinned public runtime/build support from
 [`toolchains/sig-runtime.json`](../toolchains/sig-runtime.json) first. This verifies
@@ -530,7 +530,7 @@ compiler/toolchain untouched. Only the selected library and build-support trees
 are extracted; compiler repository test fixtures are not package dependencies.
 
 ```sh
-python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.9/lib \
+python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.10/lib \
   --output .sig-cache/prepared-sdk
 export SIG_LIB_DIR="$PWD/.sig-cache/prepared-sdk/lib"
 ```
@@ -561,7 +561,7 @@ SB0X (EL0 process channel) and SB0K (EL1 UART) use trusted, memory-only transpor
 **no hosted TCP, WAL or SCRAM**. QEMU ABI/transaction tests are distinct from
 testing a complete SB0S distribution.
 
-The development candidate uses Sig 0.6.9 and its pinned native compiler source
+The development candidate uses Sig 0.6.10 and its pinned native compiler source
 with upstream AArch64 fixes. Both native protocol suites pass locally (SB0X:
 20 tests/1,010 assertions; SB0K: 17/996). ZPM initializes the PL011 receive FIFO
 before readiness. QEMU tests carry serial bytes over a binary socket backend
@@ -571,7 +571,7 @@ or delegated channel. The complete
 published a [review prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46644271110.1)
 with the macOS/Linux recursion guards and monotonic relative-sleep fixes.
 All six hosted images pass 19 programs; native SB0 and stock PG16/PG18 gates
-also pass. Sig 0.6.9 is published; qualification of this newer candidate with
+also pass. Sig 0.6.10 is published; qualification of this newer candidate with
 its actual SDKs is pending. The prior image and benchmark results retain their
 recorded Sig 0.6.6 provenance.
 
