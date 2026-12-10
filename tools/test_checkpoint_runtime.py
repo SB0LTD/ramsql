@@ -243,8 +243,10 @@ def background_rotations(binary, root):
     lock = threading.Lock()
 
     def insert_partition(server, start, count):
-        pg = server.connect()
+        # A crash may land before the connection is up: unacknowledged.
+        pg = None
         try:
+            pg = server.connect()
             for row in range(start, start + count):
                 pg.ok(f"INSERT INTO journal VALUES ({row}, 'p')")
                 with lock:
@@ -253,7 +255,8 @@ def background_rotations(binary, root):
             pass
         finally:
             try:
-                pg.close()
+                if pg is not None:
+                    pg.close()
             except OSError:
                 pass
 

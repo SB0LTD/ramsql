@@ -10,7 +10,7 @@ pub fn main() !void {
     if (result.affected_rows != 1) return error.InsertContractFailed;
     try db.execute("SELECT name FROM items WHERE id = 1", &result);
     if (result.row_count != 1 or result.column_count != 1) return error.QueryContractFailed;
-    const name = result.rows[0].cells[0].text.slice();
+    const name = result.row(0)[0].text.slice();
     if (name.len != 6) return error.TextContractFailed;
     for (name, "ramsql") |actual, expected| if (actual != expected) return error.TextContractFailed;
     try db.execute("DELETE FROM items WHERE id = 1", &result);
