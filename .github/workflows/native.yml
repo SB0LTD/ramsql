@@ -75,6 +75,9 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # The free plan runs 5 macOS jobs at once across the organization:
+      # one per matrix here leaves room for Sig releases and other repos.
+      max-parallel: ${{ startsWith(inputs.os, 'macos') && 1 || 16 }}
       matrix:
         shard: [1, 2, 3, 4]
     defaults:
@@ -107,6 +110,9 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
+      # The free plan runs 5 macOS jobs at once across the organization:
+      # one per matrix here leaves room for Sig releases and other repos.
+      max-parallel: ${{ startsWith(inputs.os, 'macos') && 1 || 16 }}
       matrix:
         profile: [debug, fast, replay, wide]
     defaults:
@@ -166,6 +172,9 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
+      # The free plan runs 5 macOS jobs at once across the organization:
+      # one per matrix here leaves room for Sig releases and other repos.
+      max-parallel: ${{ startsWith(inputs.os, 'macos') && 1 || 16 }}
       matrix:
         # power: block-device fault qualification, Linux runners only (sudo, device mapper).
         lane: ${{ fromJSON(inputs.full && (startsWith(inputs.os, 'ubuntu') && '["clients","reads","durability","power"]' || '["clients","reads","durability"]') || '["clients"]') }}
