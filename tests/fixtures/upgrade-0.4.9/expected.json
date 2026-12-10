@@ -1,0 +1,300 @@
+{
+  "producer": "ramsql 0.4.9",
+  "producer_binary_sha256": "6f97a54c1d5bc81c8fc472f3af80073f023f5337ede7e10a5373af678b72d60f",
+  "checkpoint_id": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+  "setup": [
+    "CREATE ROLE reader",
+    "CREATE SCHEMA ledger",
+    "CREATE TABLE ledger.accounts (id INT PRIMARY KEY, name TEXT NOT NULL UNIQUE, opened DATE, balance NUMERIC(12,2) DEFAULT 0)",
+    "CREATE TABLE ledger.entries (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, account INT REFERENCES ledger.accounts(id), amount NUMERIC(12,2) NOT NULL, memo TEXT, tags JSONB, at TIMESTAMP)",
+    "CREATE INDEX entries_account ON ledger.entries (account, at)",
+    "CREATE VIEW ledger.totals AS SELECT account, sum(amount) AS total, count(*) AS n FROM ledger.entries GROUP BY account",
+    "CREATE SEQUENCE ledger.receipts START 1000 INCREMENT 5",
+    "COMMENT ON TABLE ledger.accounts IS 'upgrade fixture'",
+    "GRANT USAGE ON SCHEMA ledger TO reader",
+    "GRANT SELECT ON ledger.accounts TO reader",
+    "INSERT INTO ledger.accounts VALUES (1,'alpha','2026-01-02',10.50),(2,'beta',NULL,-3.25),(3,'gamma; semicolon','2026-12-31',0)",
+    "INSERT INTO ledger.entries (account, amount, memo, tags, at) VALUES (1, 10.50, 'open', '{\"k\": [1, 2]}', '2026-01-02 03:04:05'), (2, -3.25, NULL, NULL, '2026-02-03 04:05:06')",
+    "SELECT nextval('ledger.receipts')",
+    "BEGIN; UPDATE ledger.accounts SET balance = balance + 1 WHERE id = 1; INSERT INTO ledger.entries (account, amount, memo) VALUES (1, 1, 'tx'); COMMIT",
+    "INSERT INTO ledger.accounts VALUES (4, 'deleted', NULL, 0)",
+    "DELETE FROM ledger.accounts WHERE id = 4"
+  ],
+  "suffix": [
+    "INSERT INTO ledger.entries (account, amount, memo) VALUES (3, 7.77, 'suffix one')",
+    "SELECT nextval('ledger.receipts')",
+    "UPDATE ledger.accounts SET name = 'gamma' WHERE id = 3",
+    "INSERT INTO ledger.entries (account, amount, memo) VALUES (2, 0.01, 'suffix two')",
+    "INSERT INTO ledger.entries (account, amount, memo) VALUES (1, -0.5, 'after the last image')"
+  ],
+  "probes": [
+    "SELECT id, name, opened::text, balance::text FROM ledger.accounts ORDER BY id",
+    "SELECT id::text, account, amount::text, memo, tags::text, at::text FROM ledger.entries ORDER BY id",
+    "SELECT account, total::text, n FROM ledger.totals ORDER BY account",
+    "SELECT nextval('ledger.receipts')",
+    "SELECT obj_description('ledger.accounts'::regclass, 'pg_class')",
+    "SELECT has_table_privilege('reader', 'ledger.accounts', 'SELECT'), has_table_privilege('reader', 'ledger.entries', 'SELECT')",
+    "SELECT indexname FROM pg_indexes WHERE schemaname = 'ledger' ORDER BY 1",
+    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace = 'ledger'::regnamespace ORDER BY 1"
+  ],
+  "stem_setup": [
+    "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT NOT NULL, opened DATE, balance NUMERIC(12,2) DEFAULT 0)",
+    "CREATE TABLE entries (id INT PRIMARY KEY, account INT, amount NUMERIC(12,2) NOT NULL, memo TEXT, at TIMESTAMP)",
+    "CREATE SEQUENCE receipts START 1000 INCREMENT 5",
+    "INSERT INTO accounts VALUES (1,'alpha','2026-01-02',10.50),(2,'beta',NULL,-3.25),(3,'gamma; semicolon','2026-12-31',0)",
+    "INSERT INTO entries VALUES (1, 1, 10.50, 'open', '2026-01-02 03:04:05'), (2, 2, -3.25, NULL, '2026-02-03 04:05:06')",
+    "SELECT nextval('receipts')",
+    "BEGIN; UPDATE accounts SET balance = balance + 1 WHERE id = 1; INSERT INTO entries VALUES (3, 1, 1, 'tx', NULL); COMMIT",
+    "INSERT INTO accounts VALUES (4, 'deleted', NULL, 0)",
+    "DELETE FROM accounts WHERE id = 4"
+  ],
+  "stem_suffix": [
+    "INSERT INTO entries VALUES (4, 3, 7.77, 'suffix one', NULL)",
+    "SELECT nextval('receipts')",
+    "UPDATE accounts SET name = 'gamma' WHERE id = 3",
+    "INSERT INTO entries VALUES (5, 2, 0.01, 'suffix two', '2026-03-04 05:06:07')",
+    "INSERT INTO entries VALUES (6, 1, -0.5, 'after the last image', NULL)"
+  ],
+  "stem_probes": [
+    "SELECT id, name, opened::text, balance::text FROM accounts ORDER BY id",
+    "SELECT id, account, amount::text, memo, at::text FROM entries ORDER BY id",
+    "SELECT nextval('receipts')"
+  ],
+  "plain": [
+    [
+      [
+        "1",
+        "alpha",
+        "2026-01-02",
+        "11.50"
+      ],
+      [
+        "2",
+        "beta",
+        null,
+        "-3.25"
+      ],
+      [
+        "3",
+        "gamma",
+        "2026-12-31",
+        "0.00"
+      ]
+    ],
+    [
+      [
+        "1",
+        "1",
+        "10.50",
+        "open",
+        "{\"k\": [1, 2]}",
+        "2026-01-02 03:04:05"
+      ],
+      [
+        "2",
+        "2",
+        "-3.25",
+        null,
+        null,
+        "2026-02-03 04:05:06"
+      ],
+      [
+        "3",
+        "1",
+        "1.00",
+        "tx",
+        null,
+        null
+      ],
+      [
+        "34",
+        "3",
+        "7.77",
+        "suffix one",
+        null,
+        null
+      ],
+      [
+        "35",
+        "2",
+        "0.01",
+        "suffix two",
+        null,
+        null
+      ],
+      [
+        "36",
+        "1",
+        "-0.50",
+        "after the last image",
+        null,
+        null
+      ]
+    ],
+    [
+      [
+        "1",
+        "11.00",
+        "3"
+      ],
+      [
+        "2",
+        "-3.24",
+        "2"
+      ],
+      [
+        "3",
+        "7.77",
+        "1"
+      ]
+    ],
+    [
+      [
+        "1330"
+      ]
+    ],
+    [
+      [
+        "upgrade fixture"
+      ]
+    ],
+    [
+      [
+        "t",
+        "f"
+      ]
+    ],
+    [
+      [
+        "accounts_name_key"
+      ],
+      [
+        "accounts_pkey"
+      ],
+      [
+        "entries_account"
+      ],
+      [
+        "entries_pkey"
+      ]
+    ],
+    [
+      [
+        "accounts_id_not_null",
+        "NOT NULL id"
+      ],
+      [
+        "accounts_name_key",
+        "UNIQUE (name)"
+      ],
+      [
+        "accounts_name_not_null",
+        "NOT NULL name"
+      ],
+      [
+        "accounts_pkey",
+        "PRIMARY KEY (id)"
+      ],
+      [
+        "entries_account_fkey",
+        "FOREIGN KEY (account) REFERENCES ledger.accounts(id)"
+      ],
+      [
+        "entries_amount_not_null",
+        "NOT NULL amount"
+      ],
+      [
+        "entries_id_not_null",
+        "NOT NULL id"
+      ],
+      [
+        "entries_pkey",
+        "PRIMARY KEY (id)"
+      ]
+    ]
+  ],
+  "stem": [
+    [
+      [
+        "1",
+        "alpha",
+        "2026-01-02",
+        "11.50"
+      ],
+      [
+        "2",
+        "beta",
+        null,
+        "-3.25"
+      ],
+      [
+        "3",
+        "gamma",
+        "2026-12-31",
+        "0.00"
+      ]
+    ],
+    [
+      [
+        "1",
+        "1",
+        "10.50",
+        "open",
+        "2026-01-02 03:04:05"
+      ],
+      [
+        "2",
+        "2",
+        "-3.25",
+        null,
+        "2026-02-03 04:05:06"
+      ],
+      [
+        "3",
+        "1",
+        "1.00",
+        "tx",
+        null
+      ],
+      [
+        "4",
+        "3",
+        "7.77",
+        "suffix one",
+        null
+      ],
+      [
+        "5",
+        "2",
+        "0.01",
+        "suffix two",
+        "2026-03-04 05:06:07"
+      ],
+      [
+        "6",
+        "1",
+        "-0.50",
+        "after the last image",
+        null
+      ]
+    ],
+    [
+      [
+        "1330"
+      ]
+    ]
+  ],
+  "files": {
+    "plain.wal": "e91515e477085ee9b93b30cd579a29f3c107659871e56a5a8c86f5e05fed2fc7",
+    "backup.wal": "e91515e477085ee9b93b30cd579a29f3c107659871e56a5a8c86f5e05fed2fc7",
+    "stem.g1.image": "5489457a4a5808293dbd9523e4e624b4eb33570468ab68972aafed364f62820f",
+    "stem.g1.wal": "32bf73618ce28eda58d1ebdf1af7308df607989eb004efe221ba7fb06434363e",
+    "stem.g2.image": "9e46eb6a5a57d4b09e501c97f189b366b4fee6bb6ee671fb946140f1b62f13c2",
+    "stem.g2.wal": "1b1e4867d01903783a12a70a04de745d42a9e0954ff429f5e60cb364432547e1",
+    "stem.g3.image": "f9e4253cf8fe469ce1d45f8e07aed914b961fe001b820b6b8f850de6ca03b6e4",
+    "stem.g3.wal": "f950c3ec427b7c6f3700a7d859fab0bf9c6d5c701f82f31b4d8308abf86af026",
+    "stem.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stem.manifest": "4d9339c4dd34b0d65ffdb07203d5131a958db20929550c14398835c3d37af9e6"
+  },
+  "purpose": "Durable WAL, offline backup and checkpoint stem (images and WAL suffix) written by the published 0.4.9 binary; the current binary must open them with identical answers."
+}

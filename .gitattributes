@@ -6,3 +6,4 @@ toolchains/sig-0.6.7-release-manifest.json -text
 benchmarks/dbmeter-wave8-20261130/ci-*/** -text
 benchmarks/dbmeter-wave8-20261130/qualified-report-index.json -text
 tools/fixtures/postgres18-legacy-attver.* -text
+tests/fixtures/upgrade-0.4.9/* -text
