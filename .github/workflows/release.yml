@@ -326,7 +326,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Build, execute and package both native image formats on the verified QEMU host
+      - name: Build, verify and package the SB0X server and the SB0K UART image
         shell: bash
         run: |
           set -euo pipefail
@@ -334,15 +334,29 @@ jobs:
           expected="$(python -c 'import json,os;from pathlib import Path;print(json.loads((Path(os.environ["RUNNER_TEMP"])/"native-toolchain/toolchain.json").read_text())["compiler_sha256"])')"
           printf '%s  %s\n' "$expected" "$root/bin/sig" | sha256sum --check --strict -
           export SIG="$root/bin/sig" SIG_LIB_DIR="$root/lib"
+          # The SB0 channel session (src/platform/sb0_app.sig) keeps its
+          # QEMU run on the public SB0 ABI conformance fixture; it is not
+          # packaged, the SB0X release is the full server below.
+          channel=".sig-cache/release/sb0x-channel"
+          python tools/build_sb0.py --format sb0x --app channel --optimize ReleaseSmall --output "$channel/ramsql.sb0x"
+          python tools/test_sb0.py --format sb0x --image "$channel/ramsql.sb0x" --report "$channel/runtime-test.json"
           for format in sb0x sb0k; do
             slug="aarch64-sb0-$format"
             directory=".sig-cache/release/$slug"
             binary="$directory/bin/ramsql.$format"
-            # SB0X ships the transitional channel session until the full
-            # server (build_sb0.py's default SB0X app) compiles natively and
-            # passes tools/test_sb0_server.py; SB0K is always the UART session.
-            python tools/build_sb0.py --format "$format" --app channel --optimize ReleaseSmall --output "$binary"
-            python tools/test_sb0.py --format "$format" --image "$binary" --report "$directory/runtime-test.json"
+            if [ "$format" = sb0x ]; then
+              # The full server (src/main.sig), build_sb0.py's default SB0X
+              # app. CI cannot boot Galaxy: test_sb0_server.py --evidence
+              # checks the header and Galaxy's loader limits and requires
+              # the committed Galaxy run to have tested this exact image.
+              python tools/build_sb0.py --format sb0x --optimize ReleaseSmall --output "$binary"
+              python tools/test_sb0_server.py --image "$binary" \
+                --evidence compatibility/evidence/sb0x-server-runtime.json --report "$directory/runtime-test.json"
+            else
+              # SB0K is always the UART session, executed here under QEMU.
+              python tools/build_sb0.py --format sb0k --app channel --optimize ReleaseSmall --output "$binary"
+              python tools/test_sb0.py --format sb0k --image "$binary" --report "$directory/runtime-test.json"
+            fi
             python tools/package_release.py package --target "$slug" --binary "$binary" --output "dist/$slug" \
               --revision "$SOURCE_REVISION" --source-date-epoch "$SOURCE_DATE_EPOCH" --optimize ReleaseSmall \
               --verification "$directory/runtime-test.json" --toolchain-manifest "$root/toolchain.json"

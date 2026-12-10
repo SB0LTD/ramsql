@@ -123,14 +123,22 @@ def runtime_provenance() -> dict:
 
 def capabilities(entry: dict) -> dict:
     hosted_server = entry["kind"] == "hosted"
+    native_server = entry["kind"] == "native-sb0" and entry["format"] == "sb0x"
     return {
         "runtime": entry["runtime"], "image_format": entry["format"],
         "allocator_free_sig": True,
         "hosted_tcp_server": hosted_server,
         "hosted_durable_wal": hosted_server,
         "native_sb0": entry["kind"] == "native-sb0",
-        "native_transport": {"sb0x": "SB0 channel", "sb0k": "PL011 UART"}.get(entry["format"]),
-        "native_authentication": "trusted transport, memory only" if entry["kind"] == "native-sb0" else None,
+        # SB0X is the full server (src/main.sig) as a Galaxy app; SB0K is
+        # the memory-only UART session.
+        "native_transport": {"sb0x": "PostgreSQL wire over TCP (Galaxy sockets), optional TLS",
+                             "sb0k": "PL011 UART"}.get(entry["format"]),
+        "native_authentication": ("SCRAM-SHA-256" if native_server else
+                                  "trusted transport, memory only" if entry["kind"] == "native-sb0" else None),
+        "native_durable_storage": "WAL, checkpoints and online backup on the Galaxy app disk" if native_server else None,
+        "native_runtime_evidence": ("local Galaxy QEMU run of the exact image (tools/test_sb0_server.py)" if native_server
+                                    else "CI QEMU run of the exact image" if entry["kind"] == "native-sb0" else None),
         "full_sb0s_distribution_integration": False,
         "production_postgres_drop_in": False,
         "release_stage": "beta",
