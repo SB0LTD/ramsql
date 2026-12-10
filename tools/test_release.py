@@ -355,8 +355,9 @@ class ReleaseContracts(unittest.TestCase):
         self.assertIn("python tools/build_sb0.py --format sb0k --app channel", workflow)
         evidence = json.loads((Path(__file__).resolve().parents[1]
                                / "compatibility/evidence/sb0x-server-runtime.json").read_text(encoding="utf-8"))
-        self.assertTrue(evidence["reports"])
-        for report in evidence["reports"]:
+        reports = evidence.get("reports", [evidence])
+        self.assertTrue(reports)
+        for report in reports:
             self.assertTrue(report["passed"])
             self.assertEqual(report["suite"], "sb0x-server")
             self.assertRegex(report["image_sha256"], r"^[0-9a-f]{64}$")

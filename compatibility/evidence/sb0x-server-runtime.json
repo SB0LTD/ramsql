@@ -1,131 +1,58 @@
 {
-  "schema": 1,
   "suite": "sb0x-server",
-  "summary": "Full RAMSQL server (src/main.sig, tools/build_sb0.py default SB0X app) booted as a Galaxy app in QEMU by tools/test_sb0_server.py: SCRAM over TLS/TCP, cancel, concurrent clients, CHECKPOINT, hard kill + reboot keeping every acknowledged row, online backup that boots. Local runs; release CI cannot boot Galaxy and instead requires the image it builds to be one of these.",
-  "why_two_reports": "The native compiler built from Sig 277105de does not yet build this source reproducibly: fresh-cache builds give one of two images (13 builds: 8 x 1ad3b9a4, 5 x 669ce75c), differing only in 4 six-byte constants (0xC6.. vs 0xC7..), consistent with order-dependent error-value numbering. Both were tested.",
-  "release_branch_harness_run": {
-    "note": "unmodified tools/test_sb0_server.py from release/0.5.0 0b619101 on the same Galaxy artifact; that harness's report has no image SHA-256, the image tested was 1ad3b9a4",
-    "image_sha256": "1ad3b9a45eed7c91b2c27dfc5000ebc9843203dfbc1cbbf10f1ed865b24a7eae",
-    "result": {
-      "suite": "sb0x-server",
-      "pass": true,
-      "status": "passed",
-      "boots": 6,
-      "assertions": 10,
-      "seconds": 139.425,
-      "image_bytes": 27974050
-    }
-  },
-  "reports": [
+  "pass": true,
+  "passed": true,
+  "status": "passed",
+  "boots": 6,
+  "assertions": 10,
+  "seconds": 105.361,
+  "image_sha256": "98b8e8bc15f2e1977e781c30e95f43a1c9799d474b1542fc1d38be1af5badc59",
+  "image_bytes": 27973858,
+  "image_memory_bytes": 31989760,
+  "segments": [
     {
-      "suite": "sb0x-server",
-      "pass": true,
-      "passed": true,
-      "status": "passed",
-      "boots": 6,
-      "assertions": 10,
-      "seconds": 138.848,
-      "image_sha256": "669ce75c5d3cde0a52e0aebcfb373663045e8b0bdcb6c19f3a2bc401b8061ff1",
-      "image_bytes": 27974050,
-      "image_memory_bytes": 31989760,
-      "segments": [
-        {
-          "file_bytes": 27158184,
-          "memory_bytes": 27160576,
-          "flags": 5
-        },
-        {
-          "file_bytes": 815722,
-          "memory_bytes": 4829184,
-          "flags": 3
-        }
-      ],
-      "galaxy_file_ceiling": 33554432,
-      "galaxy_window_bytes": 130023424,
-      "stick_sha256": "4f40b72e827f7297051daa0c82f696c8be359375d9ddde2cc41cca22518eec59",
-      "tests": [
-        "scram-tls-tcp",
-        "cancel",
-        "concurrent-clients",
-        "checkpoint",
-        "hard-kill-reboot-keeps-rows",
-        "online-backup-boots"
-      ],
-      "provenance": {
-        "ramsql_source": "release/0.5.0 0b619101c27b0529fa95ffb398c194c13930954c (src/ and build.sig.zon unchanged on feat/sb0-release-server)",
-        "image_build": "python tools/build_sb0.py --format sb0x --optimize ReleaseSmall (default app: full server)",
-        "native_sig_revision": "277105de133bce750b88ac829630d49a92805b5b",
-        "native_compiler": "ci/build-sb0-codegen.sh BOOTSTRAP OUTPUT CACHE, bootstrap sig-0.6.11-zig0.17.0.277105d-x86_64-linux",
-        "native_compiler_sha256": "666e92446b1531024c4c5ed13d81563f53357b6225bcce6e630b8d11773d1434",
-        "native_compiler_version": "sig 0.6.11-sb0-native.unknown (zig 0.17.0)",
-        "galaxy_revision": "e435a489ad85ac28a1947d201a6ec8111261c5ab (fix/virtio-blk-floor-parse on default 5e58245472)",
-        "galaxy_artifact": "galaxy/scripts/build-server-artifact.sh",
-        "zpm_revision": "f7fdc304e431cd9553dd09c18ea0e67a816a2315",
-        "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
-        "host": "local WSL2 x86_64, 2026-12-10T18:19:33Z",
-        "galaxy_build_info": [
-          "galaxy_commit=unknown",
-          "galaxy_version=0.1.0-beta",
-          "zpm_pin=f7fdc304e431cd9553dd09c18ea0e67a816a2315",
-          "sig=sig 0.6.11 (zig 0.17.0)",
-          "abi=sb0_abi ABI_VERSION 0 revision 1 (tcp_queue storage_flush entropy wall_clock)"
-        ]
-      }
+      "file_bytes": 27157992,
+      "memory_bytes": 27160576,
+      "flags": 5
     },
     {
-      "suite": "sb0x-server",
-      "pass": true,
-      "passed": true,
-      "status": "passed",
-      "boots": 6,
-      "assertions": 10,
-      "seconds": 137.715,
-      "image_sha256": "1ad3b9a45eed7c91b2c27dfc5000ebc9843203dfbc1cbbf10f1ed865b24a7eae",
-      "image_bytes": 27974050,
-      "image_memory_bytes": 31989760,
-      "segments": [
-        {
-          "file_bytes": 27158184,
-          "memory_bytes": 27160576,
-          "flags": 5
-        },
-        {
-          "file_bytes": 815722,
-          "memory_bytes": 4829184,
-          "flags": 3
-        }
-      ],
-      "galaxy_file_ceiling": 33554432,
-      "galaxy_window_bytes": 130023424,
-      "stick_sha256": "4f40b72e827f7297051daa0c82f696c8be359375d9ddde2cc41cca22518eec59",
-      "tests": [
-        "scram-tls-tcp",
-        "cancel",
-        "concurrent-clients",
-        "checkpoint",
-        "hard-kill-reboot-keeps-rows",
-        "online-backup-boots"
-      ],
-      "provenance": {
-        "ramsql_source": "release/0.5.0 0b619101c27b0529fa95ffb398c194c13930954c (src/ and build.sig.zon unchanged on feat/sb0-release-server)",
-        "image_build": "python tools/build_sb0.py --format sb0x --optimize ReleaseSmall (default app: full server)",
-        "native_sig_revision": "277105de133bce750b88ac829630d49a92805b5b",
-        "native_compiler": "ci/build-sb0-codegen.sh BOOTSTRAP OUTPUT CACHE, bootstrap sig-0.6.11-zig0.17.0.277105d-x86_64-linux",
-        "native_compiler_sha256": "666e92446b1531024c4c5ed13d81563f53357b6225bcce6e630b8d11773d1434",
-        "native_compiler_version": "sig 0.6.11-sb0-native.unknown (zig 0.17.0)",
-        "galaxy_revision": "e435a489ad85ac28a1947d201a6ec8111261c5ab (fix/virtio-blk-floor-parse on default 5e58245472)",
-        "galaxy_artifact": "galaxy/scripts/build-server-artifact.sh",
-        "zpm_revision": "f7fdc304e431cd9553dd09c18ea0e67a816a2315",
-        "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
-        "host": "local WSL2 x86_64, 2026-12-10T18:21:57Z",
-        "galaxy_build_info": [
-          "galaxy_commit=unknown",
-          "galaxy_version=0.1.0-beta",
-          "zpm_pin=f7fdc304e431cd9553dd09c18ea0e67a816a2315",
-          "sig=sig 0.6.11 (zig 0.17.0)",
-          "abi=sb0_abi ABI_VERSION 0 revision 1 (tcp_queue storage_flush entropy wall_clock)"
-        ]
-      }
+      "file_bytes": 815722,
+      "memory_bytes": 4829184,
+      "flags": 3
     }
-  ]
+  ],
+  "galaxy_file_ceiling": 33554432,
+  "galaxy_window_bytes": 130023424,
+  "stick_sha256": "1ed046a6499d6ed823af7eb447227987aec13086cf80b8f870c3b488cfcd9f23",
+  "tests": [
+    "scram-tls-tcp",
+    "cancel",
+    "concurrent-clients",
+    "checkpoint",
+    "hard-kill-reboot-keeps-rows",
+    "online-backup-boots"
+  ],
+  "provenance": {
+    "ramsql_source": "release/sig-0612 14941fb (src/ and build.sig.zon identical to release/0.5.0 09aa41f)",
+    "image_build": "python tools/build_sb0.py --format sb0x --optimize ReleaseSmall (default app: full server)",
+    "native_sig_release": "sig-0.6.12-zig0.17.0.0d06e29",
+    "native_sig_revision": "0d06e290ebda938fa405d1ee89d0f11fc102521d",
+    "native_compiler": "ci/build-sb0-codegen.sh BOOTSTRAP OUTPUT CACHE, bootstrap = published sig-0.6.12-zig0.17.0.0d06e29-x86_64-linux.tar.xz (sha256 3405de985eaade5cba964393c5103bdf20696fb58346c1c14d77321881d1747e)",
+    "native_compiler_sha256": "86e166cbea9ad6f4d04455f44c6e289ef8bd41b42081a2bb8a921bf26307a68d",
+    "native_compiler_version": "sig 0.6.12-sb0-native.unknown (zig 0.17.0)",
+    "reproducible": "since Sig 0.6.12 (sig#59 const byte runs) the SB0X build is bit-identical across fresh caches and job counts",
+    "galaxy_revision": "eb1abd22 (default branch)",
+    "galaxy_artifact": "galaxy/scripts/build-server-artifact.sh",
+    "zpm_revision": "f7fdc304e431cd9553dd09c18ea0e67a816a2315",
+    "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
+    "host": "local WSL2 x86_64, 32 CPUs, 2026-12-10T23:00:23Z",
+    "galaxy_build_info": [
+      "galaxy_commit=unknown",
+      "galaxy_version=0.1.0-beta",
+      "zpm_pin=f7fdc304e431cd9553dd09c18ea0e67a816a2315",
+      "sig=sig 0.6.12 (zig 0.17.0)",
+      "abi=sb0_abi ABI_VERSION 0 revision 1 (tcp_queue storage_flush entropy wall_clock)"
+    ]
+  },
+  "note": "Full RAMSQL server (src/main.sig, tools/build_sb0.py default SB0X app) booted as a Galaxy app in QEMU by tools/test_sb0_server.py. Built with the SB0 native compiler from Sig 0.6.12 (0d06e290), which builds this source reproducibly (2 fresh-cache builds here, and 8 across 4 default-job and 4 -j4 builds with the same codegen, all 98b8e8bc). Release CI cannot boot Galaxy; it requires its image to be this one."
 }

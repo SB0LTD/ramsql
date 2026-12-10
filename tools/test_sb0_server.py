@@ -91,11 +91,12 @@ def image_layout(image):
 
 def check_evidence(image, image_path, evidence_path, report_path):
     """CI cannot boot Galaxy, so the release ships local Galaxy runs of exact
-    images. EVIDENCE is one passed report or {"reports": [...]}: one per image
-    the pinned native compiler has been seen to produce from this source (it
-    does not yet build reproducibly). The image CI built must pass the header
-    checks and carry the SHA-256 of a passed run, otherwise the evidence is
-    stale and the release stops."""
+    images. EVIDENCE is one passed report (or {"reports": [...]}, one per
+    image). Since Sig 0.6.12 the native SB0X build is bit-identical across
+    fresh caches and job counts, so one run of the pinned compiler's image
+    covers CI's build. The image CI built must pass the header checks and
+    carry the SHA-256 of a passed run, otherwise the evidence is stale and
+    the release stops."""
     layout = image_layout(image)
     digest = hashlib.sha256(image).hexdigest()
     document = json.loads(evidence_path.read_text(encoding="utf-8"))
