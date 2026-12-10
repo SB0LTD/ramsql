@@ -31,6 +31,9 @@ var source_wal: Persistence = .{};
 var durable: Persistence = .{};
 var backing: [2][131072]u8 align(64) = undefined;
 var buffers: [2][4096]u8 = undefined;
+/// A rotation's own scratch: the store encodes commits into buffers[1]
+/// while the image is written and the WAL tail copied.
+var rotation_scratch: [4096]u8 = undefined;
 var result: Raw.Result = .{};
 var assertions: usize = 0;
 
@@ -155,8 +158,20 @@ fn crashFixture(action: []const u8, stem: []const u8, phase_name: []const u8) !v
     defer durable.close();
     var sql_client: Store.Connection = .{ .store = &staged, .id = 2 };
     if (std.mem.eql(u8, action, "fault")) {
+        // Commits land in the old WAL at every phase of the rotation: after
+        // the cut, between image rows, after the tail catch-up. Each is
+        // acknowledged (flushed) before the next phase begins.
         try sql_client.execute("INSERT INTO journal VALUES (2)", &result);
-        try durable.rotateCheckpoint(&buffers[1], &crashBoundary);
+        try durable.beginRotation(&crashBoundary);
+        try sql_client.execute("INSERT INTO journal VALUES (3)", &result);
+        var between_rows: RowWriter = .{ .client = &sql_client };
+        try durable.writeRotationImage(&rotation_scratch, .{ .context = &between_rows, .run = RowWriter.run });
+        try check(between_rows.done);
+        try durable.publishRotationImage(&crashBoundary);
+        try check(try durable.catchUpRotation(&rotation_scratch) == 0);
+        try sql_client.execute("INSERT INTO journal VALUES (5)", &result);
+        try check(durable.rotationBehind() == 1);
+        try durable.finishRotation(&rotation_scratch, std.math.maxInt(u64), &crashBoundary);
         return error.CrashBoundaryNotReached;
     }
     if (std.mem.eql(u8, action, "fail_selection")) {
@@ -175,30 +190,69 @@ fn crashFixture(action: []const u8, stem: []const u8, phase_name: []const u8) !v
         try check(result.row_count == 2 and result.row(1)[0].integer == 2);
         return;
     }
-    if (!std.mem.eql(u8, action, "verify")) return error.InvalidFixtureMode;
-    const selected_new = crash_phase == .after_selection or crash_phase == .after_handoff;
-    // The seed logs eight records, so WAL sequence 9 is the first anchor,
-    // 10 is the acknowledged DML, and 11 is the replacement anchor.
+    const failed = std.mem.eql(u8, action, "verify_failed");
+    if (!failed and !std.mem.eql(u8, action, "verify")) return error.InvalidFixtureMode;
+    // The seed logs eight records, so WAL sequence 9 is the first anchor
+    // and 10 the first acknowledged DML; 11-13 follow it in the old WAL
+    // (rows 3-5). The new WAL's anchor is 11 and holds them as 12-14.
     // Physical slot allocation must not matter.
-    try check(opened.sequence == if (selected_new) @as(u64, 11) else 10);
-    try sql_client.execute("SELECT id FROM journal ORDER BY id", &result);
-    try check(result.row_count == 2 and result.row(0)[0].integer == 1 and result.row(1)[0].integer == 2);
+    const expected = expectation(crash_phase, failed);
+    try check(opened.sequence == expected.sequence);
+    try check(durable.checkpoint_selection.?.generation == @as(u64, if (expected.selected_new) 2 else 1));
+    try check(try journalIds(&sql_client, expected.rows, 0));
     try assertCatalog(&sql_client);
-    try sql_client.execute("INSERT INTO journal VALUES (3)", &result);
+    try sql_client.execute("INSERT INTO journal VALUES (20)", &result);
     // A failed process may have left an unselected generation 2. Skip it.
     try durable.rotateCheckpoint(&buffers[1], null);
-    try sql_client.execute("INSERT INTO journal VALUES (4)", &result);
+    try sql_client.execute("INSERT INTO journal VALUES (21)", &result);
     const sequence = durable.sequence;
     durable.close();
     try bind(&staged, 1);
     const reopened = try durable.initCheckpoint(stem, identity, &staged, &buffers[1]);
     try check(reopened.sequence == sequence and !reopened.truncated_tail);
     sql_client = .{ .store = &staged, .id = 3 };
-    try sql_client.execute("SELECT id FROM journal ORDER BY id", &result);
-    try check(result.row_count == 4);
-    for (0..4) |i| try check(result.row(i)[0].integer == @as(i64, @intCast(i + 1)));
+    try check(try journalIds(&sql_client, expected.rows, 2));
     try assertCatalog(&sql_client);
     std.debug.print("CHECKPOINT_CRASH_RECOVERED {s} {d} assertions\n", .{@tagName(crash_phase), assertions});
+}
+
+/// Inserts row 4 from between the image's rows, once.
+const RowWriter = struct {
+    client: *Store.Connection,
+    done: bool = false,
+
+    fn run(raw: ?*anyopaque) bool {
+        const self: *RowWriter = @ptrCast(@alignCast(raw.?));
+        if (self.done) return false;
+        self.client.execute("INSERT INTO journal VALUES (4)", &result) catch @panic("insert between image rows failed");
+        self.done = true;
+        return true;
+    }
+};
+
+const Expectation = struct { rows: usize, sequence: u64, selected_new: bool };
+
+/// What a kill at `phase` leaves acknowledged (fault), or a failed
+/// selector switch (fail_selection).
+fn expectation(phase: persistence.CheckpointPhase, failed: bool) Expectation {
+    if (failed) return .{ .rows = 2, .sequence = 10, .selected_new = false };
+    return switch (phase) {
+        .cut => .{ .rows = 2, .sequence = 10, .selected_new = false },
+        .image_published, .staged => .{ .rows = 4, .sequence = 12, .selected_new = false },
+        .tail_copied, .before_selection => .{ .rows = 5, .sequence = 13, .selected_new = false },
+        .after_selection, .after_handoff => .{ .rows = 5, .sequence = 14, .selected_new = true },
+    };
+}
+
+/// journal holds ids 1..rows, then `extra` of 20, 21.
+fn journalIds(client: *Store.Connection, rows: usize, extra: usize) !bool {
+    try client.execute("SELECT id FROM journal ORDER BY id", &result);
+    if (result.row_count != rows + extra) return false;
+    for (0..rows + extra) |i| {
+        const wanted: i64 = if (i < rows) @intCast(i + 1) else @intCast(20 + i - rows);
+        if (result.row(i)[0].integer != wanted) return false;
+    }
+    return true;
 }
 
 var retire_crash_at: usize = 0;

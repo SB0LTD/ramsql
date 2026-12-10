@@ -447,8 +447,39 @@ rotation attempt, including batches recorded as one WAL entry. A due rotation
 is not deferred by group commit: it first flushes and publishes the commits
 still waiting for their flush.
 
-The server holds its database write gate while sealing the image and handing
-off to the new WAL. This can stall queries in proportion to database size.
+Writers stall only for a bounded time while a generation is written, not in
+proportion to the database size. A rotation of an image above
+`--checkpoint-inline-rows N` row slots (default 4096; 0 sends every rotation
+there) runs on a checkpoint worker thread in phases:
+
+1. Cut (write gate): commits waiting for group commit are flushed, the MVCC
+   snapshot is pinned and the old WAL's end recorded. No row is read.
+2. Image (store lock only; readers keep running): rows visible at the pinned
+   snapshot are written between writers' turns. Whenever a writer waits, the
+   worker lets it in after the current row. Versions the snapshot can see are
+   not reclaimed until the image is read. DDL committed or open meanwhile
+   ends this image ("checkpoint deferred"); the next rotation tries again.
+3. The image and the new WAL's anchor are synced and published under their
+   generation names (nothing selects them yet).
+4. Records the old WAL received since the cut are copied into the new WAL,
+   outside every lock, until at most 256 remain.
+5. Final (write gate): those last records are copied and the new WAL synced,
+   then the manifest is switched and the writer handed to the new WAL. This
+   costs a bounded number of records and syncs, whatever the database size.
+   If writers keep more than 256 records ahead, the worker catches up and
+   retries, copying the rest under the gate after eight attempts.
+6. Superseded generations are retired, outside the write gate.
+
+Until the manifest switch the old generation stays selected and holds every
+acknowledged commit, so a crash at any phase recovers exactly as before (CI
+kills the fixture after each phase with commits made after the cut, between
+image rows and after the catch-up). An interrupted or failed rotation removes
+the files it created; one at a time runs, and rotation triggers (including
+`CHECKPOINT`) that arrive meanwhile wait for the next writer turn after it.
+Smaller images, and servers that cannot start the worker, rotate inline under
+the write gate, stalling writers for the whole image as before 0.5.0.
+`tools/test_checkpoint_stall.py` measures the longest writer statement during
+a rotation at several sizes and fails if it grows with the size.
 The stable `STEM.lock` excludes a second writer for the entire server lifetime.
 The manifest selects exactly one `STEM.gN.image` and `STEM.gN.wal` pair. The new
 image, WAL anchor and selector are synchronized before the switch. An
@@ -475,17 +506,20 @@ after every removed file). It scans down from the selection until 64 numbers
 in a row hold no file; files below such a gap (only possible after manual
 deletion) are left alone. A file another process still holds open (an online
 backup reading it on Windows) may stay until the next retirement; that never
-affects writes. Retirement runs under the write gate after the rotation and
-costs one existence check per generation number scanned plus the removals. Do
+affects writes. Retirement runs after the rotation (under the write gate
+only for inline rotations) and costs one existence check per generation
+number scanned plus the removals. Do
 not delete the stable lock file. If the initial bootstrap was interrupted
 before publication, use a fresh stem and preserve the source WAL.
 
 ### Online backup and CHECKPOINT
 
 `CHECKPOINT` (superuser or `pg_checkpoint`, as in PostgreSQL) publishes a
-generation at once when anything was logged since the selected one, with or
-without `--checkpoint-every`, and then retires superseded generations. It
-holds the write gate like any rotation.
+generation when anything was logged since the selected one, with or without
+`--checkpoint-every`, and then retires superseded generations. Small images
+are selected before the statement completes; a larger one is handed to the
+checkpoint worker and selected shortly after it, without stalling writers
+for the image (see the phases above).
 
 An online backup copies a checkpoint database while the server keeps serving:
 

@@ -8,14 +8,17 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from test_persistence import DurableServer
-from test_server import errors
+from test_server import errors, rows
 from postgres_profile import options as postgres_profile_options
 
 
-PHASES = ("staged", "before_selection", "after_selection", "after_handoff")
+# Every boundary of a phased rotation, with commits after the cut, between
+# image rows and after the tail catch-up (tests/checkpoint_startup.sig).
+PHASES = ("cut", "image_published", "staged", "tail_copied", "before_selection", "after_selection", "after_handoff")
 IDENTITY = "00112233445566778899aabbccddeeff"
 # Superseded generations stay (retirement is tested in test_checkpoint_backup.py).
 KEEP_ALL = ("--checkpoint-keep", "0")
@@ -218,6 +221,81 @@ def concurrent_writers(binary, root):
         execute(server, "SELECT id FROM journal ORDER BY id", [[str(i)] for i in range(1, 25)])
 
 
+def background_rotations(binary, root):
+    """Rotations on the checkpoint worker (--checkpoint-inline-rows 0) while
+    four connections commit, DDL interrupts an image, and the server is
+    killed at varying points of a rotation: every acknowledged row recovers."""
+    original = root / "background.wal"
+    stem = root / "background"
+    with DurableServer(binary, original, create=True, storage_options=("--workers", "1")) as server:
+        execute(server, "CREATE TABLE journal (id INTEGER PRIMARY KEY, pad TEXT)")
+        execute(server, "BEGIN; CREATE TABLE ring_a (id INT PRIMARY KEY, b INT); "
+                        "CREATE TABLE ring_b (id INT PRIMARY KEY, a INT REFERENCES ring_a(id)); "
+                        "ALTER TABLE ring_a ADD CONSTRAINT ring FOREIGN KEY (b) REFERENCES ring_b(id); COMMIT")
+        execute(server, "INSERT INTO journal SELECT i, repeat('x', 40) FROM generate_series(100000, 101999) i")
+    bootstrap = subprocess.run(
+        [str(binary), "--data", str(original), "--bootstrap-checkpoint",
+         "--checkpoint-stem", str(stem), "--checkpoint-id", IDENTITY],
+        capture_output=True, text=True, timeout=40,
+    )
+    assert bootstrap.returncode == 0, bootstrap.stderr
+    acknowledged = set()
+    lock = threading.Lock()
+
+    def insert_partition(server, start, count):
+        pg = server.connect()
+        try:
+            for row in range(start, start + count):
+                pg.ok(f"INSERT INTO journal VALUES ({row}, 'p')")
+                with lock:
+                    acknowledged.add(row)
+        except Exception:  # the server was killed: unacknowledged
+            pass
+        finally:
+            try:
+                pg.close()
+            except OSError:
+                pass
+
+    options = ("--workers", "4", "--checkpoint-every", "16", "--checkpoint-inline-rows", "0", *KEEP_ALL)
+    with CheckpointServer(binary, stem, storage_options=options) as server:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            jobs = [pool.submit(insert_partition, server, i, 60) for i in range(1, 241, 60)]
+            # A table created while an image may be written ends that
+            # image (deferred); a later rotation includes it.
+            execute(server, "CREATE TABLE late (id INT PRIMARY KEY)")
+            execute(server, "INSERT INTO late VALUES (1)")
+            for job in jobs:
+                job.result()
+        execute(server, "CHECKPOINT")
+        deadline = time.monotonic() + 30
+        while selector(stem) < 3:
+            assert time.monotonic() < deadline, "background rotations never selected"
+            time.sleep(0.01)
+    assert len(acknowledged) == 240
+    for round_index in range(6):
+        with CheckpointServer(binary, stem, storage_options=options) as server:
+            base = 1000 * (round_index + 1)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                jobs = [pool.submit(insert_partition, server, base + i * 100, 100) for i in range(4)]
+                execute(server, "CHECKPOINT")
+                time.sleep(0.01 * (round_index * 7 % 11))
+                server.crash()
+                for job in jobs:
+                    job.result()
+    with CheckpointServer(binary, stem, storage_options=("--workers", "4", *KEEP_ALL)) as server:
+        pg = server.connect()
+        try:
+            present = {int(row[0]) for row in rows(pg.ok("SELECT id FROM journal WHERE id < 100000"))}
+            pg.ok("SELECT count(*) FROM journal WHERE id >= 100000", [["2000"]])
+            pg.ok("SELECT id FROM late", [["1"]])
+            pg.ok("SELECT conname FROM pg_constraint WHERE conname = 'ring'", [["ring"]])
+        finally:
+            pg.close()
+    missing = acknowledged - present
+    assert not missing, sorted(missing)[:20]
+
+
 def boundary_crashes(fixture, root):
     for phase in PHASES:
         stem = root / phase
@@ -239,17 +317,18 @@ def boundary_crashes(fixture, root):
         verified = subprocess.run([str(fixture), "verify", str(stem), phase],
                                   capture_output=True, text=True, timeout=40)
         assert verified.returncode == 0, verified.stderr
-        assert "CHECKPOINT_CRASH_RECOVERED " + phase + " 18 assertions" in verified.stderr, verified.stderr
-        assert selector(stem) == 3
+        assert "CHECKPOINT_CRASH_RECOVERED " + phase + " 15 assertions" in verified.stderr, verified.stderr
+        # A kill at the cut left no generation 2 file to skip.
+        assert selector(stem) == (2 if phase == "cut" else 3)
 
 
 def selector_failure(fixture, root):
     stem = root / "selector_failure"
-    for action in ("seed", "fail_selection", "verify"):
+    for action in ("seed", "fail_selection", "verify_failed"):
         result = subprocess.run([str(fixture), action, str(stem), "before_selection"],
                                 capture_output=True, text=True, timeout=40)
         assert result.returncode == 0, (action, result.stderr)
-        assert selector(stem) == (3 if action == "verify" else 1)
+        assert selector(stem) == (3 if action == "verify_failed" else 1)
 
 
 def main():
@@ -268,6 +347,7 @@ def main():
     owned_sequence_recovery(options.binary.resolve(), output, named=True)
     if options.concurrent:
         concurrent_writers(options.binary.resolve(), output)
+        background_rotations(options.binary.resolve(), output)
     if options.fixture:
         boundary_crashes(options.fixture.resolve(), output)
         selector_failure(options.fixture.resolve(), output)
@@ -277,6 +357,7 @@ def main():
                       "named_schema_recovery_tested": True,
                       "publication_boundary_crashes": len(PHASES) if options.fixture else 0,
                       "concurrent_writers": 4 if options.concurrent else 0,
+                      "background_rotation_kills": 6 if options.concurrent else 0,
                       "selector_failure_tested": options.fixture is not None,
                       "evidence_directory": str(output)}, sort_keys=True))
 

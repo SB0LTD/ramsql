@@ -361,6 +361,9 @@ jobs:
           $arguments = @('--fixture', "sig-out/bin/contract-checkpoint-startup$suffix", '--concurrent')
           python tools/test_checkpoint_runtime.py @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Bound writer stalls while checkpoint generations are written
+        if: matrix.lane == 'durability'
+        run: python tools/test_checkpoint_stall.py --sizes 10000,100000
       - name: Back up running checkpoint databases, retire superseded generations and kill retirement at every file
         if: matrix.lane == 'durability'
         run: |

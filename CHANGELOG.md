@@ -26,6 +26,14 @@ published as a full release. Landed so far:
   and composite types over a table's row type. Files written by the published
   0.4.9 binary are tested to open (`tools/test_upgrade.py`). See
   [OPERATIONS.md](OPERATIONS.md#online-backup-and-checkpoint).
+- Bounded checkpoint write stalls: a rotation of a large image pins an MVCC
+  snapshot under the write gate, writes the image from it on a checkpoint
+  worker between writers' turns, copies the WAL records committed meanwhile
+  into the new generation, and takes the gate again only for the last
+  records, the manifest switch and the WAL handoff. Writers' longest stall no
+  longer grows with the database (`tools/test_checkpoint_stall.py`); crashes
+  at every new phase recover exactly. `--checkpoint-inline-rows N` (default
+  4096) keeps small images inline.
 - PostgreSQL-scale schemas: the default build holds 4,096 tables (up to
   65,536 with `-Dtables`) of up to 1,600 columns, PostgreSQL's limit (were 8
   tables of 8 columns from source and 32 of 9 in hosted archives). Table

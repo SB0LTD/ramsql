@@ -3,6 +3,11 @@
 //! a single active WAL and publishes commits only after stable storage.
 //! Checkpoint mode retains its stable writer lock while replacing the manifest
 //! and switching the active WAL. Ordinary WAL mode keeps its original file.
+//! A rotation runs in phases (beginRotation .. finishRotation): only the cut
+//! and the final tail copy, selection and handoff need the writer gate; the
+//! image is written from a pinned MVCC snapshot between writers' turns and
+//! the old WAL's records after the cut are copied into the new one, so the
+//! writers' stall does not grow with the database.
 //!
 //! Payload kinds: 3 is the committed change record, 4 is two-phase state. Legacy
 //! SQL-text kinds are replayed with the alpha grammar only: kind 2 for
@@ -22,7 +27,12 @@ pub const change_kind: u16 = 3;
 const database_identity_kind: u16 = 8;
 pub const checkpoint_anchor_kind: u16 = 24;
 pub const CheckpointIdentity = manifest.DatabaseIdentity;
-pub const CheckpointPhase = enum { staged, before_selection, after_selection, after_handoff };
+/// Observer points of a rotation, in order. `cut`: the snapshot is pinned
+/// and the old WAL position recorded; `image_published`: the new image is
+/// on disk under its final name; `staged`: its WAL (the anchor) too;
+/// `tail_copied`: every old-WAL record after the cut is in the new WAL and
+/// synced. Until `after_selection` the old generation stays authoritative.
+pub const CheckpointPhase = enum { cut, image_published, staged, tail_copied, before_selection, after_selection, after_handoff };
 pub const CheckpointObserver = *const fn (CheckpointPhase) void;
 pub const DatabaseIdentity = struct { cluster: [16]u8, oid: u32 };
 
@@ -112,11 +122,9 @@ pub fn stageCheckpointGeneration(
             try self.writer.append(bytes);
         }
     };
-    var names: [4][CheckpointLayout.path_capacity]u8 = undefined;
+    var names: [2][CheckpointLayout.path_capacity]u8 = undefined;
     const image_path = try layout.generationPath(&names[0], generation, .image);
-    const wal_path = try layout.generationPath(&names[1], generation, .wal);
-    const pending_image = std.fmt.bufPrint(&names[2], "{s}.pending", .{image_path}) catch return error.PathTooLong;
-    const pending_wal = std.fmt.bufPrint(&names[3], "{s}.pending", .{wal_path}) catch return error.PathTooLong;
+    const pending_image = std.fmt.bufPrint(&names[1], "{s}.pending", .{image_path}) catch return error.PathTooLong;
 
     var image = try disk.File.createExclusive(pending_image);
     defer disk.remove(pending_image) catch {};
@@ -129,23 +137,35 @@ pub fn stageCheckpointGeneration(
     const seal = try writer.finish();
     image.close();
 
-    const selection: manifest.Selection = .{
+    const selection = generationSelection(identity, generation, sequence, database.csn, seal);
+    // A later error may leave an unselected image. Never replace an existing
+    // file or remove a final pathname that another operation could own.
+    try disk.publishNew(pending_image, image_path);
+    try publishGenerationWal(layout, selection);
+    return selection;
+}
+
+fn generationSelection(identity: manifest.DatabaseIdentity, generation: u64, sequence: u64, csn: u64, seal: snapshot.Seal) manifest.Selection {
+    return .{
         .identity = identity, .generation = generation, .base_sequence = sequence,
-        .sql_csn = database.csn, .image_bytes = seal.payload_bytes, .image_digest = seal.digest,
+        .sql_csn = csn, .image_bytes = seal.payload_bytes, .image_digest = seal.digest,
         .anchor_offset = 0, .anchor_length = manifest.record_size, .anchor_kind = checkpoint_anchor_kind,
     };
+}
+
+/// The new generation's WAL: only its synced anchor, published under its
+/// final name (never replacing a file).
+fn publishGenerationWal(layout: CheckpointLayout, selection: manifest.Selection) !void {
+    var names: [2][CheckpointLayout.path_capacity]u8 = undefined;
+    const wal_path = try layout.generationPath(&names[0], selection.generation, .wal);
+    const pending_wal = std.fmt.bufPrint(&names[1], "{s}.pending", .{wal_path}) catch return error.PathTooLong;
     const anchor = try selection.encode();
     var wal = try disk.File.createExclusive(pending_wal);
     defer disk.remove(pending_wal) catch {};
     defer wal.close();
     try log.appendKind(&wal, try selection.anchorSequence(), &anchor, checkpoint_anchor_kind);
     wal.close();
-
-    // A later error may leave an unselected image. Never replace an existing
-    // file or remove a final pathname that another operation could own.
-    try disk.publishNew(pending_image, image_path);
     try disk.publishNew(pending_wal, wal_path);
-    return selection;
 }
 
 fn temporaryManifestPath(layout: CheckpointLayout, generation: u64, out: []u8) ![]const u8 {
@@ -494,6 +514,10 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
         /// Generation numbers at or below this are known to hold no file
         /// (retireGenerations); zero after every open.
         retire_floor: u64 = 0,
+        /// The rotation between beginRotation and finishRotation or
+        /// abandonRotation, and what its pinned image reads (pin).
+        rotation: ?Rotation = null,
+        frozen: Raw.BaseSnapshot.Frozen = .{},
         /// Group commit (PERF-03/04): the last appended sequence, readable
         /// by a flusher outside the writer gate, and the last sequence known
         /// to be on stable storage. `flush_failed` is sticky: after one failed
@@ -701,15 +725,58 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             try disk.publishNew(pending, target);
         }
 
-        /// Switch an already running checkpoint database to a fresh WAL. The
-        /// caller must hold the same server write gate as commits and prevent
-        /// concurrent reads of the database until the method returns.
+        const ImageWriter = snapshot.Writer(disk.File);
+        const ImageSink = struct {
+            writer: *ImageWriter,
+            pub fn appendAll(self: @This(), bytes: []const u8) !void {
+                try self.writer.append(bytes);
+            }
+        };
+
+        /// One rotation in progress. Every file it names belongs to its
+        /// generation, which no manifest selects until finishRotation.
+        pub const Rotation = struct {
+            generation: u64,
+            /// The old WAL's last sequence at the cut: the image's base.
+            base_sequence: u64,
+            /// The old WAL read through a shared handle and the position of
+            /// its first record not yet in the new WAL.
+            source: disk.File,
+            cursor: log.CopyCursor,
+            pinned: bool = true,
+            image: disk.File = .{},
+            image_open: bool = false,
+            writer: ?ImageWriter = null,
+            image_published: bool = false,
+            selection: ?manifest.Selection = null,
+            next_wal: disk.File = .{},
+            wal_open: bool = false,
+            wal_published: bool = false,
+        };
+
+        /// Switch an already running checkpoint database to a fresh WAL in
+        /// one call: every phase below with the caller's server write gate
+        /// held throughout (offline tools, tests, small images). Readers of
+        /// the database may run; nothing changes it meanwhile.
         pub fn rotateCheckpoint(self: *Self, scratch: []u8, observer: ?CheckpointObserver) !void {
+            try self.beginRotation(observer);
+            errdefer self.abandonRotation();
+            try self.writeRotationImage(scratch, null);
+            try self.publishRotationImage(observer);
+            try self.finishRotation(scratch, std.math.maxInt(u64), observer);
+        }
+
+        /// Phase 1, writer gate held, no flush in flight, no staged commit:
+        /// pin the committed state (Raw.BaseSnapshot.pin, which refuses
+        /// while a transaction is open) and record the old WAL position.
+        /// Bounded: no row is read.
+        pub fn beginRotation(self: *Self, observer: ?CheckpointObserver) !void {
+            if (self.rotation != null) return error.CheckpointInProgress;
             const layout = self.checkpoint_layout orelse return error.InvalidCheckpointStore;
             const previous = self.checkpoint_selection orelse return error.InvalidCheckpointStore;
             const store = self.store orelse return error.PersistenceClosed;
-            if (!self.active or self.file.poisoned or store.storage_failed or store.prepare_fn != null)
-                return error.StorageUnavailable;
+            if (!self.active or self.file.poisoned or store.storage_failed or store.prepare_fn != null or
+                self.flush_failed.load(.acquire)) return error.StorageUnavailable;
             // A staged commit's record is in the old WAL but not in the image.
             if (comptime @hasDecl(Store, "stagedCount")) if (store.stagedCount() != 0) return error.CheckpointNoChanges;
             if (self.sequence >= std.math.maxInt(u64) - 1) return error.GenerationExhausted;
@@ -718,18 +785,114 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             // a row/catalog transaction or advancing the SQL snapshot clock.
             if (self.sequence <= try previous.anchorSequence()) return error.CheckpointNoChanges;
             const generation = try nextGeneration(layout, previous.generation);
+            var path: [CheckpointLayout.path_capacity]u8 = undefined;
+            var source = try disk.File.openReadShared(try layout.generationPath(&path, previous.generation, .wal));
+            errdefer source.close();
+            // Under the gate the old WAL ends with record `self.sequence`.
+            const offset = try self.file.length();
+            try Raw.BaseSnapshot.pin(&store.database, &self.frozen);
+            self.rotation = .{
+                .generation = generation, .base_sequence = self.sequence,
+                .source = source, .cursor = .{ .offset = offset, .sequence = self.sequence },
+            };
+            if (observer) |watch| watch(.cut);
+        }
+
+        /// Phase 2, writer gate held on entry and on return: stream the
+        /// pinned image into its pending file. `pause` may let writers in
+        /// between rows (Raw.BaseSnapshot.writePinned); a structural
+        /// transaction meanwhile ends it with SnapshotInterrupted. Unpins
+        /// once the image is read: its versions may then be reclaimed.
+        pub fn writeRotationImage(self: *Self, scratch: []u8, pause: ?Raw.BaseSnapshot.Pause) !void {
+            const rotation = if (self.rotation) |*value| value else return error.InvalidCheckpointStore;
+            const layout = self.checkpoint_layout orelse return error.InvalidCheckpointStore;
+            const previous = self.checkpoint_selection orelse return error.InvalidCheckpointStore;
+            const store = self.store orelse return error.PersistenceClosed;
+            if (rotation.image_open or !rotation.pinned) return error.InvalidCheckpointStore;
+            var names: [2][CheckpointLayout.path_capacity]u8 = undefined;
+            const image_path = try layout.generationPath(&names[0], rotation.generation, .image);
+            const pending_image = std.fmt.bufPrint(&names[1], "{s}.pending", .{image_path}) catch return error.PathTooLong;
+            rotation.image = try disk.File.createExclusive(pending_image);
+            rotation.image_open = true;
+            rotation.writer = try ImageWriter.begin(&rotation.image, .{
+                .database_id = previous.identity.database, .generation = rotation.generation,
+                .wal_sequence = rotation.base_sequence, .sql_csn = self.frozen.csn,
+            });
+            try Raw.BaseSnapshot.writePinned(&store.database, &self.frozen, ImageSink{ .writer = &rotation.writer.? }, scratch, pause);
+            Raw.BaseSnapshot.unpin(&store.database);
+            rotation.pinned = false;
+        }
+
+        /// Phase 3, no gate needed (only this rotation's files): seal and
+        /// sync the image, publish it, then the new WAL with its anchor,
+        /// opened for the tail copy.
+        pub fn publishRotationImage(self: *Self, observer: ?CheckpointObserver) !void {
+            const rotation = if (self.rotation) |*value| value else return error.InvalidCheckpointStore;
+            const layout = self.checkpoint_layout orelse return error.InvalidCheckpointStore;
+            const previous = self.checkpoint_selection orelse return error.InvalidCheckpointStore;
+            if (rotation.pinned or rotation.writer == null) return error.InvalidCheckpointStore;
+            var names: [2][CheckpointLayout.path_capacity]u8 = undefined;
+            const image_path = try layout.generationPath(&names[0], rotation.generation, .image);
+            const pending_image = std.fmt.bufPrint(&names[1], "{s}.pending", .{image_path}) catch return error.PathTooLong;
+            const seal = try rotation.writer.?.finish();
+            rotation.writer = null;
+            rotation.image.close();
+            rotation.image_open = false;
+            const selection = generationSelection(previous.identity, rotation.generation, rotation.base_sequence, self.frozen.csn, seal);
+            disk.publishNew(pending_image, image_path) catch |err| {
+                disk.remove(pending_image) catch {};
+                return err;
+            };
+            rotation.image_published = true;
+            if (observer) |watch| watch(.image_published);
+            try publishGenerationWal(layout, selection);
+            rotation.wal_published = true;
+            rotation.next_wal = try disk.File.openExisting(try layout.generationPath(&names[0], rotation.generation, .wal));
+            rotation.wal_open = true;
+            rotation.selection = selection;
+            if (observer) |watch| watch(.staged);
+        }
+
+        /// Phase 4, no gate needed: copy the old WAL's records appended
+        /// since the cut (renumbered after the new anchor) into the new WAL,
+        /// unsynced. Commits go on meanwhile. Returns how many appended
+        /// records are still not copied.
+        pub fn catchUpRotation(self: *Self, scratch: []u8) !u64 {
+            const rotation = if (self.rotation) |*value| value else return error.InvalidCheckpointStore;
+            if (!rotation.wal_open) return error.InvalidCheckpointStore;
+            _ = try log.copyFrames(&rotation.source, &rotation.next_wal, scratch, &rotation.cursor, self.appended.load(.acquire), 1, @as(u32, 1) << change_kind);
+            return self.appended.load(.acquire) -| rotation.cursor.sequence;
+        }
+
+        /// Records appended to the old WAL since the last catch-up.
+        pub fn rotationBehind(self: *const Self) u64 {
+            const rotation = self.rotation orelse return 0;
+            return self.sequence -| rotation.cursor.sequence;
+        }
+
+        /// Phase 5, writer gate held, no flush in flight, no staged commit:
+        /// copy the last records (refusing with CheckpointBehind when more
+        /// than `max_records` remain), sync the new WAL, then select the
+        /// generation and hand the writer over to its WAL. Until the
+        /// manifest switch the old generation is authoritative and holds
+        /// every record; afterwards the new one holds all of them.
+        pub fn finishRotation(self: *Self, scratch: []u8, max_records: u64, observer: ?CheckpointObserver) !void {
+            const rotation = if (self.rotation) |*value| value else return error.InvalidCheckpointStore;
+            const layout = self.checkpoint_layout orelse return error.InvalidCheckpointStore;
+            const store = self.store orelse return error.PersistenceClosed;
+            const selected = rotation.selection orelse return error.InvalidCheckpointStore;
+            if (!self.active or self.file.poisoned or store.storage_failed or self.flush_failed.load(.acquire))
+                return error.StorageUnavailable;
+            if (comptime @hasDecl(Store, "stagedCount")) if (store.stagedCount() != 0) return error.CheckpointNoChanges;
+            if (self.sequence -| rotation.cursor.sequence > max_records) return error.CheckpointBehind;
+            _ = try log.copyFrames(&rotation.source, &rotation.next_wal, scratch, &rotation.cursor, self.sequence, 1, @as(u32, 1) << change_kind);
+            if (rotation.cursor.sequence != self.sequence) return error.InvalidSequence;
+            try rotation.next_wal.sync();
+            if (observer) |watch| watch(.tail_copied);
             var manifest_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
             var pending_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
-            var wal_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
             const target = try layout.stablePath(&manifest_buffer, .manifest);
-            const pending = try temporaryManifestPath(layout, generation, &pending_buffer);
-            const wal_path = try layout.generationPath(&wal_buffer, generation, .wal);
-
-            const selected = try stageCheckpointGeneration(Raw, layout, generation, previous.identity, &store.database, self.sequence, scratch);
-            if (observer) |watch| watch(.staged);
-            var next_wal = try disk.File.openExisting(wal_path);
-            errdefer next_wal.close();
-            const next_sequence = try selected.anchorSequence();
+            const pending = try temporaryManifestPath(layout, rotation.generation, &pending_buffer);
             var file = try disk.File.createExclusive(pending);
             defer disk.remove(pending) catch {};
             defer file.close();
@@ -738,9 +901,12 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             if (observer) |watch| watch(.before_selection);
             disk.replaceAtomic(pending, target) catch |err| {
                 // The rename may have succeeded before sync failed. Appending
-                // to either WAL could lose acknowledgements after recovery.
+                // to either WAL could lose acknowledgements after recovery,
+                // and the new generation's files may be the selected ones.
                 store.storage_failed = true;
                 self.file.poison();
+                rotation.image_published = false;
+                rotation.wal_published = false;
                 return err;
             };
             if (observer) |watch| watch(.after_selection);
@@ -748,24 +914,59 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             // From this point the new generation is authoritative. No
             // fallible work may separate selector publication from handoff.
             var old_wal = self.file;
-            self.file = next_wal;
+            self.file = rotation.next_wal;
+            rotation.wal_open = false;
+            // The anchor took base + 1; record s of the old WAL is s + 1 here.
+            const next_sequence = rotation.cursor.sequence + 1;
             self.sequence = next_sequence;
-            // The new WAL's anchor is synced (stageCheckpointGeneration).
+            // The new WAL is synced through its last record.
             self.appended.store(next_sequence, .release);
             self.raiseDurable(next_sequence);
             self.checkpoint_selection = selected;
             old_wal.close();
+            rotation.source.close();
+            self.rotation = null;
             if (observer) |watch| watch(.after_handoff);
+        }
+
+        /// End a rotation that will not be selected, writer gate held:
+        /// release the pin, close its files and remove the ones it created.
+        /// The old generation stays selected and keeps every record.
+        pub fn abandonRotation(self: *Self) void {
+            const rotation = if (self.rotation) |*value| value else return;
+            if (rotation.pinned) if (self.store) |store| Raw.BaseSnapshot.unpin(&store.database);
+            const layout = self.checkpoint_layout.?;
+            var names: [2][CheckpointLayout.path_capacity]u8 = undefined;
+            if (rotation.image_open) {
+                rotation.image.close();
+                if (layout.generationPath(&names[0], rotation.generation, .image)) |image_path| {
+                    if (std.fmt.bufPrint(&names[1], "{s}.pending", .{image_path})) |pending| disk.remove(pending) catch {} else |_| {}
+                } else |_| {}
+            }
+            if (rotation.wal_open) rotation.next_wal.close();
+            // Unselected files this rotation created; a failed removal
+            // leaves them to nextGeneration (skipped) and retirement.
+            if (rotation.wal_published) if (layout.generationPath(&names[0], rotation.generation, .wal)) |wal_path| disk.remove(wal_path) catch {} else |_| {};
+            if (rotation.image_published) if (layout.generationPath(&names[0], rotation.generation, .image)) |image_path| disk.remove(image_path) catch {} else |_| {};
+            rotation.source.close();
+            self.rotation = null;
         }
 
         /// Retire superseded generations of the selected one under this
         /// writer lock (retireGenerations). Never while the selection may
         /// be uncertain: a poisoned writer keeps every file.
         pub fn retireCheckpoints(self: *Self, keep: usize, observer: ?RetireObserver) !Retired {
-            const layout = self.checkpoint_layout orelse return error.InvalidCheckpointStore;
             const selected = self.checkpoint_selection orelse return error.InvalidCheckpointStore;
             if (!self.active or self.file.poisoned) return error.StorageUnavailable;
-            return retireGenerations(layout, selected.generation, keep, &self.retire_floor, observer);
+            return self.retireSelected(selected.generation, keep, observer);
+        }
+
+        /// retireCheckpoints of a generation this thread just selected
+        /// (finishRotation), without the writer gate: only the generation
+        /// files below it are touched. One retirement at a time.
+        pub fn retireSelected(self: *Self, generation: u64, keep: usize, observer: ?RetireObserver) !Retired {
+            const layout = self.checkpoint_layout orelse return error.InvalidCheckpointStore;
+            return retireGenerations(layout, generation, keep, &self.retire_floor, observer);
         }
 
         pub fn checkpointBaseSequence(self: *const Self) ?u64 {
@@ -975,6 +1176,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
                     store.storage_failed = true;
                 }
             }
+            self.abandonRotation();
             self.file.close();
             self.writer_lock.close();
             self.checkpoint_layout = null;

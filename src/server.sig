@@ -70,6 +70,10 @@ pub const Options = struct {
     /// Generations kept at or below the selected one (it included) when
     /// superseded ones are retired; 0 keeps every file.
     checkpoint_keep: usize = 2,
+    /// Images of at most this many row slots are written in the rotation's
+    /// own writer turn; larger ones on the checkpoint worker, between
+    /// writers' turns (0: always on the worker).
+    checkpoint_inline_rows: u64 = default_checkpoint_inline_rows,
     /// Durable startup creates a missing `data` file only when set; otherwise
     /// a missing file is DataFileMissing before any listener opens.
     create_data: bool = false,
@@ -1702,6 +1706,8 @@ fn resetGlobals() void {
 var checkpoint_every: u64 = 0;
 var checkpoint_keep: usize = 2;
 pub const max_checkpoint_keep = @import("persistence.sig").max_keep;
+pub const default_checkpoint_inline_rows: u64 = 4096;
+var checkpoint_inline_rows: u64 = default_checkpoint_inline_rows;
 var last_checkpoint_attempt: u64 = 0;
 
 /// Group commit (PERF-03/04). Commits staged under the gate wait here,
@@ -1747,8 +1753,12 @@ var group_commit: GroupCommit = .{};
 /// `--checkpoint-every N` rotates as soon as N records were appended, also
 /// while commits are staged for group commit: they are settled here.
 /// A privileged CHECKPOINT statement publishes a generation at once when
-/// anything was logged since the selected one.
+/// anything was logged since the selected one. An image of more than
+/// `--checkpoint-inline-rows` row slots is handed to the checkpoint worker
+/// (backgroundRotation); while it runs, triggers wait for it and a
+/// CHECKPOINT request stays pending until the next writer turn after it.
 fn maybeCheckpoint() void {
+    if (rotation_worker.busy.load(.acquire)) return;
     const requested = store.database.checkpoint_requested;
     store.database.checkpoint_requested = false;
     if ((checkpoint_every == 0 and !requested) or store.storage_failed) return;
@@ -1757,8 +1767,30 @@ fn maybeCheckpoint() void {
     if (requested) {
         if (sequence <= base and store.stagedCount() == 0) return;
     } else if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
-    // The WAL handle must not change under a flusher. A flush in flight
-    // needs no gate, so it finishes; holding `mutex` keeps new ones out.
+    last_checkpoint_attempt = sequence;
+    if (rotation_worker.started and imageRowSlots() > checkpoint_inline_rows) {
+        rotation_worker.busy.store(true, .release);
+        rotation_worker.wanted.store(true, .release);
+        rotation_worker.signal.notify();
+        return;
+    }
+    if (!quiesceFlushes()) return;
+    defer group_commit.mutex.unlock();
+    persistence.rotateCheckpoint(recovery_buffer, null) catch |err| {
+        rotationNotice(err);
+        return;
+    };
+    retireCheckpoints();
+}
+
+/// Writer gate held. The WAL handle must not change under a flusher: a
+/// flush in flight needs no gate, so it finishes; holding
+/// `group_commit.mutex` keeps new ones out. The image and the new WAL must
+/// hold every logged commit: the staged ones are flushed and published now.
+/// Their owners find them published (or failed, never acknowledged) when
+/// they take the gate again in settleCommit. True with the mutex held (the
+/// caller unlocks it); false, mutex released, when that flush failed.
+fn quiesceFlushes() bool {
     while (true) {
         const epoch = group_commit.signal.epoch.load(.acquire);
         group_commit.mutex.lock();
@@ -1766,25 +1798,30 @@ fn maybeCheckpoint() void {
         group_commit.mutex.unlock();
         group_commit.signal.wait(epoch, 50);
     }
-    defer group_commit.mutex.unlock();
-    // The image must include every logged commit: flush and publish the
-    // staged ones now. Their owners find them published (or failed, never
-    // acknowledged) when they take the gate again in settleCommit.
     if (store.stagedCount() != 0) {
         store.settleStaged() catch |err| {
             persistence.file.poison();
             dataNotice(@errorName(err), " (group commit flush failed; writes disabled)\n");
-            return;
+            group_commit.mutex.unlock();
+            return false;
         };
         notification_sequence.store(store.database.notificationSequence(), .release);
     }
-    last_checkpoint_attempt = sequence;
-    persistence.rotateCheckpoint(recovery_buffer, null) catch |err| {
-        const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";
-        dataNotice(@errorName(err), line);
-        return;
-    };
-    retireCheckpoints();
+    return true;
+}
+
+fn rotationNotice(err: anyerror) void {
+    const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";
+    dataNotice(@errorName(err), line);
+}
+
+/// Row slots the next image reads (bounded: one sum per table slot).
+fn imageRowSlots() u64 {
+    var total: u64 = 0;
+    for (store.database.tables[0..]) |*table| {
+        if (table.live) total += table.row_high;
+    }
+    return total;
 }
 
 /// After a durable selection: remove superseded generations. A file that
@@ -1796,6 +1833,179 @@ fn retireCheckpoints() void {
         return;
     };
     if (retired.failed != 0) dataNotice("FileRemoveFailed", " (some superseded checkpoint files stay until the next retirement)\n");
+}
+
+/// Bounded write stalls (0.5.0 backup_restore gate). One thread per
+/// checkpoint database rotates large images while writers keep committing:
+///   1. cut, writer gate: settle staged commits, pin the MVCC snapshot,
+///      record the old WAL position (no row is read);
+///   2. image, store mutex only (readers go on): rows at the pinned
+///      snapshot, yielding to every waiting writer between rows
+///      (yieldImage); DDL meanwhile ends it (checkpoint deferred);
+///   3. publish the image and the new WAL's anchor, no lock;
+///   4. copy the old WAL's records since the cut into the new WAL, no lock,
+///      until at most `final_tail_records` remain;
+///   5. writer gate: copy those, sync, select, hand off (bounded records
+///      and three syncs, independent of the database size);
+///   6. retire superseded generations, no lock.
+/// Every phase before the selection leaves the old generation selected and
+/// complete; crash recovery is the same as for an inline rotation.
+const RotationWorker = struct {
+    thread: threads.Thread = .{},
+    signal: threads.Signal = .{},
+    started: bool = false,
+    /// A rotation was handed over and has not ended.
+    busy: std.atomic.Value(bool) = .init(false),
+    wanted: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+    stack: ?resource_budget.Token = null,
+    scratch_region: owned_pages.Region = .{},
+    /// The worker's image and record scratch: the store encodes commits
+    /// into recovery_buffer meanwhile. Holds any record (transaction_bytes).
+    scratch: []u8 = &.{},
+};
+var rotation_worker: RotationWorker = .{};
+/// Writers take store_mutex in every mode while the worker exists (it reads
+/// the store between their turns); `store_waiters` counts writers waiting.
+var store_locking = false;
+var store_waiters: std.atomic.Value(u32) = .init(0);
+/// Records the final, gated phase copies at most (else another catch-up).
+const final_tail_records: u64 = 256;
+const max_catch_up_rounds = 64;
+const max_finish_attempts = 8;
+
+fn startRotationWorker(transaction_bytes: usize) !void {
+    if (!threads.available) return error.UnsupportedPlatform;
+    const worker = &rotation_worker;
+    worker.stack = try memory_ledger.acquire(worker_budget_each);
+    errdefer {
+        memory_ledger.release(worker.stack.?) catch @panic("lost checkpoint worker grant");
+        worker.stack = null;
+    }
+    try worker.scratch_region.reserve(&memory_ledger, transaction_bytes);
+    errdefer worker.scratch_region.close() catch @panic("lost checkpoint worker scratch");
+    worker.scratch = worker.scratch_region.memory.bytes[0..transaction_bytes];
+    worker.busy.store(false, .release);
+    worker.wanted.store(false, .release);
+    worker.stop.store(false, .release);
+    store_locking = true;
+    errdefer store_locking = false;
+    try worker.thread.start(&rotationWorkerEntry, null);
+    worker.started = true;
+}
+
+/// After every reactor and client is gone: end the worker, abandoning a
+/// rotation it has not selected (the old generation stays complete).
+fn stopRotationWorker() void {
+    const worker = &rotation_worker;
+    if (!worker.started) return;
+    worker.stop.store(true, .release);
+    worker.signal.notify();
+    worker.thread.join() catch @panic("cannot release the checkpoint worker");
+    worker.started = false;
+    persistence.abandonRotation();
+    store_locking = false;
+    worker.scratch = &.{};
+    worker.scratch_region.close() catch @panic("lost checkpoint worker scratch");
+    if (worker.stack) |token| memory_ledger.release(token) catch @panic("lost checkpoint worker grant");
+    worker.stack = null;
+}
+
+fn rotationWorkerEntry(_: ?*anyopaque) void {
+    const worker = &rotation_worker;
+    while (!worker.stop.load(.acquire)) {
+        const epoch = worker.signal.epoch.load(.acquire);
+        if (worker.wanted.swap(false, .acq_rel)) {
+            backgroundRotation(worker.scratch);
+            worker.busy.store(false, .release);
+            continue;
+        }
+        worker.signal.wait(epoch, 1000);
+    }
+}
+
+/// The image's pause between rows (store mutex held): when a writer waits
+/// for the store, let it in, then take the store back.
+fn yieldImage(_: ?*anyopaque) bool {
+    if (rotation_worker.stop.load(.acquire)) {
+        // Ends the image at once (SnapshotInterrupted) on shutdown.
+        store.database.catalog_epoch +%= 1;
+        return true;
+    }
+    if (store_waiters.load(.acquire) == 0) return false;
+    store_mutex.unlock();
+    var spins: usize = 0;
+    while (store_waiters.load(.acquire) != 0 and spins < 1024) : (spins += 1) threads.yieldProcessor();
+    store_mutex.lock();
+    return true;
+}
+
+fn abandonBackground(err: anyerror) void {
+    lockStore();
+    persistence.abandonRotation();
+    rotationNotice(err);
+    unlockStore();
+}
+
+fn backgroundRotation(scratch: []u8) void {
+    lockStore();
+    if (!quiesceFlushes()) {
+        unlockStore();
+        return;
+    }
+    const began = persistence.beginRotation(null);
+    group_commit.mutex.unlock();
+    began catch |err| {
+        rotationNotice(err);
+        unlockStore();
+        return;
+    };
+    unlockStore();
+
+    store_mutex.lock();
+    const written = persistence.writeRotationImage(scratch, .{ .context = null, .run = &yieldImage });
+    store_mutex.unlock();
+    written catch |err| return abandonBackground(err);
+    persistence.publishRotationImage(null) catch |err| return abandonBackground(err);
+    var round: usize = 0;
+    while (round < max_catch_up_rounds) : (round += 1) {
+        const behind = persistence.catchUpRotation(scratch) catch |err| return abandonBackground(err);
+        if (behind <= final_tail_records) break;
+    }
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        if (rotation_worker.stop.load(.acquire)) return abandonBackground(error.ServerStopping);
+        lockStore();
+        if (!quiesceFlushes()) {
+            persistence.abandonRotation();
+            unlockStore();
+            return;
+        }
+        // Writers outpacing the copy: after max_finish_attempts the rest is
+        // copied here, a stall bounded by their rate, not the database size.
+        const limit = if (attempt + 1 >= max_finish_attempts) std.math.maxInt(u64) else final_tail_records;
+        const finished = persistence.finishRotation(scratch, limit, null);
+        group_commit.mutex.unlock();
+        finished catch |err| {
+            if (err == error.CheckpointBehind) {
+                unlockStore();
+                _ = persistence.catchUpRotation(scratch) catch |copy_err| return abandonBackground(copy_err);
+                continue;
+            }
+            persistence.abandonRotation();
+            rotationNotice(err);
+            unlockStore();
+            return;
+        };
+        const selected = persistence.checkpoint_selection.?.generation;
+        unlockStore();
+        const retired = persistence.retireSelected(selected, checkpoint_keep, null) catch |err| {
+            dataNotice(@errorName(err), " (checkpoint retirement deferred)\n");
+            return;
+        };
+        if (retired.failed != 0) dataNotice("FileRemoveFailed", " (some superseded checkpoint files stay until the next retirement)\n");
+        return;
+    }
 }
 const cluster_capacity = 4;
 const cluster_entries_capacity = cluster_capacity + 1;
@@ -1891,10 +2101,12 @@ var data_gate:threads.ReaderSlotGate(max_reactors)=.{};
 var mapped_table_epoch: ?*owned_pages.ReadPublication = null;
 
 fn lockStore() void {
-    if (parallel) {
+    if (store_locking) {
+        _ = store_waiters.fetchAdd(1, .seq_cst);
         store_mutex.lock();
-        data_gate.lockWrite();
-    }
+        _ = store_waiters.fetchSub(1, .seq_cst);
+    } else if (parallel) store_mutex.lock();
+    if (parallel) data_gate.lockWrite();
     if (mapped_table_epoch) |epoch| epoch.beginWrite();
     if (parallel) {
         writer_active.store(true, .release);
@@ -1908,8 +2120,8 @@ fn unlockStore() void {
     if (parallel) {
         writer_active.store(false, .release);
         data_gate.unlockWrite();
-        store_mutex.unlock();
     }
+    if (parallel or store_locking) store_mutex.unlock();
 }
 /// The exclusive lane a serve turn kept after a frame (Client.dispatch):
 /// its next frame runs on it without another reader drain. Released by
@@ -1965,7 +2177,7 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
 
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
-var memory_slots:[capacity*4+max_reactors*3+4+row_arena_capacity+capacity]resource_budget.Slot=undefined;
+var memory_slots:[capacity*4+max_reactors*3+6+row_arena_capacity+capacity]resource_budget.Slot=undefined;
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
@@ -4189,6 +4401,7 @@ fn openData(options: Options) !void {
         _ = try persistence.initCheckpoint(stem, checkpointIdentity(options), store, recovery_buffer);
         checkpoint_every = options.checkpoint_every;
         checkpoint_keep = options.checkpoint_keep;
+        checkpoint_inline_rows = options.checkpoint_inline_rows;
         last_checkpoint_attempt = persistence.sequence;
         dataNotice(stem, " (checkpoint generation opened)\n");
         retireCheckpoints();
@@ -4788,6 +5001,12 @@ pub fn run(requested: Options) !void {
         cluster_catalog.close();
     };
     if (options.database_cluster) try openCluster() else if (!options.memory) try openData(options);
+    // Large checkpoint images are written beside the writers (bounded
+    // write stalls); without a worker every rotation runs inline.
+    if (options.checkpoint_stem != null and !options.database_cluster) startRotationWorker(plan.transaction_bytes) catch |err| {
+        dataNotice(@errorName(err), " (no checkpoint worker; rotations stall writers for the whole image)\n");
+    };
+    defer stopRotationWorker();
     // Writers share one gate only with several reactors: there, durable
     // commits flush outside it in batches (group commit).
     if (options.workers > 1 and !options.database_cluster and !options.memory) persistence.enableGroupCommit();
