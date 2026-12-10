@@ -39,7 +39,8 @@
   <nav>
     <a href="/#performance">Performance</a>
     <a href="/benchmarks" aria-current="page">Benchmarks</a>
-    <a href="/#engine">Engine</a>
+    <a href="/#efficiency">Engine</a>
+    <a href="/#download">Download</a>
     <a href="/#license">Licensing</a>
     <a class="btn btn-sm" href="mailto:licensing@ramsql.com">Contact</a>
   </nav>
@@ -52,7 +53,7 @@
     <p class="lede">RamSQL against PostgreSQL and IRDB on a BI star schema. Each execution picks one of 14 query templates at random,
       with parameters drawn fresh from a pool never reused against the same server, and every answer is checked against an
       independently computed fingerprint, so no engine can answer from a cache. Ratios compare RamSQL with the faster of
-      PostgreSQL and IRDB as their reviewers configured it.</p>
+      PostgreSQL and IRDB as their reviewers configured it. Every result names the RamSQL binary it measured.</p>
     <p class="asof" id="as-of"></p>
   </section>
 
@@ -67,7 +68,7 @@
 
 <footer>
   <div><img src="/img/chip.png" alt="" width="36" height="18"> <span>RamSQL &middot; by SB0 LTD</span></div>
-  <p>Benchmarks are finite, single-host measurements on recorded hardware and versions; results do not generalize to every workload. RamSQL is alpha software, proprietary to SB0 LTD and not open source. See the <a href="https://github.com/SB0LTD/ramsql/blob/main/LICENSE">license</a>.</p>
+  <p>Benchmarks are finite, single-host measurements on recorded hardware and versions; results do not generalize to every workload. RamSQL is not a complete PostgreSQL; MySQL and SQL Server support is experimental. It is proprietary to SB0 LTD and not open source. See the <a href="https://github.com/SB0LTD/ramsql/blob/main/LICENSE">license</a>.</p>
   <p>&copy; 2026 SB0 LTD</p>
 </footer>
 <script src="/benchmarks/bench.js"></script>

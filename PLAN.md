@@ -1,6 +1,15 @@
 # RAMSQL hardening and professionalization plan
 
-**Current reconciliation, 1 November 2026:** ZPM main69f7555 includes qualified
+**0.5.0 release, December 2026:** v0.5.0 is published as a full release (not a
+prerelease), built with Sig 0.6.11. Gates passed: implemented_subset_durability,
+authentication, transport_security, capacity_concurrency, backup_restore,
+operations and storage_power_failure. Native SB0 parity is closed by the SB0X
+Galaxy app, which runs the full server (local Galaxy evidence; CI cannot boot
+Galaxy). postgres_compatibility (partial) and matched_performance (unproven) are
+deferred to 0.5.1; see [ROADMAP.md](ROADMAP.md). Everything below, including the
+gate and stage tables, is the plan's earlier record.
+
+**Earlier reconciliation, 1 November 2026:** ZPM main69f7555 includes qualified
 conditional DDL, JSON operators, offset/ranking/named/frame-value windows,
 basic numeric functions and SQRT. RAMSQL main0815419 includes their integrations
 and automatic non-latest CI prereleases. The latest recorded unchanged SQL

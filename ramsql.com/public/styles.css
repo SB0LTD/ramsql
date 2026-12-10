@@ -130,3 +130,6 @@ footer p{max-width:720px}
 #efficiency .grid{max-width:1100px;margin:0 auto}
 #efficiency .foot{max-width:860px;margin:34px auto 0;text-align:center}
 .hero-stats b{min-width:1ch}
+.dl{list-style:none;display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin:0 auto;padding:0;max-width:960px}
+.dl a{display:inline-block;padding:11px 20px;border:1px solid rgba(56,232,255,.25);border-radius:999px;background:rgba(56,232,255,.06);color:var(--fg);text-decoration:none;font:500 14px 'JetBrains Mono',monospace;transition:.2s}
+.dl a:hover{border-color:var(--a);color:var(--a)}

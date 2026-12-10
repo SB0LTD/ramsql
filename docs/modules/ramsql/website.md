@@ -50,6 +50,12 @@ documentation and is not shipped in release archives.
 
 ## 5. Current status and evidence
 
+> **0.5.0 update.** The site now shows 0.5.0 with download links to the
+> v0.5.0 release, labels every benchmark number with the binary it measured
+> (0.4.9 or 0.4.8; `/benchmarks` reads `ramsql_version` from each summary),
+> says PostgreSQL compatibility is partial and MySQL/SQL Server experimental,
+> and no longer calls RamSQL alpha. The table below is the earlier audit.
+
 | Site claim | Where | Source / docs | Verdict |
 | --- | --- | --- | --- |
 | "488x faster than IRDB on key lookups at 1M rows"; hero "488×" and "1.43M point reads/s" | `index.html:7`, `:80-81` | `benchmarks/production-20261026/REPORT.md:126` (1,425,601.8 vs 2,920.3 ops/s, `uniform_get`). README calls these pre-beta.1 results (`README.md:274`), says they are not "a PostgreSQL/IRDB win" (`:184`) and not "general benchmark leadership" (`:228`), and reports million-row analytics and 5M scans/joins as "substantially slower than IRDB" (`:226`, `:232`) | traceable, but the headline drops the documented losses |

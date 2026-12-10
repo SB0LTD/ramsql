@@ -10,11 +10,15 @@ multiple dialects. Its engine, shared transactions, persistence and wire codecs
 are real implementations. There is no SQLite backend, database subprocess,
 query-result mock, heap allocator or garbage collector in the runtime.
 
-**RAMSQL prereleases are for controlled testing, benchmarking and review.**
-PostgreSQL is the default protocol and semantic
+**RAMSQL 0.5.0 is a full release.** Its durability, authentication, transport
+security, capacity/concurrency, backup/restore, operations and storage
+power-failure [release gates](../compatibility/release-gates.json) passed.
+PostgreSQL compatibility is still partial (it is not a complete PostgreSQL
+drop-in) and a matched performance advantage is unproven; both gates move to
+0.5.1. PostgreSQL is the default protocol and semantic
 reference. MySQL and SQL Server/TDS are experimental adapters over the shared
 SQL subset. See the [compatibility inventory](../compatibility/GAP_CLOSING_PLAN.md)
-and [roadmap](../ROADMAP.md) for the remaining production work.
+and [roadmap](../ROADMAP.md) for the remaining work.
 
 RAMSQL can use exact committed group totals for eligible filtered aggregates
 and grouped joins to unique dimension keys. Hosted builds keep up to 256
@@ -49,7 +53,7 @@ configuration supports the existing PostgreSQL TLS and SCRAM options.
 
 ## Quick start
 
-Select a qualified prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
+Download 0.5.0 from its [release page](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0).
 Verify the archive against `SHA256SUMS.txt` and review the bundled manifest and
 qualification reports. Inspect the machine budget before opening a listener.
 ```sh
@@ -79,8 +83,21 @@ gaps. The report exposes coverage instead of inventing unrestricted resources.
 SQL row and schema capacities remain explicit. On supported hosted systems,
 multiple workers can serve concurrent PostgreSQL simple and extended autocommit reads.
 
-Download your platform archive from [Releases](https://github.com/SB0LTD/ramsql/releases),
-check it against the release's `SHA256SUMS.txt` and extract it. Packages include
+Download your platform archive from the [0.5.0 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0),
+check it against the release's `SHA256SUMS.txt` and extract it:
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86-64 | `ramsql-0.5.0-x86_64-linux.tar.gz` |
+| Linux AArch64 | `ramsql-0.5.0-aarch64-linux.tar.gz` |
+| macOS x86-64 | `ramsql-0.5.0-x86_64-macos.tar.gz` |
+| macOS AArch64 | `ramsql-0.5.0-aarch64-macos.tar.gz` |
+| Windows x86-64 | `ramsql-0.5.0-x86_64-windows.zip` |
+| Windows AArch64 | `ramsql-0.5.0-aarch64-windows.zip` |
+| SB0 (Galaxy app) | `ramsql-0.5.0-aarch64-sb0-sb0x.tar.gz` or the bare `ramsql.sb0x` |
+| SB0 (EL1 image) | `ramsql-0.5.0-aarch64-sb0-sb0k.tar.gz` or the bare `ramsql.sb0k` |
+
+Packages include
 the executable, documentation and provenance. Python is only needed for optional
 setup/test tools; the database executable requires neither Python nor .NET.
 On Windows replace `./ramsql` below with `.\ramsql.exe`.
@@ -114,7 +131,7 @@ This is actual SQL over TCP. All clients in a process share the store.
 full discovery commands, ORM discovery and PostgreSQL utilities are not generally
 compatible. The default database name is `ramsql`.
 
-## Authenticated persistent beta
+## Authenticated persistent server
 
 Create a verifier with the packaged helper, which prompts twice and refuses
 overwrites. Passwords never enter argv. The helper currently accepts printable
@@ -149,7 +166,7 @@ For PostgreSQL transaction coordinators, start durable mode with
 is zero. Prepared changes and locks survive a restart. Keep the limit at or
 above the number of unresolved prepares when reopening or backing up the WAL.
 Prepared DDL, serializable transactions and prepared-transaction catalog
-inspection remain outside this beta scope.
+inspection remain outside the 0.5.0 scope.
 
 Use `--database-cluster` to serve independent PostgreSQL databases. Start with
 `--create-data` and a new data path prefix, then connect to `dbname=postgres`
@@ -249,7 +266,7 @@ unmodified plain/custom dumps and restores in both directions.
 This serves PostgreSQL:5432, MySQL:3306 and TDS:1433 from one store. MySQL/TDS
 use database `ramsql`; in insecure-local mode the password is empty and usernames
 do not create roles. With credentials and TLS, logins bind catalog roles.
-There is no Oracle, SQLite, DB2 or other dialect endpoint in this beta.
+There is no Oracle, SQLite, DB2 or other dialect endpoint in 0.5.0.
 
 Implemented SQL includes typed CRUD/RETURNING, primary keys, defaults/generated
 columns, sequences, joins, aggregates, CTEs/set operations, savepoints and
@@ -306,7 +323,7 @@ binary reached 2.64× the faster reference at 100,000 rows and 2.93× at
 ./ramsql --memory --insecure-local --max-clients 32 --workers 4
 ```
 
-In beta.3, idle autocommit PostgreSQL simple and extended-protocol `SELECT`/`WITH`
+Since beta.3, idle autocommit PostgreSQL simple and extended-protocol `SELECT`/`WITH`
 queries can execute concurrently using
 parser/execution storage owned per worker and results owned per client. Writes,
 transactions, COPY, suspended portals and dynamic time-zone resolution retain exclusive execution.
@@ -314,7 +331,7 @@ A reader/writer gate prevents publication or reclamation while readers execute.
 Worker read storage is reused between clients and released when its reactor
 becomes idle or stops. It is charged to the machine budget; insufficient headroom
 falls back to exclusive execution. macOS workers run on pthreads (it links libc);
-native SB0 still uses one worker.
+the SB0X app runs one worker.
 Check `parallel_simple_reads`, `parallel_extended_reads`, `sql_execution_workers` and
 `native_workers_available` in `--capabilities`.
 
@@ -556,24 +573,10 @@ python tools/test_reviewer_runtime.py
 python tools/test_workers.py
 ```
 
-Six hosted targets: x86_64/AArch64 Linux GNU, macOS and Windows. Native AArch64
-SB0X (EL0 process channel) and SB0K (EL1 UART) use trusted, memory-only transport:
-**no hosted TCP, WAL or SCRAM**. QEMU ABI/transaction tests are distinct from
-testing a complete SB0S distribution.
-
-The development candidate uses Sig 0.6.11 and its pinned native compiler source
-with upstream AArch64 fixes. Both native protocol suites pass locally (SB0X:
-20 tests/1,010 assertions; SB0K: 17/996). ZPM initializes the PL011 receive FIFO
-before readiness. QEMU tests carry serial bytes over a binary socket backend
-to preserve control bytes on Windows; the guest still executes its actual UART
-or delegated channel. The complete
-[matrix 46644271110](https://github.com/SB0LTD/ramsql/actions/runs/46644271110)
-published a [review prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46644271110.1)
-with the macOS/Linux recursion guards and monotonic relative-sleep fixes.
-All six hosted images pass 19 programs; native SB0 and stock PG16/PG18 gates
-also pass. Sig 0.6.11 is published; qualification of this newer candidate with
-its actual SDKs is pending. The prior image and benchmark results retain their
-recorded Sig 0.6.6 provenance.
+Six hosted targets: x86_64/AArch64 Linux GNU, macOS and Windows, plus native
+AArch64 SB0X and SB0K (see [Native SB0](#native-sb0)). 0.5.0 is built with
+Sig 0.6.11 (`sig-0.6.11-zig0.17.0.277105d`) and its pinned native compiler
+source. Benchmark results keep the provenance of the binary they measured.
 
 Publication waits for hosted tests, exact packaged binary execution on all six
 hosted targets, PostgreSQL 16/18 qualification, native SB0X/SB0K execution and
@@ -587,6 +590,44 @@ as executable release validation. See [release notes](../compatibility/RELEASE.m
 | ZPM core | SQL, storage/MVCC, locks, summaries, compact scans and change records |
 | ZPM platform/protocol | Wire codecs, files, TCP, pages, entropy and clocks |
 | RAMSQL | Server policy, persistence lifecycle, profiles, integration tests and releases |
+
+## Native SB0
+
+Since 0.5.0 the SB0X image is the full server, run as an app on Galaxy: TCP
+listeners, SCRAM, optional TLS, a durable WAL, `CHECKPOINT` and online backup.
+Options come from the app manifest's `arg=` lines; without them the image
+starts a durable PostgreSQL server with SCRAM (`tools/build_sb0.py`,
+`SB0_DEFAULT_ARGS`). A Galaxy app gets a smaller heap than a hosted server, so
+SB0X uses a smaller memory profile:
+
+| Setting | SB0X | Hosted default |
+| --- | ---: | ---: |
+| Table slots | 256 | 4,096 |
+| Row locks | 4,096 | 16,384 |
+| Columns per table | 1,600 | 1,600 |
+| Rows per table (`--rows`) | 1,024 | 4,096 |
+| Work rows | 256 | the largest table's rows (at least 4,096) |
+| Result rows | 64 | 8,192 |
+| Cursor rows | 256 | 16,384 |
+| Value heap | 4 MiB | 64 MiB |
+| Largest value | 256 KiB | 1 MiB |
+| Fact summaries | off (`--fact-summaries 0`) | 32 |
+| Clients at once | about 5 (`--max-clients 6`) | 16 |
+| Read workers | 1 | from the machine |
+
+Every hosted option is listed in [CAPACITY.md](../CAPACITY.md).
+
+Release CI cannot boot Galaxy, so SB0X's runtime evidence is a local Galaxy
+run of `tools/test_sb0_server.py` (SCRAM over TLS/TCP, cancel, concurrent
+clients, `CHECKPOINT`, hard kill and reboot keeping every acknowledged row,
+an online backup that boots), recorded in
+[compatibility/evidence/sb0x-server-runtime.json](../compatibility/evidence/sb0x-server-runtime.json).
+The release requires the SB0X image it builds to be one of the images tested
+there.
+
+SB0K stays the EL1 UART session: one trusted, memory-only PostgreSQL wire
+session with no TCP, WAL or SCRAM, for QEMU ABI tests rather than a complete
+SB0S distribution.
 
 Report bugs with the tag/target, `--capabilities`, client version, minimal SQL
 and expected/actual results. Include hashes, profile, seed, size, durability,
