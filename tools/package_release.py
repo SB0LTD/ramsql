@@ -141,7 +141,7 @@ def capabilities(entry: dict) -> dict:
                                     else "CI QEMU run of the exact image" if entry["kind"] == "native-sb0" else None),
         "full_sb0s_distribution_integration": False,
         "production_postgres_drop_in": False,
-        "release_stage": "beta",
+        "release_stage": "release",
         "tls": False,
         "role_authorization": False,
         "mysql_tds": "experimental shared SQL subset; unauthenticated loopback only" if hosted_server else "unavailable",
