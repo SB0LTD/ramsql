@@ -11,6 +11,13 @@ const process = sig.process;
 /// ZPM worker_thread reads this: every reactor runs SQL on its own stack.
 pub const worker_stack_bytes: usize = server.worker_stack_bytes;
 
+/// Sig's std has no page size for aarch64-sb0 yet; SB0X pages are 4 KiB.
+/// Hosted targets keep std's defaults (identical to declaring nothing).
+pub const std_options: std.Options = if (@import("builtin").os.tag == .sb0)
+    .{ .page_size_min = 4096, .page_size_max = 4096 }
+else
+    .{};
+
 // All-zero backing (.bss in every build mode; `undefined` would be 0xaa
 // bytes in Debug), given defaults once by initDatabase (ZPM
 // mem_init.initFresh: only the non-zero parts): a `.{}` initializer would
@@ -206,6 +213,13 @@ fn budgets(source: []const u8, which: usize) ![]const usize {
 fn run(init: std.process.Init.Minimal) !u8 {
     var args = process.Argv_Iterator.init(init.args.vector, &args_buf);
     _ = try args.next();
+    return runArguments(&args);
+}
+
+/// The command line after the program name. `args.next()` yields
+/// `?[:0]const u8` (hosted argv, or the SB0 argument block of
+/// platform/sb0_entry.sig).
+pub fn runArguments(args: anytype) !u8 {
     var options: server.Options = .{};
     var data_buffer: [4096]u8 = undefined;
     var checkpoint_buffer: [4096]u8 = undefined;
@@ -495,6 +509,14 @@ const MainRun = struct {
         };
     }
 };
+
+/// Native SB0 has no argv or C runtime start: the SB0X entry (`_start`)
+/// takes the Boot Handoff Block and runs the same option parser and server
+/// over its argument block. See platform/sb0_entry.sig.
+pub const sb0_entry = if (@import("builtin").os.tag == .sb0) @import("platform/sb0_entry.sig") else struct {};
+comptime {
+    if (@import("builtin").os.tag == .sb0) @export(&sb0_entry.start, .{ .name = "_start" });
+}
 
 pub fn main(init: std.process.Init.Minimal) void {
     var outcome: MainRun = .{ .init = init };

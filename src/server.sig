@@ -38,8 +38,14 @@ const database_registry = @import("database_registry");
 const database_catalog = @import("database_catalog.sig");
 const disk = @import("db_file");
 const postgres_tls = @import("postgres_tls.sig");
+/// Per-OS calls outside ZPM (sleep, peer address, path spelling).
+const host = @import("platform/host.sig");
 
 pub const Protocol = enum { postgres, mysql, mssql };
+/// Hosted listeners bind loopback only. A native SB0 image has no loopback:
+/// its one interface is the device's (QEMU user networking forwards to it), so
+/// it binds that interface and never accepts --insecure-local.
+const listen_address: [4]u8 = if (@import("builtin").os.tag == .sb0) .{ 0, 0, 0, 0 } else .{ 127, 0, 0, 1 };
 pub const table_capacity = profile.tables;
 /// Table banks (-Dtable-banks, ZPM Config.external_banks + external_schema):
 /// each database binds a table-storage region (--table-memory) and a schema
@@ -345,11 +351,6 @@ fn entropySource(out: []u8) bool {
     return true;
 }
 
-var sleep_word: std.atomic.Value(u32) = .init(0);
-const DarwinSleep = struct {
-    extern "c" fn usleep(microseconds: c_uint) c_int;
-};
-
 /// The execution control of the statement this thread runs (dispatch and
 /// dispatchRead set it), for the sleep hook.
 threadlocal var running_control: ?*Raw.ExecutionControl = null;
@@ -422,39 +423,11 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
 /// execution checkpoint per step. Without this hook it would spin on the
 /// wall clock for the whole sleep.
 fn sleepMicroseconds(microseconds: u64) void {
-    const target = @import("builtin");
-    const bounded: u64 = @max(@min(microseconds, 1000000), 1);
-    if (target.os.tag == .linux) {
-        const request: std.os.linux.timespec = .{ .sec = @intCast(bounded / 1000000), .nsec = @intCast((bounded % 1000000) * 1000) };
-        _ = std.os.linux.nanosleep(&request, null);
-    } else if (target.os.tag == .macos) {
-        _ = DarwinSleep.usleep(@intCast(bounded));
-    } else {
-        // Nothing wakes this word: a bounded wait of at least 1 ms.
-        threads.waitForChange(&sleep_word, 0, @intCast(@max(bounded / 1000, 1)));
-    }
+    host.sleepMicroseconds(microseconds);
     // A checkpoint polls for cancel requests and statement_timeout only
     // every poll_interval (256) checkpoints, which would be 2.56 s of
     // sleep: poll at the next one, so both take effect within one step.
     if (running_control) |control| control.until_poll = 0;
-}
-
-const ThreadYield = struct {
-    extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
-    extern "c" fn sched_yield() c_int;
-};
-
-/// Offer the rest of this time slice to another runnable thread. Returns at
-/// once when none is runnable on this processor.
-fn yieldProcessor() void {
-    const target = @import("builtin");
-    if (target.os.tag == .linux) {
-        _ = std.os.linux.sched_yield();
-    } else if (target.os.tag == .windows) {
-        _ = ThreadYield.SwitchToThread();
-    } else if (target.os.tag == .macos) {
-        _ = ThreadYield.sched_yield();
-    } else std.atomic.spinLoopHint();
 }
 
 /// pg_stat_activity, pg_locks and the backend signal functions see every
@@ -541,37 +514,14 @@ fn adminTerminateError(output: []u8) error{BufferTooSmall}!usize {
 /// The connected peer's IPv4 address and port (pg_stat_activity
 /// client_addr / client_port). Listeners are IPv4; on failure both stay
 /// unknown (NULL).
-const WinPeer = struct {
-    extern "ws2_32" fn getpeername(socket: tcp.Socket, name: *anyopaque, length: *c_int) callconv(.winapi) c_int;
-};
 fn notePeer(client: *Client) void {
-    const target = @import("builtin");
     client.peer_address_len = 0;
     client.peer_port = null;
-    var octets: [4]u8 = undefined;
-    var port_be: u16 = 0;
-    if (target.os.tag == .windows) {
-        var address: std.os.windows.ws2_32.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: c_int = @sizeOf(@TypeOf(address));
-        if (WinPeer.getpeername(client.socket, @ptrCast(&address), &length) != 0 or address.family != std.os.windows.ws2_32.AF.INET) return;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else if (target.os.tag == .linux) {
-        var address: std.os.linux.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: std.os.linux.socklen_t = @sizeOf(@TypeOf(address));
-        if (std.os.linux.errno(std.os.linux.getpeername(client.socket, @ptrCast(&address), &length)) != .SUCCESS or address.family != std.os.linux.AF.INET) return;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else if (target.os.tag == .macos) {
-        var address: std.c.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: std.c.socklen_t = @sizeOf(@TypeOf(address));
-        if (std.c.getpeername(client.socket, @ptrCast(&address), &length) != 0 or address.family != std.c.AF.INET) return;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else return;
+    const peer = host.peerIpv4(client.socket) orelse return;
+    const octets = peer.octets;
     const text = std.fmt.bufPrint(&client.peer_address, "{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] }) catch return;
     client.peer_address_len = @intCast(text.len);
-    client.peer_port = std.mem.bigToNative(u16, port_be);
+    client.peer_port = peer.port;
 }
 const PG = pg.SessionWithAdmission(DB, true);
 const LocalProjection = pg.local_key.CanonicalProjection(Raw.ReadContext.PackedPrimaryKeyLayout);
@@ -1961,7 +1911,7 @@ const image_flush_bytes: usize = 256 * 1024;
 const image_staging_bytes: usize = 1024 * 1024;
 var image_flush_error: ?anyerror = null;
 /// Store time the image takes before letting waiting writers in.
-const image_quantum_ns: i64 = 500 * std.time.ns_per_us;
+const image_quantum_ns: i64 = 500 * 1000;
 var image_held_since: i64 = 0;
 
 fn abandonBackground(err: anyerror) void {
@@ -3023,7 +2973,7 @@ const Reactor = struct {
                     const before = sig.os.clockMonotonicNs();
                     if (before >= until) break;
                     reactor_stats.yields += 1;
-                    yieldProcessor();
+                    threads.yieldProcessor();
                     // Nothing else wanted this processor: pace the next
                     // probe with pause hints instead of back-to-back system
                     // calls, leaving a sibling hardware thread its units.
@@ -4383,28 +4333,7 @@ pub fn describeMachine(requested:Options) !void {
     }
     try writeStorageDetails(out, options, &plan, read_payload);
 }
-/// Absolute spelling of a data path for operator messages; the file need not
-/// exist. Falls back to `path` itself when it cannot be resolved into `out`.
-fn absolutePath(path: []const u8, out: *[4096]u8) []const u8 {
-    const target = @import("builtin");
-    if (target.os.tag == .windows) {
-        var wide: [4096]u16 = undefined;
-        var full: [4096]u16 = undefined;
-        if (path.len >= wide.len) return path;
-        const len = std.unicode.utf8ToUtf16Le(&wide, path) catch return path;
-        wide[len] = 0;
-        const bytes = std.os.windows.ntdll.RtlGetFullPathName_U(wide[0..len :0].ptr, full.len * 2, &full, null);
-        if (bytes == 0 or bytes >= full.len * 2) return path;
-        return out[0 .. sig.os.wideToUtf8(full[0 .. bytes / 2], out) orelse return path];
-    }
-    if (path.len != 0 and path[0] == '/') return path;
-    var cwd: [4096]u8 = undefined;
-    const cwd_len = if (target.os.tag == .linux and !target.link_libc) blk: {
-        if (std.os.linux.errno(std.os.linux.getcwd(&cwd, cwd.len)) != .SUCCESS) return path;
-        break :blk std.mem.indexOfScalar(u8, &cwd, 0) orelse return path;
-    } else (sig.process.getCwd(&cwd) catch return path).len;
-    return sig.fs.joinPath(out, &.{ cwd[0..cwd_len], path }) catch path;
-}
+const absolutePath = host.absolutePath;
 
 fn dataNotice(path: []const u8, state: []const u8) void {
     const stderr = sig.io.File.stderr();
@@ -4848,10 +4777,7 @@ fn configureStore(target: *Store, options: Options) void {
 }
 
 fn readCredentialFile(path: []const u8, buffer: []u8) ![]u8 {
-    const file = try sig.io.Dir.cwd().openFile(.{}, path, .{});
-    defer file.close(.{});
-    var reader = file.reader(.{}, &.{});
-    const used = try reader.interface.readSliceShort(buffer);
+    const used = try host.readSmallFile(path, buffer);
     if (used == 0 or used == buffer.len) return error.InvalidVerifier;
     return buffer[0..used];
 }
@@ -5075,21 +5001,22 @@ pub fn run(requested: Options) !void {
     var listeners: [3]tcp.Socket = @splat(tcp.invalid_socket);
     var protocols: [3]Protocol = @splat(options.protocol);
     var count: usize = 1;
+    if (@import("builtin").os.tag == .sb0 and options.insecure_local) return error.InvalidServerOptions;
     const default_port: u16 = switch (options.protocol) {
         .postgres => 5432,
         .mysql => 3306,
         .mssql => 1433,
     };
-    listeners[0] = try tcp.listen(.{ 127, 0, 0, 1 }, options.port orelse default_port);
+    listeners[0] = try tcp.listen(listen_address, options.port orelse default_port);
     defer for (listeners[0..count]) |listener| tcp.close(listener);
     if (options.mysql_port) |port| {
         protocols[count] = .mysql;
-        listeners[count] = try tcp.listen(.{ 127, 0, 0, 1 }, port);
+        listeners[count] = try tcp.listen(listen_address, port);
         count += 1;
     }
     if (options.mssql_port) |port| {
         protocols[count] = .mssql;
-        listeners[count] = try tcp.listen(.{ 127, 0, 0, 1 }, port);
+        listeners[count] = try tcp.listen(listen_address, port);
         count += 1;
     }
     interrupt_listener = if (options.protocol == .postgres) listeners[0] else tcp.invalid_socket;
