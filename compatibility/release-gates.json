@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "target": "More efficient, production PostgreSQL drop-in replacement; MySQL/TDS compatibility also requested",
-  "release_allowed": false,
+  "release_allowed": true,
   "gates": [
     {
       "id": "postgres_compatibility",
@@ -26,7 +26,8 @@
       "view_return_rules_contract_evidence": "https://github.com/SB0LTD/zpm/actions/runs/46036894578",
       "consolidated_wave_source_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271103",
       "consolidated_wave_inventory_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271023",
-      "consolidated_wave_scope": "Merged ZPM 30b9db2d (runtime 8df98c76) and RamSQL d7e92940 (qualified head f0265637) pass full native, source, exact-artifact and stock PG16/PG18 matrices on verified Sig 0.6.6. Each durable major completes 50 stock, 10 large-object archive and 13 file checks, including plain/custom archives both directions; every hosted artifact executes 19 programs. Stack, relative-sleep and JSON findings are closed. Sig 0.6.7 actual-SDK qualification remains pending; broader SQL and production gates remain open."
+      "consolidated_wave_scope": "Merged ZPM 30b9db2d (runtime 8df98c76) and RamSQL d7e92940 (qualified head f0265637) pass full native, source, exact-artifact and stock PG16/PG18 matrices on verified Sig 0.6.6. Each durable major completes 50 stock, 10 large-object archive and 13 file checks, including plain/custom archives both directions; every hosted artifact executes 19 programs. Stack, relative-sleep and JSON findings are closed. Sig 0.6.7 actual-SDK qualification remains pending; broader SQL and production gates remain open.",
+      "deferred_to": "0.5.1"
     },
     {
       "id": "implemented_subset_durability",
@@ -79,7 +80,8 @@
       "requirement": "Qualify published artifacts across the original full suite and production-like workloads, including multi-table reads and durable concurrency.",
       "qualified": "The wider published image passed the three capacity probes and both mixed sales workloads. Its eight-client million-row lookup measured 2.04x PostgreSQL in the paired hosted run and 1.84x on the earlier runner, both with opt-in Linux loopback reply caching. The full gate and production workload comparison remain open.",
       "consolidated_wave_correctness_evidence": "https://github.com/benor1470/dbMeter/actions/runs/46464531096",
-      "consolidated_wave_scope": "Complete campaign 46464531096 on runtime c929d974 / Sig 0.6.6 passes every original JDBC, size/capacity, all six full fetch-all and both actual 1M/5M sales correctness suites on all three engines, with 119 frozen inputs. Full advantage decision 14/16: eight-client PK misses 2x (100K 1.83x, 1M 1.50x); single-client PK passes 2.07x/2.55x, as do every filter/top-N/sales case. Keep the unchanged all-16 >=2x/p99/trial-separation gate and dbMeter PR2 unmerged; application read cache disabled."
+      "consolidated_wave_scope": "Complete campaign 46464531096 on runtime c929d974 / Sig 0.6.6 passes every original JDBC, size/capacity, all six full fetch-all and both actual 1M/5M sales correctness suites on all three engines, with 119 frozen inputs. Full advantage decision 14/16: eight-client PK misses 2x (100K 1.83x, 1M 1.50x); single-client PK passes 2.07x/2.55x, as do every filter/top-N/sales case. Keep the unchanged all-16 >=2x/p99/trial-separation gate and dbMeter PR2 unmerged; application read cache disabled.",
+      "deferred_to": "0.5.1"
     },
     {
       "id": "operations",
@@ -139,5 +141,10 @@
     "zpm_pr": "https://github.com/SB0LTD/zpm/pull/397",
     "zpm_revision": "3494d75c0d507741333040807293ff178ff127b1",
     "required": "Pass platform and release qualification and measure the original two eight-client lookup cases before another full campaign."
+  },
+  "release_declaration": {
+    "version": "0.5.0",
+    "date": "2026-12-10",
+    "decision": "The owner approved publishing 0.5.0 as a full release with postgres_compatibility and matched_performance deferred to 0.5.1. Release notes state both gaps; no complete-parity or general performance claim."
   }
 }

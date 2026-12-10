@@ -9,11 +9,26 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 
 ## Unreleased
 
-## 0.5.0 (in progress)
+## 0.5.0 (2026-12-10)
 
-0.5.0 closes the production readiness gates in
-[compatibility/release-gates.json](compatibility/release-gates.json) before it is
-published as a full release. Landed so far:
+RamSQL 0.5.0 (PostgreSQL 18.7 protocol) is the first versioned release that is
+not a prerelease. These release gates pass in
+[compatibility/release-gates.json](compatibility/release-gates.json):
+implemented-subset durability, authentication, transport security, capacity and
+concurrency, backup and restore, operations, and storage power failure.
+Two gates move to 0.5.1: complete PostgreSQL compatibility (0.5.0 is not yet a
+complete PostgreSQL drop-in) and matched performance (no general performance
+claim). MySQL and SQL Server/TDS remain experimental.
+
+- The native SB0X target is now the full server as a Galaxy app: PostgreSQL
+  over TCP with SCRAM and optional TLS, cancel, concurrent clients, durable
+  WAL, CHECKPOINT and online backup, in a smaller memory profile (256 table
+  slots, 1,600 columns, 1,024 rows, a 4 MiB value heap, about 5 clients; the
+  fact-summary cache is off). `tools/test_sb0_server.py` boots it on Galaxy in
+  QEMU. CI cannot boot Galaxy, so the release checks that the image it builds
+  matches one that passed that test locally
+  (`compatibility/evidence/sb0x-server-runtime.json`). SB0K remains the
+  memory-only UART session.
 
 - Checkpoint mode backs up a running server: `ramsql --checkpoint-stem STEM
   --checkpoint-id ID --backup-to NEW_STEM` copies the selected image (digest
@@ -63,10 +78,11 @@ published as a full release. Landed so far:
   options. See
   [CAPACITY.md](CAPACITY.md#table-and-schema-memory-table-banks).
 
-- Built with Sig 0.6.9 (hosted SDKs, public runtime and the SB0 native compiler
-  source, cd187cf), up from 0.6.7. The SB0 compiler built from that source still
-  names itself "0.6.3-ramsql-native" (a fixed label in Sig's build script, fixed
-  for the next Sig patch release); its provenance records the real revision.
+- Built with Sig 0.6.11 (hosted SDKs, public runtime and the SB0 native
+  compiler source, 277105d), up from 0.6.7. 0.6.10 completed the native
+  aarch64-sb0 backend (vectors, integers to 4096 bits, threads and TLS,
+  128-bit atomics, Debug builds); 0.6.11 fixes four silent wrong-code bugs in
+  it found running the full server on Galaxy.
 - `--database-cluster` accepts `--auth-credentials-file` and
   `--auth-catalog-role` (with `--auth-verifier-file`) and PostgreSQL TLS.
   Each login binds a role of the database it names (roles, SQL-set passwords
@@ -132,7 +148,7 @@ published as a full release. Landed so far:
   16,384 row locks and 4,096 advisory locks.
 - CAPACITY.md's protocol limits now match the code: 256 named statements and 64
   portals per session, 65,535 bound parameters, 64 SQL PREPAREs per session.
-- Writers beside readers (capacity_concurrency, in progress): a pipelined
+- Writers beside readers (capacity_concurrency): a pipelined
   statement's Bind, Describe, Execute and Sync share one exclusive-lane
   acquisition, so a writer waits for in-flight reads once per statement
   instead of once per protocol message; the lane goes back to queued readers
@@ -145,6 +161,190 @@ published as a full release. Landed so far:
   under concurrent readers with a write-rate floor
   (`--min-writes-per-second`, default 15, a stall guard) and exact counters across clean
   and crash restarts. Writers still take the exclusive lane.
+
+### Operations
+
+- RamSQL now stops gracefully and runs under service managers (OPERATIONS.md "Service lifecycle").
+
+  - SIGTERM/SIGINT, Windows Ctrl-C/Ctrl-Break/console close, and Windows service STOP/SHUTDOWN stop new connections, cancel a running statement, end every PostgreSQL session with FATAL 57P01 (open transactions roll back), close the rest after a 5 s grace period, join reactors and the checkpoint worker, close the WAL and exit 0. A second signal exits at once with status 1; recovery is unchanged.
+  - `--pid-file PATH` (exclusive create, removed at shutdown), a `ramsql: ready to accept connections` stderr line, and systemd `Type=notify` (READY=1, STOPPING=1).
+  - `ramsql --health [--host H] [--port N] [--timeout-ms N] [--user U]`: credential-free PostgreSQL probe like pg_isready (exit 0/1).
+  - `ramsql --service [--service-log PATH]` runs under the Windows Service Control Manager (`sc.exe create` documented).
+  - Example `packaging/systemd/ramsql.service` and `packaging/launchd/com.sb0.ramsql.plist`, included in Linux and macOS archives.
+  - Signals, console events, the service dispatcher, sd_notify and the bounded TCP client live in ZPM (`process_lifecycle`, `tcp_client`).
+
+  CI runs `tools/test_lifecycle.py` (inline, multi-protocol and parallel modes; Windows also installs a temporary service).
+
+- Monitoring (operations gate): structured event lines on stderr
+  (`--log-level error|warning|info|debug`, `--log-format text|json`) for
+  startup, ready, shutdown_requested, shutdown, authentication, admission
+  refusals, checkpoints, WAL errors, memory exhaustion, invariant breaches and
+  panics; `--stats-interval SECONDS` writes the `ramsql_stat_server` counters
+  periodically. SQL views `ramsql_stat_server` and `ramsql_stat_memory` (ZPM
+  `activity.Registry` hooks). A graceful shutdown (SIGTERM, Ctrl-Break, service
+  stop) writes `shutdown_requested` and `shutdown reason=<source>`;
+  `--capabilities` reports the log settings and the lifecycle features.
+  Tested by `tools/test_monitoring.py` and `tools/test_lifecycle.py`.
+
+- Network deployment (operations gate): `--listen-addresses` binds the
+  PostgreSQL, MySQL and TDS listeners to a PostgreSQL-style list of literal
+  IPv4/IPv6 addresses, `localhost` or `*` (0.0.0.0 and an IPv6-only ::; a lone
+  `::` is dual-stack); the default stays 127.0.0.1. Each listener's bound address
+  is printed (`RAMSQL postgres [::]:5432`) and `--capabilities` reports
+  `listen_addresses`. Non-loopback listeners refuse `--insecure-local`
+  (`InsecureListenAddresses`) and warn on stderr without TLS.
+  `--authentication-timeout-ms` (default 10000) closes connections that have not
+  completed their login. `pg_stat_activity.client_addr` shows IPv6 peers. Windows
+  listeners use `SO_EXCLUSIVEADDRUSE` (ZPM `tcp_server.listenOn`), so another
+  socket cannot bind a live listener's port. Tested by `tools/test_listen.py`.
+
+- Storage power failure (release gate): `tools/test_power_failure.py` replays
+  real power cuts (dm-log-writes) at every flush point and random points of
+  concurrent commits, checkpoints and online backups on ext4 and xfs, plus
+  dm-flakey drop/EIO, ENOSPC on WAL appends and checkpoint images, and an
+  injected fault in every fsync, fdatasync and rename. Fixes it found: a
+  failed final directory sync of an online backup no longer deletes the files
+  its published manifest names; and fail-closed WAL recovery (ZPM
+  durable_log) now opens a database whose last append was cut by the power
+  loss and reads as zeros to the end of the file (that append was never
+  synced, so never acknowledged), where it refused with CorruptLogHeader.
+  Any other WAL damage still refuses to start.
+
+
+### Capacity
+
+- No hidden capacity limits (B12 wave 7, capacity lane).
+
+  - Transactions are no longer limited to 4,096 changed rows. `--tx-writes` (default: the largest table's versions, up to 1,048,576) and `--bulk-write-sets` (default 2) size the write sets at run time. `--transaction-bytes` (default 512 bytes per write entry, 1 MiB to 64 MiB) sizes the change-record and recovery buffer. UPDATE, DELETE and COPY over a whole table work when `--rows` allows it.
+  - `--work-rows` follows the largest table by default (up to 1,048,576 rows), so GROUP BY, DISTINCT, windows, CTEs and OFFSET cover whole tables. The new `--cursor-rows` sizes the shared cursor pool (default: twice `--result-rows`).
+  - WAL replay validates records of any size the write sets allow.
+  - A long REPEATABLE READ snapshot such as pg_dump's no longer makes hot tables or the catalog-object pool unwritable. Versions that no live snapshot can see are reclaimed.
+  - Row locks, advisory locks and cursors keep a quarter of each pool for other sessions (`-Dpool-reserve-divisor`). Every transaction slot can hold a temporary schema.
+  - 37 SQL capacities are now build options with production defaults, among them query blocks, CTEs, FROM items, schemas, indexes, constraints, sequences, savepoints, routines and view text. `--capabilities` reports every one.
+  - CAPACITY.md lists every limit with its default, how to change it and its error.
+
+
+### PostgreSQL conformance (B11)
+
+- Pins ZPM 12abe24, which brings in three wave-1 conformance merges: ZPM #109, #110 and #111.
+
+  - New column types: VARCHAR(n), CHAR(n), UUID, BYTEA, TIME, TIMETZ, BIT, VARBIT and MONEY. Each has wire send/receive and is replayed from the WAL.
+  - New literal syntax: E'', dollar-quoted and U&'' literals.
+  - New functions and operators: PostgreSQL string, numeric, temporal and formatting functions (including to_date and to_number), integer bitwise operators, OVERLAPS, normalize(), and statistical, bitwise and interval aggregates.
+  - New DDL and DML: TRUNCATE, transactional ALTER TABLE, schemas, CHECK, UNIQUE, composite and named primary keys, SERIAL and sequence options, UPDATE ... FROM, DELETE ... USING and tuple assignment. Each of these writes durable change-log records.
+
+  The core PostgreSQL conformance driver moves from 12 to 39 of 118 programs passing.
+
+- Pins ZPM 20e7528, which brings in three wave-2 conformance merges (ZPM #113, #114 and #115) and two build fixes: #116 for one-column builds, and #117 for the native SB0 compiler.
+
+  - New types: arrays over every scalar type, the six built-in range types, inet, cidr and macaddr, point and box, xml, pg_lsn and xid8. `pg_type` now lists 78 built-in types.
+  - New schema objects: foreign keys with referential actions, deferrable constraints and SET CONSTRAINTS, EXCLUDE constraints, ON CONFLICT on any unique key, ordinary and materialized views, CREATE TABLE AS, LIKE and TEMP tables, virtual generated columns, table inheritance and declarative partitioning. MERGE is also new.
+  - New query forms: NATURAL joins and parenthesized join trees, standalone VALUES and TABLE, expressions in LIMIT and OFFSET, FETCH ... WITH TIES, GROUPING SETS and CUBE, LATERAL, generate_series and other functions in FROM, recursive SEARCH and CYCLE, data-modifying WITH, and TABLESAMPLE.
+
+  The core PostgreSQL conformance driver moves from 39 to 71 of 118 programs passing.
+
+  Known limit: the server uses external storage, and ZPM does not yet keep secondary index entries there. CREATE INDEX therefore fails with 54000 (IndexCapacity) in this release, where it failed with 42601 before.
+
+- Pins ZPM 36c95ba, which brings in all of B11 wave 3, plus three ZPM fixes: #127 for Debug-only contract failures, #123 for Debug worker stacks, and #132 for the native SB0 build.
+
+  - CREATE INDEX now works in the server. ZPM #118 binds secondary index storage in the external storage region, and the server sets `external_indexes = 4`. That costs 4 × pow2(2 × versions) bytes per table per index: 64 KiB at the default 8,192 versions. Indexes serve equality probes, and unique indexes enforce 23505.
+  - Transactions and sessions (ZPM #120):
+    - REPEATABLE READ, and SERIALIZABLE as relation-level SSI (sound, but it raises more 40001 errors than PostgreSQL's tuple-level SSI);
+    - SET TRANSACTION, READ ONLY and DEFERRABLE;
+    - LOCK TABLE in all eight modes, row lock strengths, and try-advisory locks;
+    - cursors, SQL PREPARE and EXECUTE, and transactional SET, SHOW and RESET;
+    - LISTEN, NOTIFY and UNLISTEN.
+  - Idle LISTEN clients now receive NOTIFY without sending a query, as with PostgreSQL. The server records ZPM's notification sequence (#121) after each statement. An idle PostgreSQL client takes the store lock to drain its queue only when that sequence has moved.
+  - Routines (ZPM #124): SQL and PL/pgSQL functions, procedures, CALL and DO; BEFORE and AFTER row and statement triggers; and DO INSTEAD/ALSO NOTHING rules.
+  - JSON and aggregates (ZPM #125):
+    - JSON aggregates, jsonb modification functions, SQL/JSON path and JSON_TABLE;
+    - ORDER BY inside aggregates, `array_agg` and `string_agg`;
+    - ordered-set and hypothetical-set aggregates.
+  - Roles and security (ZPM #128):
+    - roles, GRANT and REVOKE with privilege checks (42501), SET ROLE;
+    - row-level security policies, COMMENT ON and `pg_roles`;
+    - catalog-only extension, foreign-data-wrapper, server and publication objects.
+
+    `current_user` and `session_user` report the engine's bootstrap superuser, `ramsql`, whatever user name the client logs in with.
+  - Text (ZPM #131): POSIX regular expressions and SIMILAR TO, COLLATE, full-text search with the `simple` configuration, `pg_typeof` and `pg_get_serial_sequence`.
+  - INSERT without a column list accepts fewer values than columns and fills the rest with defaults. `ON CONFLICT ON CONSTRAINT` no longer accepts the name of a plain unique index (42704). Both are from ZPM #119.
+  - The server raises ZPM's database-wide session and catalog pools, which default to test sizes:
+    - 64 cursors sharing 1,024 rows; 32 prepared statements per session;
+    - 64 listening sessions, a 1,024-entry notification queue and 256 advisory locks;
+    - 128 routines, 128 triggers, 32 rules and 512 catalog objects.
+
+    These add about 2.5 MB to the database's fixed metadata.
+
+  The core PostgreSQL conformance driver moves from 71 to 100 of 118 programs.
+
+
+### SQL
+
+- Adds PostgreSQL-style plain JSON extraction and JSONB concatenation in shared
+  ZPM core, including unknown-operand typing, lexical JSON preservation and scalar
+  path behavior. Canonicalization uses a single bounded key pool and heapsort;
+  input and new operators participate in statement work control. Adds core and live
+  PG16/18 parameter/binary/durable-restart regression coverage. Existing cell/path
+  limits and remaining JSON/SQL inventory gaps are documented.
+
+- Adds LAG/LEAD with typed offsets/defaults, lazy target/default evaluation,
+  partition navigation and bounded root-query demand. Corrects nullable partition
+  ordering and adds native PG16/PG18/binary/parameters/sequence/durable regressions.
+  Nested and uncertain demand for throwing/volatile arguments remain explicitly
+  unsupported; the complete SQL and window inventories remain open.
+
+- Adds percent_rank/cume_dist/ntile, native leading-NULL bucket initialization,
+  22014 errors and binary/parameter/durable distribution tests. Ranking frame
+  constant errors now fold before execution. Existing demand/shape limitations,
+  cell/workspace bounds and the wider SQL inventory remain explicitly open.
+
+- Adds scoped first_value/last_value/nth_value support with lazy typed frame
+  selection and 22016 position errors. Adds PostgreSQL differential, binary,
+  parameter, side-effect and durable replay coverage. Explicit native boundary
+  differences and existing demand/capacity limits remain documented SQL gaps.
+
+- Named WINDOW definitions and scoped inheritance are available in the shared
+  allocator-free SQL layer. Corrects volatile ordered aggregate evaluation and
+  shared named sort keys, with explicit rejection of unsafe demand combinations.
+  Adds native PostgreSQL differential, binary/parameter and durable replay checks.
+  This does not establish complete window or SQL compatibility.
+
+- Avoid evaluating unused aggregate arguments and FILTERs when their outputs are
+  not required. Keep group cardinality and dependencies from HAVING, ordering,
+  deduplication and named WINDOW clauses. Unsupported partial specialized layouts
+  use bounded streaming. LIMIT0 skips runtime input work after binding diagnostics.
+
+  Add 53 native-reference aggregate programs and binary parameter checks to the
+  PostgreSQL differential gate, plus the shared allocator-free core contract.
+  Existing optimizer, SQL-feature and configured-capacity gaps remain documented;
+  this change makes no general PostgreSQL parity or benchmark superiority claim.
+
+- Adds conditional CREATE/DROP for supported tables and sequences, preserving
+  existing data/metadata and skipping empty durability callbacks/records. Pending
+  sequence watermarks still persist. Corrects sequence-DROP wait/retry snapshots
+  and retains ordinary IF identifiers and skipped semantic-invalid definitions.
+  Adds native-reference, concurrency, WAL replay and durable server tests.
+  Quoted schema names now replay without losing case/punctuation; identifier NULs
+  are rejected before publication. Recovery failures retain their original error
+  even if cleanup cannot reconnect. Existing WAL framing/version stays unchanged.
+
+- Preserve PostgreSQL result type modifiers in prepared descriptions and report
+  the VARCHAR type for information_schema.columns.data_type.
+- Keep a doomed Serializable writer from aborting its surviving peer. The
+  write-skew final rows match PostgreSQL, including after durable restart.
+  The stage at which the rejected writer receives SQLSTATE 40001 still differs.
+
+
+### Fixes
+
+- Debug builds run with `--workers` no longer crash on the first query.
+
+  - Each reactor thread had a fixed 4 MiB stack, but one Debug `dispatch` frame was 4.6 MB. Debug code keeps a stack copy of the 1.15 MB protocol session union every time it is compared or switched on by value.
+  - ZPM #123 gives Debug workers the 16 MiB main-thread stack; optimized builds keep 4 MiB.
+  - The server's per-worker memory grant now follows the worker stack size.
+  - Protocol tests read a small `protocol` field instead of comparing the union, which removes five of those copies.
+
+  CI now builds Debug and runs `tools/test_workers.py --smoke` with four reactors on Linux and Windows.
 
 ## 0.4.9
 
