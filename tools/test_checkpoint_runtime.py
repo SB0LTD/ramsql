@@ -11,6 +11,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from test_persistence import DurableServer
+from test_server import errors
 from postgres_profile import options as postgres_profile_options
 
 
@@ -76,16 +77,27 @@ def server_crashes(binary, root):
         execute(server, "SELECT id FROM journal ORDER BY id", [["1"], ["2"], ["3"], ["4"], ["5"]])
 
     with CheckpointServer(binary, stem, storage_options=("--workers", "1", "--checkpoint-every", "1")) as server:
-        # Tables that reference each other have no dependency order an
-        # image can restore in: the commit stays in the current generation.
+        # Tables that reference each other: the image adds the foreign key
+        # that closes the cycle after both tables, so the commit publishes.
         execute(server, "BEGIN; CREATE TABLE cycle_a (id INT PRIMARY KEY, b INT); "
                         "CREATE TABLE cycle_b (id INT PRIMARY KEY, a INT REFERENCES cycle_a(id)); "
                         "ALTER TABLE cycle_a ADD CONSTRAINT cycle FOREIGN KEY (b) REFERENCES cycle_b(id); COMMIT")
-        assert selector(stem) == 3
+        assert selector(stem) == 4
+        execute(server, "BEGIN; INSERT INTO cycle_a VALUES (1, NULL); INSERT INTO cycle_b VALUES (10, 1); "
+                        "UPDATE cycle_a SET b = 10 WHERE id = 1; COMMIT")
+        assert selector(stem) == 5
         execute(server, "INSERT INTO journal VALUES (6)")
-        assert selector(stem) == 3
+        assert selector(stem) == 6
     with CheckpointServer(binary, stem, storage_options=("--workers", "1")) as server:
         execute(server, "SELECT id FROM journal ORDER BY id", [[str(i)] for i in range(1, 7)])
+        execute(server, "SELECT a.id, a.b, b.a FROM cycle_a a JOIN cycle_b b ON b.id = a.b", [["1", "10", "1"]])
+        execute(server, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'cycle'",
+                [["cycle", "FOREIGN KEY (b) REFERENCES cycle_b(id)"]])
+        pg = server.connect()
+        try:
+            assert errors(pg.query("INSERT INTO cycle_a VALUES (2, 99)")), "restored cycle key lost"
+        finally:
+            pg.close()
 
     manifest = stem.with_suffix(".manifest")
     manifest.rename(stem.with_suffix(".manifest.hidden"))
