@@ -130,7 +130,7 @@ server-written WAL against the real binary.
 - **Missing:**
   - [ ] B9: sync fails after a complete write; then reopen and check that the record is present (OPERATIONS "reconcile outcomes").
   - [ ] B9: short write, ENOSPC, EIO at every append boundary.
-  - [ ] B9: zero-filled or garbage tail after a crash. Today this gives `CorruptLogHeader` and refuses startup (ZPM `durable_log.sig:124`). Decide whether that is correct.
+  - [x] B9: zero-filled or garbage tail after a crash. Measured by `tools/test_power_failure.py` (dm-log-writes replay, ext4): a power cut leaves the unsynced append as zeros from where the last synced append ended to the end of the file, and startup refused with `CorruptLogHeader`. ZPM `durable_log` now trims such a tail under fail_closed when the zeros start at a real tear point and cover bytes a written frame must hold; garbage tails still refuse.
   - [ ] B9: `PersistenceAlreadyOpen`, `PersistenceRequiresEmptyStore`, `InvalidWorkspace` (55-57).
   - [ ] B9: `GenerationExhausted` at sequence `2^64-1` (112).
   - [ ] B9: recovery is idempotent: two recoveries give the same state, and the second does not change the file.
@@ -152,6 +152,6 @@ replay rate in MB/s, and recovery time against WAL size.
 
 ## 11. Open questions
 
-- Should a zero-filled or garbage extension at the end of the file count as a
-  torn tail? The answer depends on filesystem behavior that lane B9 must measure.
+- Answered (B9): a zero-filled extension that starts at a real tear point and
+  covers bytes a written frame must hold is a torn tail; garbage is not.
 - Should a keyed MAC replace or supplement CRC32 for WAL tamper evidence?

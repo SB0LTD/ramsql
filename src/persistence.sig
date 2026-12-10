@@ -22,6 +22,7 @@ const batches = @import("db_store");
 const snapshot = @import("snapshot_envelope");
 const manifest = @import("checkpoint_manifest");
 const std = @import("std");
+const monitor = @import("monitor.sig");
 
 pub const change_kind: u16 = 3;
 const database_identity_kind: u16 = 8;
@@ -425,7 +426,9 @@ fn copyGeneration(source: CheckpointLayout, target: CheckpointLayout, selection:
 /// A record appended but not yet flushed by the source may be included:
 /// crash recovery of the source replays every intact record it finds the
 /// same way. Each target pathname is created exclusively; on failure only
-/// files this call created are removed.
+/// files this call created are removed, unless the manifest was already
+/// renamed into place (its directory sync failed): the copy is complete
+/// then, so its files stay and the target opens.
 pub fn copyCheckpoint(source_stem: []const u8, target_stem: []const u8, identity: manifest.DatabaseIdentity, scratch: []u8) !BackupPoint {
     if (scratch.len < manifest.record_size) return error.InvalidWorkspace;
     const source = try CheckpointLayout.init(source_stem);
@@ -455,10 +458,12 @@ pub fn copyCheckpoint(source_stem: []const u8, target_stem: []const u8, identity
     var wal_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
     const image_path = try target.generationPath(&image_buffer, point.generation, .image);
     const wal_path = try target.generationPath(&wal_buffer, point.generation, .wal);
-    errdefer disk.remove(image_path) catch {};
-    errdefer disk.remove(wal_path) catch {};
+    // Set once the manifest may name these files: from then on they stay.
+    var published = false;
+    errdefer if (!published) disk.remove(image_path) catch {};
+    errdefer if (!published) disk.remove(wal_path) catch {};
     var lock = try disk.File.createExclusive(lock_path);
-    errdefer disk.remove(lock_path) catch {};
+    errdefer if (!published) disk.remove(lock_path) catch {};
     defer lock.close();
     try lock.sync();
     const pending = try temporaryManifestPath(target, point.generation, &pending_buffer);
@@ -467,7 +472,13 @@ pub fn copyCheckpoint(source_stem: []const u8, target_stem: []const u8, identity
     defer file.close();
     try selection.write(&file);
     file.close();
-    try disk.publishNew(pending, target_manifest);
+    disk.publishNew(pending, target_manifest) catch |err| {
+        // The rename can land before the directory sync that follows it
+        // fails. A manifest in place names a complete copy: keep its
+        // files so the target opens, and still report the failure.
+        published = pathOccupied(target_manifest) catch true;
+        return err;
+    };
     return point;
 }
 
@@ -1119,8 +1130,17 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
 
         fn appendRecord(self: *Self, kind: u16, payload: []const u8) !u64 {
             try self.checkAppend(payload);
-            log.appendKind(&self.file, self.sequence + 1, payload, kind) catch |err| {
+            // log.appendKind: the frame, then the stable flush (timed for
+            // ramsql_stat_server).
+            log.appendKindUnsynced(&self.file, self.sequence + 1, payload, kind) catch |err| {
                 self.flush_failed.store(true, .release);
+                walFailed("append", err);
+                return err;
+            };
+            monitor.walWritten(payload.len + log.header_size + log.trailer_size);
+            self.timedSync() catch |err| {
+                self.flush_failed.store(true, .release);
+                walFailed("fsync", err);
                 return err;
             };
             self.sequence += 1;
@@ -1135,6 +1155,16 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             if (!self.active or self.file.poisoned or self.flush_failed.load(.acquire)) return error.StorageUnavailable;
             if (self.sequence == 0xffffffffffffffff) return error.GenerationExhausted;
             if (payload.len > self.max_batch_bytes) return error.TransactionLogCapacity;
+        }
+
+        fn timedSync(self: *Self) !void {
+            const started = monitor.monotonic_ns();
+            try self.file.sync();
+            monitor.walSynced(monitor.monotonic_ns() - started);
+        }
+
+        fn walFailed(step: []const u8, err: anyerror) void {
+            monitor.event(.err, "wal_error", .{ .step = step, .reason = @errorName(err), .writes_disabled = true });
         }
 
         fn raiseDurable(self: *Self, sequence: u64) void {
@@ -1159,8 +1189,10 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             try self.checkAppend(payload);
             log.appendKindUnsynced(&self.file, self.sequence + 1, payload, change_kind) catch |err| {
                 self.flush_failed.store(true, .release);
+                walFailed("append", err);
                 return err;
             };
+            monitor.walWritten(payload.len + log.header_size + log.trailer_size);
             self.sequence += 1;
             self.appended.store(self.sequence, .release);
             return self.sequence;
@@ -1172,8 +1204,9 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             const self: *Self = @ptrCast(@alignCast(context orelse return error.PersistenceClosed));
             if (!self.active or self.flush_failed.load(.acquire)) return error.StorageUnavailable;
             const upto = self.sequence;
-            self.file.sync() catch |err| {
+            self.timedSync() catch |err| {
                 self.flush_failed.store(true, .release);
+                walFailed("fsync", err);
                 return err;
             };
             self.raiseDurable(upto);
@@ -1189,10 +1222,13 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             if (self.flush_failed.load(.acquire)) return error.StorageUnavailable;
             const upto = self.appended.load(.acquire);
             if (upto <= self.durable.load(.acquire)) return self.durable.load(.acquire);
+            const started = monitor.monotonic_ns();
             self.file.syncConcurrent() catch |err| {
                 self.flush_failed.store(true, .release);
+                walFailed("fsync", err);
                 return err;
             };
+            monitor.walSynced(monitor.monotonic_ns() - started);
             self.raiseDurable(upto);
             return self.durable.load(.acquire);
         }

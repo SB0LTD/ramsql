@@ -4,13 +4,12 @@
 //! SB0 has none of these services in ZPM yet: every function degrades to its
 //! documented "unknown" answer there instead of naming a hosted syscall.
 //! Each one belongs in a ZPM platform module once ZPM has an SB0 backend for
-//! it (sleep: worker_thread, peer address: tcp_server); then this file shrinks
+//! it (sleep: worker_thread); then this file shrinks
 //! to forwarding calls.
 const std = @import("std");
 const sig = @import("sig");
 const builtin = @import("builtin");
 const threads = @import("worker_thread");
-const tcp = @import("tcp_server");
 
 const DarwinSleep = struct {
     extern "c" fn usleep(microseconds: c_uint) c_int;
@@ -34,40 +33,6 @@ pub fn sleepMicroseconds(microseconds: u64) void {
         // A bounded wait of at least 1 ms (a spin on targets without one).
         threads.waitForChange(&sleep_word, 0, @intCast(@max(bounded / 1000, 1)));
     }
-}
-
-const WinPeer = struct {
-    extern "ws2_32" fn getpeername(socket: tcp.Socket, name: *anyopaque, length: *c_int) callconv(.winapi) c_int;
-};
-
-pub const Peer = struct { octets: [4]u8, port: u16 };
-
-/// The connected IPv4 peer of `socket`, or null when it is unknown (not
-/// IPv4, the call failed, or the target cannot tell).
-pub fn peerIpv4(socket: tcp.Socket) ?Peer {
-    if (@hasDecl(tcp, "peerIpv4")) return tcp.peerIpv4(socket);
-    var octets: [4]u8 = undefined;
-    var port_be: u16 = 0;
-    if (builtin.os.tag == .windows) {
-        var address: std.os.windows.ws2_32.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: c_int = @sizeOf(@TypeOf(address));
-        if (WinPeer.getpeername(socket, @ptrCast(&address), &length) != 0 or address.family != std.os.windows.ws2_32.AF.INET) return null;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else if (builtin.os.tag == .linux) {
-        var address: std.os.linux.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: std.os.linux.socklen_t = @sizeOf(@TypeOf(address));
-        if (std.os.linux.errno(std.os.linux.getpeername(socket, @ptrCast(&address), &length)) != .SUCCESS or address.family != std.os.linux.AF.INET) return null;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else if (builtin.os.tag == .macos) {
-        var address: std.c.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: std.c.socklen_t = @sizeOf(@TypeOf(address));
-        if (std.c.getpeername(socket, @ptrCast(&address), &length) != 0 or address.family != std.c.AF.INET) return null;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else return null;
-    return .{ .octets = octets, .port = std.mem.bigToNative(u16, port_be) };
 }
 
 /// Absolute spelling of a data path for operator messages; the file need not

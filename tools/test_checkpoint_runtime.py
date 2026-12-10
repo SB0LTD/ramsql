@@ -40,7 +40,17 @@ def execute(server, sql, rows=None):
 
 
 def selector(stem):
-    data = stem.with_suffix(".manifest").read_bytes()
+    # Windows: a read that meets the server's atomic replace of the
+    # manifest fails with a sharing violation; read it again.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            data = stem.with_suffix(".manifest").read_bytes()
+            break
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.005)
     assert len(data) == 160 and data[:8] == b"RAMSQLM1", data[:8]
     return struct.unpack_from("<Q", data, 48)[0]
 
@@ -306,7 +316,11 @@ def banked_growth(binary, root):
     and the reopened database holds exactly what was acknowledged."""
     original = root / "banked.wal"
     stem = root / "banked"
-    banks = ("--initial-rows", "16", "--rows", "200000", "--versions", "260000")
+    # One table grows: size the region for it, not for every table at --rows,
+    # and the query workspace for the largest result here (99,999 rows); the
+    # defaults asked 3.25 GiB of a 3.19 GiB macOS runner.
+    banks = ("--initial-rows", "16", "--rows", "200000", "--versions", "260000", "--table-memory", "1GiB",
+             "--work-rows", "100000")
     with DurableServer(binary, original, create=True, storage_options=("--workers", "1", *banks)) as server:
         execute(server, "CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, pad TEXT)")
         for start in range(1, 100001, 50000):

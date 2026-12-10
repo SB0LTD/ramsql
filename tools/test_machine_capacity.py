@@ -70,8 +70,9 @@ def main():
     # Table banks: the server writes its 4,096 table descriptors and the
     # schema region's relation table at startup (about 21 MiB more resident
     # than eight fixed slots), which the --machine-capacity process never
-    # touches.
-    fixed=16*1024**2 if caps.get('table_banks') else 0
+    # touches. Windows commits whole reservations up front, so those pages
+    # are already in startup_region_bytes there.
+    fixed=16*1024**2 if caps.get('table_banks') and os.name!='nt' else 0
     for workers in (1,4):
         if workers>1:
             if not caps['native_workers_available']:

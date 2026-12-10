@@ -5,6 +5,7 @@ from datetime import date
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,10 @@ def running_server(binary,workers=1):
         try: process.wait(timeout=5)
         except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=5)
         errors = process.stderr.read()
-        assert not errors, errors
+        # Structured events below ERROR (monitor.sig) are expected.
+        unexpected = [line for line in errors.splitlines() if not re.match(r"^\S+ (?:INFO|DEBUG|WARNING) [a-z_]+(?: |$)", line)
+                      and not re.match(r"^ramsql: (?:ready to accept connections|shutdown requested |shutdown complete)", line)]
+        assert not unexpected, errors
 
 @contextmanager
 def durable_server(binary, wal, create):

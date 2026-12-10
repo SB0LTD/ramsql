@@ -1597,7 +1597,8 @@ Tasks:
       views (or a `SHOW` command), plus `--stats-interval` log lines. Cover
       connections, parked statements, ledger use, WAL bytes and fsync latency,
       admission rejections and authentication failures.
-- [ ] C7.3 Health: `--health` probe mode and a documented readiness signal.
+- [x] C7.3 Health: `--health` probe mode and a documented readiness signal
+      (OPERATIONS.md "Service lifecycle"; tools/test_lifecycle.py).
 - [ ] C7.4 Operations runbook in `docs/operations/`: start, stop, backup,
       restore, upgrade, failure triage.
 
