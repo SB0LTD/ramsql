@@ -250,6 +250,9 @@ jobs:
         run: |
           if ($env:RUNNER_OS -eq 'macOS') { python tools/test_auth_mysql_tds.py }
           else { python tools/test_auth_mysql_tds.py --require-odbc }
+      - name: Test listen addresses (non-loopback IPv4, IPv6), exclusive binds and the login deadline
+        if: matrix.lane == 'clients'
+        run: python tools/test_listen.py --require-remote
       - name: Test shared-store writes and durable restart
         if: matrix.lane == 'clients' && env.QUICK == 'true'
         run: python tools/test_workers.py --smoke

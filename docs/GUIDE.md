@@ -164,7 +164,10 @@ login binds a role of the database it names; roles and their passwords are
 per database ([roles in a database cluster](MYSQL_TDS_AUTHENTICATION.md#roles-in-a-database-cluster)).
 [PostgreSQL cluster operations](../POSTGRES_CLUSTER.md)
 
-All listeners bind to 127.0.0.1. PostgreSQL TLS supports TLS 1.3 after
+Listeners bind to 127.0.0.1 by default; `--listen-addresses` (for example
+`'*'`, `localhost` or `10.0.0.5,::1`) serves other addresses, with the
+safeguards in [network listeners](../OPERATIONS.md#network-listeners).
+PostgreSQL TLS supports TLS 1.3 after
 SSLRequest or directly (`sslnegotiation=direct`), SCRAM-SHA-256-PLUS and
 native workers. Supply a DER P-256 server leaf and its 32-byte private scalar
 together with the SCRAM verifier.

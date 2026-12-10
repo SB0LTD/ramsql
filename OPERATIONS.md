@@ -1,6 +1,8 @@
 # Beta operations
 
-This beta supports evaluation on trusted loopback hosts with synchronous WAL.
+This beta supports evaluation with synchronous WAL. Listeners bind 127.0.0.1
+unless `--listen-addresses` says otherwise (see
+[Network listeners](#network-listeners)).
 Linux and Windows builds with native workers can run concurrent PostgreSQL
 read sessions. Writes share one exclusive SQL lane. The default is one
 database with READ COMMITTED transaction isolation. Production qualification
@@ -309,7 +311,58 @@ The server prints each actual listener address. `--port 0` selects an ephemeral
 port. PostgreSQL defaults to 5432, MySQL to 3306, TDS to 1433 when selected by
 `--protocol`. Extra `--mysql-port`/`--mssql-port` listeners share the same data.
 Only `--insecure-local` permits unauthenticated adapters; it also disables PG
-authentication. Bind addresses are loopback only; TLS is not available.
+authentication and is refused unless every listen address is loopback.
+
+### Network listeners
+
+`--listen-addresses LIST` chooses the addresses of every listener (PostgreSQL,
+MySQL and TDS), like PostgreSQL's `listen_addresses`. The list is
+comma-separated; each entry is a literal IPv4 or IPv6 address (`10.0.0.5`,
+`::1`, `[fe80::1%3]`), `localhost` (127.0.0.1 and ::1) or `*` (every IPv4 and
+IPv6 address: 0.0.0.0 and an IPv6-only ::). A lone `::` without IPv4 entries is
+dual-stack: IPv4 clients reach it as IPv4-mapped addresses and appear as IPv4 in
+`pg_stat_activity.client_addr`. The default is `127.0.0.1`. Host names other
+than `localhost` are not resolved; at most eight addresses after expansion; a
+wildcard cannot be listed with another address of its family. With `--port 0`
+one ephemeral port is chosen per protocol and shared by its addresses.
+
+```sh
+./ramsql --data ramsql.wal --auth-user postgres --auth-verifier-file postgres.verifier \
+  --tls-cert-der server.der --tls-key-raw server.key --listen-addresses '*' --port 5432
+# RAMSQL postgres 0.0.0.0:5432
+# RAMSQL postgres [::]:5432
+```
+
+The server prints one `RAMSQL <protocol> <address>:<port>` line per listener,
+with the address it actually bound (IPv6 in brackets); `--capabilities`
+reports the configured list as `listen_addresses` (and its first entry as
+`bind`). The ::1 and :: halves of `localhost` and `*` are skipped with a
+stderr notice on hosts without IPv6; any other address that cannot be bound
+fails startup (`AddressUnavailable` when the host lacks it, `BindFailed` when
+it is in use).
+
+Non-loopback listeners admit remote clients, so:
+
+- `--insecure-local` with a non-loopback address fails startup with
+  `InsecureListenAddresses` (exit status 2). Without credentials startup
+  fails with `AuthenticationRequired` as before.
+- With authentication but no TLS (`--tls-cert-der`/`--tls-key-raw`) the server
+  starts and warns on stderr: SCRAM protects the password, but queries and
+  results cross the network in cleartext. MySQL and TDS logins require TLS in
+  any case.
+- `--authentication-timeout-ms N` (default 10000) closes a connection that
+  has not completed its login (PostgreSQL startup and SCRAM exchange, MySQL
+  handshake, TDS PRELOGIN/LOGIN7) N ms after it took a client slot, even if
+  it keeps sending bytes. Connections waiting in the pre-startup queue (and
+  TLS handshakes) keep their shorter admission deadline of
+  `min(--idle-ms, 1000)` ms.
+- On Windows every listener sets `SO_EXCLUSIVEADDRUSE`: no other process can
+  bind the same port and address, not even with `SO_REUSEADDR` or a more
+  specific address under a wildcard. A second server on a live port fails with
+  `BindFailed` on every platform.
+
+Firewalls, per-source connection limits and client certificate checks are not
+provided by RAMSQL; restrict who can reach the port at the network layer.
 
 Use client connect/query timeouts. `--idle-ms` expires idle sessions, with special
 treatment for parked lock waits. `--max-query-work` limits execution checkpoints;
@@ -437,7 +490,8 @@ RAMSQL_CHECKPOINT_ID=$(python -c "import secrets; print(secrets.token_hex(16))")
 ```
 
 The last command uses loopback-only unauthenticated access for evaluation. Use
-the authentication and listener flags described above for your deployment.
+the authentication, TLS and `--listen-addresses` flags described above for
+your deployment.
 Once checkpoint mode is serving, archive the original WAL and route all
 restarts through the checkpoint stem. Each later commit belongs to the selected
 generation, so restarting from the original WAL would serve stale data.

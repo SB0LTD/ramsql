@@ -4,8 +4,8 @@
     .fingerprint = 0x0,
     .dependencies = .{
         .zpm = .{
-            .url = "https://github.com/SB0LTD/zpm/archive/871218f7b09179a7de3b106a4db79ce00af79f78.tar.gz",
-            .hash = "c2950d3f68db28026a1c02f9c55358654e4ab7d0dedee2f5e5500a9dfaa7706c",
+            .url = "https://github.com/SB0LTD/zpm/archive/482f1e5024ed209672631528b9e648e4458a6d17.tar.gz",
+            .hash = "ad0cef8069a2c3af13112b3c4c9dc9e141561ae5903c09c2c15244f89632df65",
         },
     },
     .paths = .{

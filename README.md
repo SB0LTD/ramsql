@@ -130,6 +130,9 @@ SELECT * FROM readings ORDER BY value DESC LIMIT 10;
 ```
 
 Production-style startup requires SCRAM credentials and a durable write-ahead log.
+Listeners bind 127.0.0.1 unless `--listen-addresses` (a literal IPv4/IPv6 list,
+`localhost` or `*`) opens them to the network; non-loopback listeners refuse
+`--insecure-local` ([network listeners](OPERATIONS.md#network-listeners)).
 The [user guide](docs/GUIDE.md#authenticated-persistent-beta) covers credentials, TLS,
 roles, clusters, checkpoints and backups.
 
