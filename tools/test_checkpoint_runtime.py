@@ -76,7 +76,11 @@ def server_crashes(binary, root):
         execute(server, "SELECT id FROM journal ORDER BY id", [["1"], ["2"], ["3"], ["4"], ["5"]])
 
     with CheckpointServer(binary, stem, storage_options=("--workers", "1", "--checkpoint-every", "1")) as server:
-        execute(server, "CREATE ROLE unsupported_by_image")
+        # Tables that reference each other have no dependency order an
+        # image can restore in: the commit stays in the current generation.
+        execute(server, "BEGIN; CREATE TABLE cycle_a (id INT PRIMARY KEY, b INT); "
+                        "CREATE TABLE cycle_b (id INT PRIMARY KEY, a INT REFERENCES cycle_a(id)); "
+                        "ALTER TABLE cycle_a ADD CONSTRAINT cycle FOREIGN KEY (b) REFERENCES cycle_b(id); COMMIT")
         assert selector(stem) == 3
         execute(server, "INSERT INTO journal VALUES (6)")
         assert selector(stem) == 3
@@ -221,7 +225,7 @@ def boundary_crashes(fixture, root):
         verified = subprocess.run([str(fixture), "verify", str(stem), phase],
                                   capture_output=True, text=True, timeout=40)
         assert verified.returncode == 0, verified.stderr
-        assert "CHECKPOINT_CRASH_RECOVERED " + phase + " 8 assertions" in verified.stderr, verified.stderr
+        assert "CHECKPOINT_CRASH_RECOVERED " + phase + " 18 assertions" in verified.stderr, verified.stderr
         assert selector(stem) == 3
 
 

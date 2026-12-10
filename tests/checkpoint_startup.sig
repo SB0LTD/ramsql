@@ -9,14 +9,16 @@ const manifest = @import("checkpoint_manifest");
 const persistence = @import("persistence");
 
 const Raw = sql.Database(.{
-    .tables = 2, .columns = 3, .rows_per_table = 8, .text_bytes = 64,
+    .tables = 4, .columns = 3, .rows_per_table = 8, .text_bytes = 64,
     .external_storage = true, .split_external_versions = true, .integral_external_versions = true,
     .work_rows = 64, .result_rows = 16, .integer_bits = 32, .tx_writes = 32,
 });
 const Store = @import("db_store").Store(Raw);
 const Persistence = persistence.Persistence(Raw, Store);
-const budgets: [2]Raw.TableBudget = .{
+const budgets: [4]Raw.TableBudget = .{
     .{ .rows = 8, .versions = 16, .integral_row_words = 2 },
+    .{ .rows = 8, .versions = 16 },
+    .{ .rows = 8, .versions = 16 },
     .{ .rows = 8, .versions = 16 },
 };
 const Win = struct {
@@ -93,9 +95,9 @@ fn buildGeneration(layout: persistence.CheckpointLayout, generation: u64, databa
 
 fn assertData(client: *Store.Connection, label: []const u8) !void {
     try client.execute("SELECT cents FROM amounts ORDER BY id", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 29 and result.rows[1].cells[0] == .null_value);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 29 and result.row(1)[0] == .null_value);
     try client.execute("SELECT label FROM notes ORDER BY id", &result);
-    try check(result.row_count == 2 and std.mem.eql(u8, result.rows[1].cells[0].text.slice(), label));
+    try check(result.row_count == 2 and std.mem.eql(u8, result.row(1)[0].text.slice(), label));
 }
 
 var crash_phase: persistence.CheckpointPhase = undefined;
@@ -112,6 +114,18 @@ fn crashBoundary(phase: persistence.CheckpointPhase) void {
     while (true) std.atomic.spinLoopHint();
 }
 
+/// The seeded catalog survives every generation and crash boundary.
+fn assertCatalog(client: *Store.Connection) !void {
+    try client.execute("SELECT count(*) FROM journal_ids", &result);
+    try check(result.row_count == 1 and result.row(0)[0].integer >= 2);
+    try client.execute("SELECT obj_description('journal'::regclass, 'pg_class')", &result);
+    try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "kept"));
+    try client.execute("SELECT has_table_privilege('auditor', 'journal', 'SELECT')", &result);
+    try check(result.row_count == 1 and result.row(0)[0].boolean);
+    if (client.execute("INSERT INTO owners VALUES (2,100)", &result)) |_| return error.UniqueLost else |err| try check(err == error.PrimaryKeyViolation);
+    if (client.execute("INSERT INTO journal VALUES (99,7)", &result)) |_| return error.ForeignKeyLost else |err| try check(err == error.ForeignKeyViolation);
+}
+
 fn crashFixture(action: []const u8, stem: []const u8, phase_name: []const u8) !void {
     if (std.mem.eql(u8, action, "seed")) {
         var source_path: [4096]u8 = undefined;
@@ -122,8 +136,16 @@ fn crashFixture(action: []const u8, stem: []const u8, phase_name: []const u8) !v
         _ = try source_wal.initExisting(legacy, &source, &buffers[0]);
         defer source_wal.close();
         var sql_client: Store.Connection = .{ .store = &source, .id = 1 };
-        try sql_client.execute("CREATE TABLE journal (id INT PRIMARY KEY)", &result);
-        try sql_client.execute("INSERT INTO journal VALUES (1)", &result);
+        // A full catalog (RSBASE11): role, unique and foreign keys, a
+        // view, a comment and a grant ride every generation of the fixture.
+        try sql_client.execute("CREATE ROLE auditor", &result);
+        try sql_client.execute("CREATE TABLE owners (id INT PRIMARY KEY, code INT UNIQUE)", &result);
+        try sql_client.execute("CREATE TABLE journal (id INT PRIMARY KEY, owner INT REFERENCES owners(id))", &result);
+        try sql_client.execute("CREATE VIEW journal_ids AS SELECT id FROM journal", &result);
+        try sql_client.execute("COMMENT ON TABLE journal IS 'kept'", &result);
+        try sql_client.execute("GRANT SELECT ON journal TO auditor", &result);
+        try sql_client.execute("INSERT INTO owners VALUES (1,100)", &result);
+        try sql_client.execute("INSERT INTO journal VALUES (1,1)", &result);
         try source_wal.bootstrapCheckpoint(stem, identity, &buffers[0]);
         return;
     }
@@ -145,21 +167,23 @@ fn crashFixture(action: []const u8, stem: []const u8, phase_name: []const u8) !v
         if (durable.rotateCheckpoint(&buffers[1], &removePendingSelector)) |_| {
             return error.CheckpointShouldHaveFailed;
         } else |err| try check(err == error.FileRenameFailed);
-        try check(staged.storage_failed and durable.file.poisoned and durable.sequence == 4);
+        try check(staged.storage_failed and durable.file.poisoned and durable.sequence == 10);
         if (sql_client.execute("INSERT INTO journal VALUES (3)", &result)) |_| {
             return error.CheckpointWriterShouldBeFenced;
         } else |err| try check(err == error.StorageUnavailable);
         try sql_client.execute("SELECT id FROM journal ORDER BY id", &result);
-        try check(result.row_count == 2 and result.rows[1].cells[0].integer == 2);
+        try check(result.row_count == 2 and result.row(1)[0].integer == 2);
         return;
     }
     if (!std.mem.eql(u8, action, "verify")) return error.InvalidFixtureMode;
     const selected_new = crash_phase == .after_selection or crash_phase == .after_handoff;
-    // WAL sequence 3 is the first anchor, 4 is the acknowledged DML, and
-    // 5 is the replacement anchor. Physical slot allocation must not matter.
-    try check(opened.sequence == if (selected_new) @as(u64, 5) else 4);
+    // The seed logs eight records, so WAL sequence 9 is the first anchor,
+    // 10 is the acknowledged DML, and 11 is the replacement anchor.
+    // Physical slot allocation must not matter.
+    try check(opened.sequence == if (selected_new) @as(u64, 11) else 10);
     try sql_client.execute("SELECT id FROM journal ORDER BY id", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 1 and result.rows[1].cells[0].integer == 2);
+    try check(result.row_count == 2 and result.row(0)[0].integer == 1 and result.row(1)[0].integer == 2);
+    try assertCatalog(&sql_client);
     try sql_client.execute("INSERT INTO journal VALUES (3)", &result);
     // A failed process may have left an unselected generation 2. Skip it.
     try durable.rotateCheckpoint(&buffers[1], null);
@@ -172,7 +196,8 @@ fn crashFixture(action: []const u8, stem: []const u8, phase_name: []const u8) !v
     sql_client = .{ .store = &staged, .id = 3 };
     try sql_client.execute("SELECT id FROM journal ORDER BY id", &result);
     try check(result.row_count == 4);
-    for (0..4) |i| try check(result.rows[i].cells[0].integer == @as(i64, @intCast(i + 1)));
+    for (0..4) |i| try check(result.row(i)[0].integer == @as(i64, @intCast(i + 1)));
+    try assertCatalog(&sql_client);
     std.debug.print("CHECKPOINT_CRASH_RECOVERED {s} {d} assertions\n", .{@tagName(crash_phase), assertions});
 }
 
