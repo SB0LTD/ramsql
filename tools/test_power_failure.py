@@ -53,6 +53,7 @@ before the stem's first manifest is published (bootstrap), which is outside
 the recorded window.
 """
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -107,6 +108,8 @@ def privileged(*command, check_status=True, quiet=False):
 class Server:
     """A RAMSQL server in its own process group (strace and the server die together)."""
 
+    live = set()  # started and not yet killed: release() stops them before an unmount
+
     def __init__(self, binary, *, wal=None, stem=None, create=False, options=(), prefix=()):
         self.binary, self.wal, self.stem, self.create = binary, wal, stem, create
         self.options, self.prefix = tuple(options), tuple(prefix)
@@ -127,6 +130,7 @@ class Server:
         """True when the listener is up; False when the process exited first."""
         self.process = subprocess.Popen(self.command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, bufsize=1, start_new_session=True)
+        Server.live.add(self)
         lines = queue.Queue()
 
         def out():
@@ -162,6 +166,7 @@ class Server:
         return self.process is not None and self.process.poll() is None
 
     def kill(self):
+        Server.live.discard(self)
         if self.process is None:
             return
         try:
@@ -595,9 +600,26 @@ class Device:
         self.table(f"linear {self.loop} 0")
 
     def remove(self):
-        privileged("dmsetup", "remove", "--retry", self.name, check_status=False)
+        for _ in range(3):
+            if privileged("dmsetup", "remove", "--retry", self.name, check_status=False, quiet=True).returncode == 0:
+                break
+            time.sleep(1.0)
+        else:
+            print(f"  (dmsetup remove {self.name}: still busy)")
         privileged("losetup", "-d", self.loop, check_status=False)
         self.backing.unlink(missing_ok=True)
+
+
+def release(point, *devices):
+    """Case teardown that also runs after a failed check: stop every server
+    still running (an open WAL keeps the filesystem busy), unmount, then
+    remove the devices."""
+    for server in list(Server.live):
+        server.kill()
+    if point is not None and os.path.ismount(point):
+        unmount(point)
+    for device in devices:
+        device.remove()
 
 
 def mkfs(fs, device, size_args=()):
@@ -761,28 +783,36 @@ def eio_mid_workload(binary, scratch, fs, writers=4):
             print(f"  {name}: acked {sum(after.values())} (before switch {sum(before.values())}), "
                   f"probe {outcome}, recovered {sum(counts.values())}; {server.stderr[-1:]}")
         finally:
-            unmount(point) if os.path.ismount(point) else None
-            device.remove()
+            release(point, device)
 
 
 def fill(point, leave_bytes):
-    """Fill the filesystem, then give back `leave_bytes`."""
+    """Fill the filesystem, then give back `leave_bytes`.
+
+    Unbuffered writes: a buffered file keeps the bytes of a short write
+    that hit ENOSPC and raises ENOSPC again when it is closed."""
     filler = point / "filler"
-    block = b"\xa5" * (1 << 16)
-    with open(filler, "wb") as handle:
+    fd = os.open(filler, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        for size in (1 << 16, 4096):
+            block = b"\xa5" * size
+            try:
+                while os.write(fd, block) > 0:
+                    pass
+            except OSError as exc:
+                check(exc.errno == errno.ENOSPC, f"fill: {exc}")
         try:
-            while True:
-                handle.write(block)
-                handle.flush()
+            os.fsync(fd)
         except OSError:
             pass
-        try:
-            os.fsync(handle.fileno())
-        except OSError:
-            pass
+    finally:
+        os.close(fd)
     size = filler.stat().st_size
     os.truncate(filler, max(0, size - leave_bytes))
     os.sync()
+    stat = os.statvfs(point)
+    free = stat.f_bavail * stat.f_frsize
+    check(free <= leave_bytes + (1 << 20), f"fill: {free} bytes still free, wanted about {leave_bytes}")
     return filler
 
 
@@ -827,8 +857,7 @@ def enospc_wal(binary, scratch, fs):
                refusal_while_full=started.stderr[-2:] if not opened_full else [], server_errors=server.stderr[-2:])
         print(f"  {name}: {acked[0]} acked, then {detail!r}; probe {probe}; reopened while full: {opened_full}")
     finally:
-        unmount(point) if os.path.ismount(point) else None
-        device.remove()
+        release(point, device)
 
 
 def enospc_image(binary, scratch, fs):
@@ -888,8 +917,7 @@ def enospc_image(binary, scratch, fs):
             print(f"  {label}: CHECKPOINT {outcome} {detail if outcome != 'ok' else ''}; notice {server.stderr[-1:]}; "
                   f"commit after: {after[0]}")
     finally:
-        unmount(point) if os.path.ismount(point) else None
-        device.remove()
+        release(point, device)
 
 
 # ------------------------------------------------------------ power cuts ---
@@ -1027,8 +1055,7 @@ def replay_case(binary, scratch, fs, mode, random_points, max_points):
         privileged("dd", f"if={log_device.mapper}", f"of={log_copy}", "bs=4M", "conv=sparse", "status=none")
         privileged("chmod", "0644", log_copy)
     finally:
-        if os.path.ismount(point):
-            unmount(point)
+        release(point)
         if created:
             privileged("dmsetup", "remove", "--retry", lw, check_status=False)
         data.remove()
@@ -1193,9 +1220,7 @@ def flakey_power_cuts(binary, scratch, filesystems, trials):
                            acked_total=sum(work.snapshot().values()), backups=len(done_backups))
                     print(f"  {name}: cut after {sum(required.values())} acks; recovered {sum(counts.values())}")
                 finally:
-                    if os.path.ismount(point):
-                        unmount(point)
-                    device.remove()
+                    release(point, device)
 
 
 # ------------------------------------------------------------------ main ---
