@@ -201,6 +201,110 @@ fn crashFixture(action: []const u8, stem: []const u8, phase_name: []const u8) !v
     std.debug.print("CHECKPOINT_CRASH_RECOVERED {s} {d} assertions\n", .{@tagName(crash_phase), assertions});
 }
 
+var retire_crash_at: usize = 0;
+var retire_events: usize = 0;
+
+fn retireBoundary(event: persistence.RetireEvent) void {
+    retire_events += 1;
+    if (retire_events != retire_crash_at) return;
+    std.debug.print("CHECKPOINT_RETIRE_BOUNDARY {d} {s}\n", .{ retire_events, @tagName(event) });
+    // The supervising process kills this child without running cleanup.
+    while (true) std.atomic.spinLoopHint();
+}
+
+fn present(pathname: []const u8) !bool {
+    var file = disk.File.openExisting(pathname) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        // The open WAL of the selected generation.
+        error.DataDirectoryBusy => return true,
+        else => return err,
+    };
+    file.close();
+    return true;
+}
+
+/// Generation files left on disk: bit 0 image, 1 WAL, 2 any temporary.
+fn generationFiles(stem: []const u8, generation: u64) !u8 {
+    var buffer: [persistence.CheckpointLayout.path_capacity]u8 = undefined;
+    var bits: u8 = 0;
+    if (try present(try std.fmt.bufPrint(&buffer, "{s}.g{d}.image", .{ stem, generation }))) bits |= 1;
+    if (try present(try std.fmt.bufPrint(&buffer, "{s}.g{d}.wal", .{ stem, generation }))) bits |= 2;
+    for ([_][]const u8{ "image.pending", "wal.pending", "manifest.pending" }) |suffix| {
+        if (try present(try std.fmt.bufPrint(&buffer, "{s}.g{d}.{s}", .{ stem, generation, suffix }))) bits |= 4;
+    }
+    return bits;
+}
+
+fn leftover(stem: []const u8, generation: u64, suffix: []const u8) !void {
+    var buffer: [persistence.CheckpointLayout.path_capacity]u8 = undefined;
+    var file = try disk.File.createExclusive(try std.fmt.bufPrint(&buffer, "{s}.g{d}.{s}", .{ stem, generation, suffix }));
+    file.close();
+}
+
+/// Generations 1-4 (4 selected) plus temporaries a killed rotation leaves:
+/// retirement with keep 2 removes seven files after its scan.
+const retire_keep = 2;
+fn retireFixture(action: []const u8, stem: []const u8, argument: []const u8) !void {
+    if (std.mem.eql(u8, action, "retire_seed")) {
+        try crashFixture("seed", stem, "staged");
+        try bind(&staged, 1);
+        _ = try durable.initCheckpoint(stem, identity, &staged, &buffers[1]);
+        defer durable.close();
+        var sql_client: Store.Connection = .{ .store = &staged, .id = 2 };
+        for ([_][]const u8{ "INSERT INTO journal VALUES (2)", "INSERT INTO journal VALUES (3)", "INSERT INTO journal VALUES (4)" }) |statement| {
+            try sql_client.execute(statement, &result);
+            try durable.rotateCheckpoint(&buffers[1], null);
+        }
+        try check(durable.checkpoint_selection.?.generation == 4);
+        try leftover(stem, 2, "wal.pending");
+        try leftover(stem, 3, "manifest.pending");
+        try leftover(stem, 1, "image.pending");
+        return;
+    }
+    try bind(&staged, 1);
+    const opened = try durable.initCheckpoint(stem, identity, &staged, &buffers[1]);
+    defer durable.close();
+    var sql_client: Store.Connection = .{ .store = &staged, .id = 2 };
+    if (std.mem.eql(u8, action, "retire_fault")) {
+        retire_crash_at = try std.fmt.parseInt(usize, argument, 10);
+        _ = try durable.retireCheckpoints(retire_keep, &retireBoundary);
+        return error.CrashBoundaryNotReached;
+    }
+    if (!std.mem.eql(u8, action, "retire_verify")) return error.InvalidFixtureMode;
+    // Killed anywhere in retirement: the selection and its data are intact.
+    try check(durable.checkpoint_selection.?.generation == 4 and !opened.truncated_tail);
+    try sql_client.execute("SELECT id FROM journal ORDER BY id", &result);
+    try check(result.row_count == 4);
+    for (0..4) |i| try check(result.row(i)[0].integer == @as(i64, @intCast(i + 1)));
+    try assertCatalog(&sql_client);
+    // Keep 0 leaves every file, also a generation a killed run left half removed.
+    const untouched = try generationFiles(stem, 1);
+    const disabled = try durable.retireCheckpoints(0, null);
+    try check(disabled.removed == 0 and try generationFiles(stem, 1) == untouched);
+    const finished = try durable.retireCheckpoints(retire_keep, null);
+    try check(finished.failed == 0 and finished.kept == 2);
+    try check(try generationFiles(stem, 1) == 0 and try generationFiles(stem, 2) == 0);
+    try check(try generationFiles(stem, 3) == 3 and try generationFiles(stem, 4) == 3);
+    // A later rotation retires the generation that fell out of the window.
+    try sql_client.execute("INSERT INTO journal VALUES (5)", &result);
+    try durable.rotateCheckpoint(&buffers[1], null);
+    const next = try durable.retireCheckpoints(retire_keep, null);
+    try check(next.removed == 2 and try generationFiles(stem, 3) == 0);
+    try check(try generationFiles(stem, 4) == 3 and try generationFiles(stem, 5) == 3);
+    const sequence = durable.sequence;
+    durable.close();
+    try bind(&staged, 1);
+    const reopened = try durable.initCheckpoint(stem, identity, &staged, &buffers[1]);
+    try check(reopened.sequence == sequence and durable.checkpoint_selection.?.generation == 5);
+    sql_client = .{ .store = &staged, .id = 3 };
+    try sql_client.execute("SELECT id FROM journal ORDER BY id", &result);
+    try check(result.row_count == 5);
+    // Keep 1: only the selected generation stays.
+    const single = try durable.retireCheckpoints(1, null);
+    try check(single.kept == 1 and try generationFiles(stem, 4) == 0 and try generationFiles(stem, 5) == 3);
+    std.debug.print("CHECKPOINT_RETIRE_RECOVERED {s} {d} assertions\n", .{ argument, assertions });
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var args_buffer: [8192]u8 = undefined;
     var args = sig.process.Argv_Iterator.init(init.args.vector, &args_buffer);
@@ -217,6 +321,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const stem = stem_buffer[0..stem_argument.len];
         @memcpy(stem, stem_argument);
         const phase = (try args.next()) orelse return error.InvalidFixtureMode;
+        if (std.mem.startsWith(u8, action, "retire_")) return retireFixture(action, stem, phase);
         return crashFixture(action, stem, phase);
     }
     const pid: u32 = if (builtin.os.tag == .windows) Win.GetCurrentProcessId() else if (builtin.os.tag == .macos) @intCast(std.c.getpid()) else @intCast(std.os.linux.getpid());

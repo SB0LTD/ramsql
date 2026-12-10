@@ -67,6 +67,9 @@ pub const Options = struct {
     checkpoint_stem: ?[]const u8 = null,
     checkpoint_id: ?[16]u8 = null,
     checkpoint_every: u64 = 0,
+    /// Generations kept at or below the selected one (it included) when
+    /// superseded ones are retired; 0 keeps every file.
+    checkpoint_keep: usize = 2,
     /// Durable startup creates a missing `data` file only when set; otherwise
     /// a missing file is DataFileMissing before any listener opens.
     create_data: bool = false,
@@ -1697,6 +1700,8 @@ fn resetGlobals() void {
     globals_fresh = false;
 }
 var checkpoint_every: u64 = 0;
+var checkpoint_keep: usize = 2;
+pub const max_checkpoint_keep = @import("persistence.sig").max_keep;
 var last_checkpoint_attempt: u64 = 0;
 
 /// Group commit (PERF-03/04). Commits staged under the gate wait here,
@@ -1741,11 +1746,17 @@ var group_commit: GroupCommit = .{};
 /// the old WAL authoritative. An uncertain manifest switch closes writes.
 /// `--checkpoint-every N` rotates as soon as N records were appended, also
 /// while commits are staged for group commit: they are settled here.
+/// A privileged CHECKPOINT statement publishes a generation at once when
+/// anything was logged since the selected one.
 fn maybeCheckpoint() void {
-    if (checkpoint_every == 0 or store.storage_failed) return;
+    const requested = store.database.checkpoint_requested;
+    store.database.checkpoint_requested = false;
+    if ((checkpoint_every == 0 and !requested) or store.storage_failed) return;
     const base = persistence.checkpointBaseSequence() orelse return;
     const sequence = persistence.sequence;
-    if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
+    if (requested) {
+        if (sequence <= base and store.stagedCount() == 0) return;
+    } else if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
     // The WAL handle must not change under a flusher. A flush in flight
     // needs no gate, so it finishes; holding `mutex` keeps new ones out.
     while (true) {
@@ -1771,7 +1782,20 @@ fn maybeCheckpoint() void {
     persistence.rotateCheckpoint(recovery_buffer, null) catch |err| {
         const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";
         dataNotice(@errorName(err), line);
+        return;
     };
+    retireCheckpoints();
+}
+
+/// After a durable selection: remove superseded generations. A file that
+/// stays (still open elsewhere, e.g. by an online backup) is retried at
+/// the next rotation or startup; nothing here affects writes.
+fn retireCheckpoints() void {
+    const retired = persistence.retireCheckpoints(checkpoint_keep, null) catch |err| {
+        dataNotice(@errorName(err), " (checkpoint retirement deferred)\n");
+        return;
+    };
+    if (retired.failed != 0) dataNotice("FileRemoveFailed", " (some superseded checkpoint files stay until the next retirement)\n");
 }
 const cluster_capacity = 4;
 const cluster_entries_capacity = cluster_capacity + 1;
@@ -4164,8 +4188,10 @@ fn openData(options: Options) !void {
     if (options.checkpoint_stem) |stem| {
         _ = try persistence.initCheckpoint(stem, checkpointIdentity(options), store, recovery_buffer);
         checkpoint_every = options.checkpoint_every;
+        checkpoint_keep = options.checkpoint_keep;
         last_checkpoint_attempt = persistence.sequence;
         dataNotice(stem, " (checkpoint generation opened)\n");
+        retireCheckpoints();
         return;
     }
     var path_buffer: [4096]u8 = undefined;
@@ -4950,6 +4976,21 @@ pub fn bootstrapCheckpoint(options: Options) !void {
     _ = try persistence.initExisting(options.data, store, recovery_buffer);
     defer persistence.close();
     try persistence.bootstrapCheckpoint(options.checkpoint_stem.?, checkpointIdentity(options), recovery_buffer);
+}
+
+/// Online backup of a checkpoint database (persistence.copyCheckpoint): the
+/// server may keep running. Needs only the transaction buffer, never the
+/// table storage, so the host does not hold a second copy of the database.
+pub fn backupCheckpoint(options: Options, target: []const u8) !@import("persistence.sig").BackupPoint {
+    resetGlobals();
+    const stem = options.checkpoint_stem orelse return error.InvalidServerOptions;
+    if (options.checkpoint_id == null or options.checkpoint_every != 0 or options.memory or options.create_data or
+        options.database_cluster or options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
+    const plan = try storagePlan(options);
+    _ = try initializeMemory(options);
+    try recovery_region.reserve(&memory_ledger, plan.transaction_bytes);
+    defer recovery_region.close() catch @panic("lost backup workspace ownership");
+    return @import("persistence.sig").copyCheckpoint(stem, target, checkpointIdentity(options), recovery_region.memory.bytes[0..plan.transaction_bytes]);
 }
 
 pub fn backup(options: Options, target: []const u8) !void {

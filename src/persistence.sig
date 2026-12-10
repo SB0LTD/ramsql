@@ -181,6 +181,276 @@ fn nextGeneration(layout: CheckpointLayout, active: u64) !u64 {
     return error.CheckpointGenerationCapacity;
 }
 
+/// Empty generation numbers below the selection before a retirement scan
+/// stops: the window nextGeneration skips leftovers in.
+const retire_window: u64 = 64;
+/// Most generations `--checkpoint-keep` retains, the selected one included.
+pub const max_keep: usize = 64;
+
+pub const RetireEvent = enum { scanned, removed };
+pub const RetireObserver = *const fn (RetireEvent) void;
+pub const Retired = struct { removed: u32 = 0, failed: u32 = 0, kept: u32 = 0 };
+
+const GenerationFiles = struct { image: bool = false, wal: bool = false, temporary: bool = false };
+const Temporary = enum { image, wal, manifest };
+
+fn temporaryPath(layout: CheckpointLayout, out: []u8, generation: u64, kind: Temporary) ![]const u8 {
+    return switch (kind) {
+        .manifest => temporaryManifestPath(layout, generation, out),
+        .image, .wal => std.fmt.bufPrint(out, "{s}.g{d}.{s}.pending", .{ layout.stem, generation, @tagName(kind) }) catch error.PathTooLong,
+    };
+}
+
+fn probeGeneration(layout: CheckpointLayout, generation: u64) !GenerationFiles {
+    var path: [CheckpointLayout.path_capacity]u8 = undefined;
+    var files: GenerationFiles = .{};
+    files.image = try pathOccupied(try layout.generationPath(&path, generation, .image));
+    files.wal = try pathOccupied(try layout.generationPath(&path, generation, .wal));
+    for ([_]Temporary{ .image, .wal, .manifest }) |kind| {
+        if (try pathOccupied(try temporaryPath(layout, &path, generation, kind))) files.temporary = true;
+    }
+    return files;
+}
+
+/// One retired pathname. A file that cannot be removed now (on Windows, one
+/// another process holds open without FILE_SHARE_DELETE) stays for the next
+/// retirement.
+fn retireFile(path: []const u8, result: *Retired, observer: ?RetireObserver) bool {
+    const present = pathOccupied(path) catch {
+        result.failed += 1;
+        return false;
+    };
+    if (!present) return true;
+    disk.remove(path) catch {
+        result.failed += 1;
+        return false;
+    };
+    result.removed += 1;
+    if (observer) |watch| watch(.removed);
+    return true;
+}
+
+/// Remove superseded checkpoint generations of a selected one, keeping the
+/// `keep` newest complete generations (image and WAL) at or below it,
+/// the selection included. The caller holds the stem's writer lock and the
+/// selection is durable. Files above the selection are never touched; a
+/// later rotation skips them and retires them once they fall below it.
+/// Every step is crash-safe: generations are removed oldest first and one
+/// file at a time, the selected and kept ones never, so a killed process
+/// leaves only garbage the next retirement (at startup or rotation) finds
+/// by scanning down from the selection until `retire_window` empty numbers.
+/// `floor` (zero at startup) bounds later scans below what is known empty.
+pub fn retireGenerations(layout: CheckpointLayout, selected: u64, keep: usize, floor: *u64, observer: ?RetireObserver) !Retired {
+    if (keep == 0) return .{};
+    if (keep > max_keep or selected == 0) return error.InvalidCheckpointKeep;
+    var kept: [max_keep]u64 = undefined;
+    kept[0] = selected;
+    var kept_count: usize = 1;
+    var lowest = selected;
+    var number = selected;
+    var empty: u64 = 0;
+    while (number - 1 > floor.* and empty < retire_window) {
+        number -= 1;
+        const files = try probeGeneration(layout, number);
+        if (!files.image and !files.wal and !files.temporary) {
+            empty += 1;
+            continue;
+        }
+        empty = 0;
+        lowest = number;
+        if (files.image and files.wal and kept_count < keep) {
+            kept[kept_count] = number;
+            kept_count += 1;
+        }
+    }
+    if (observer) |watch| watch(.scanned);
+    var result: Retired = .{ .kept = @intCast(kept_count) };
+    var lowest_failed: u64 = std.math.maxInt(u64);
+    var path: [CheckpointLayout.path_capacity]u8 = undefined;
+    number = lowest;
+    while (number < selected) : (number += 1) {
+        var complete = true;
+        // Temporaries below the selection belong to finished or crashed
+        // operations, also those of a kept generation.
+        for ([_]Temporary{ .manifest, .wal, .image }) |kind| {
+            if (!retireFile(try temporaryPath(layout, &path, number, kind), &result, observer)) complete = false;
+        }
+        if (std.mem.indexOfScalar(u64, kept[0..kept_count], number) == null) {
+            if (!retireFile(try layout.generationPath(&path, number, .wal), &result, observer)) complete = false;
+            if (!retireFile(try layout.generationPath(&path, number, .image), &result, observer)) complete = false;
+        }
+        if (!complete) lowest_failed = @min(lowest_failed, number);
+    }
+    // Below the oldest kept generation and any file that stayed, every
+    // number is now empty.
+    floor.* = @min(lowest_failed, kept[kept_count - 1]) - 1;
+    return result;
+}
+
+/// Where an online backup stopped: the generation copied and the last WAL
+/// sequence in the copy. Reopening the copy yields exactly that state.
+pub const BackupPoint = struct { generation: u64, sequence: u64, image_bytes: u64, wal_bytes: u64 };
+
+fn readSelection(layout: CheckpointLayout, identity: manifest.DatabaseIdentity) !manifest.Selection {
+    var path: [CheckpointLayout.path_capacity]u8 = undefined;
+    var file = try disk.File.openReadShared(try layout.stablePath(&path, .manifest));
+    defer file.close();
+    const selection = try manifest.Selection.read(&file, identity);
+    if (selection.anchor_offset != 0 or selection.anchor_kind != checkpoint_anchor_kind or
+        selection.anchor_length != manifest.record_size) return error.InvalidCheckpointAnchor;
+    return selection;
+}
+
+fn copyBytes(source: *disk.File, destination: *disk.File, length: u64, scratch: []u8) !void {
+    var offset: u64 = 0;
+    while (offset < length) {
+        const count: usize = @intCast(@min(length - offset, scratch.len));
+        const read = try source.readAt(offset, scratch[0..count]);
+        if (read == 0 or read > count) return error.BackupUnexpectedEnd;
+        try destination.appendAll(scratch[0..read]);
+        offset += read;
+    }
+}
+
+const BackupWal = struct {
+    anchor: [manifest.record_size]u8,
+
+    fn verify(self: *BackupWal, _: log.Frame, payload: []const u8) !void {
+        if (!std.mem.eql(u8, payload, &self.anchor)) return error.CheckpointAnchorMismatch;
+    }
+
+    fn apply(_: *BackupWal, _: log.Frame, _: []const u8) !void {}
+};
+
+/// Publish a NEW file copied from an open source, then verify it.
+fn copyPublished(source: *disk.File, length: u64, target: []const u8, scratch: []u8, comptime check: anytype, context: anytype) !void {
+    var pending_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
+    const pending = std.fmt.bufPrint(&pending_buffer, "{s}.pending", .{target}) catch return error.PathTooLong;
+    var copy = try disk.File.createExclusive(pending);
+    // This exact file was exclusively created by this call.
+    defer disk.remove(pending) catch {};
+    defer copy.close();
+    try copyBytes(source, &copy, length, scratch);
+    try copy.sync();
+    try check(context, &copy, scratch);
+    copy.close();
+    try disk.publishNew(pending, target);
+}
+
+const ImageCheck = struct {
+    seal: snapshot.Seal,
+    fn run(self: *const ImageCheck, copy: *disk.File, scratch: []u8) !void {
+        try snapshot.verify(copy, scratch, self.seal);
+    }
+};
+
+const WalCheck = struct {
+    selection: manifest.Selection,
+    recovery: log.Recovery = .{},
+    fn run(self: *WalCheck, copy: *disk.File, scratch: []u8) !void {
+        var state: BackupWal = .{ .anchor = try self.selection.encode() };
+        const anchor: log.Frame = .{
+            .offset = self.selection.anchor_offset, .sequence = try self.selection.anchorSequence(),
+            .kind = self.selection.anchor_kind, .payload_len = self.selection.anchor_length,
+        };
+        // The source may be appending its last record while it is read: a
+        // physically incomplete or checksum-damaged final frame is cut from
+        // the copy. A damaged frame followed by a valid one fails closed.
+        self.recovery = try log.recoverAfterFramePolicy(copy, scratch, anchor, &state, BackupWal.verify, BackupWal.apply, null, @as(u32, 1) << change_kind, .discard_corrupt_tail);
+    }
+};
+
+fn copyGeneration(source: CheckpointLayout, target: CheckpointLayout, selection: manifest.Selection, identity: manifest.DatabaseIdentity, scratch: []u8) !BackupPoint {
+    var path: [CheckpointLayout.path_capacity]u8 = undefined;
+    var target_image: [CheckpointLayout.path_capacity]u8 = undefined;
+    var target_wal: [CheckpointLayout.path_capacity]u8 = undefined;
+    // Open both files first: a later retirement cannot take them away
+    // (POSIX keeps the open inode; on Windows the shared-delete handle keeps
+    // a deleted file readable until it is closed).
+    var image = try disk.File.openReadShared(try source.generationPath(&path, selection.generation, .image));
+    defer image.close();
+    var wal = try disk.File.openReadShared(try source.generationPath(&path, selection.generation, .wal));
+    defer wal.close();
+    // The WAL only grows; everything before this length was appended
+    // before the copy began and never changes.
+    const wal_length = try wal.length();
+    const image_length = try image.length();
+    if (image_length != snapshot.overhead + selection.image_bytes) return error.TruncatedSnapshot;
+
+    const image_path = try target.generationPath(&target_image, selection.generation, .image);
+    var image_check: ImageCheck = .{ .seal = .{
+        .identity = .{
+            .database_id = identity.database, .generation = selection.generation,
+            .wal_sequence = selection.base_sequence, .sql_csn = selection.sql_csn,
+        },
+        .payload_bytes = selection.image_bytes, .digest = selection.image_digest,
+    } };
+    try copyPublished(&image, image_length, image_path, scratch, ImageCheck.run, &image_check);
+    errdefer disk.remove(image_path) catch {};
+    const wal_path = try target.generationPath(&target_wal, selection.generation, .wal);
+    var wal_check: WalCheck = .{ .selection = selection };
+    try copyPublished(&wal, wal_length, wal_path, scratch, WalCheck.run, &wal_check);
+    return .{
+        .generation = selection.generation, .sequence = wal_check.recovery.sequence,
+        .image_bytes = image_length, .wal_bytes = wal_check.recovery.valid_bytes,
+    };
+}
+
+/// Online backup of a checkpoint database, running or not: copies the
+/// manifest-selected image (verified against its seal) and the complete
+/// WAL records present when the copy starts into a NEW stem with its own
+/// lock and manifest, published last. Never takes the source's writer lock
+/// or changes a source file. A retirement or rotation racing the copy
+/// moves the selection; the copy then restarts on the new generation.
+/// A record appended but not yet flushed by the source may be included:
+/// crash recovery of the source replays every intact record it finds the
+/// same way. Each target pathname is created exclusively; on failure only
+/// files this call created are removed.
+pub fn copyCheckpoint(source_stem: []const u8, target_stem: []const u8, identity: manifest.DatabaseIdentity, scratch: []u8) !BackupPoint {
+    if (scratch.len < manifest.record_size) return error.InvalidWorkspace;
+    const source = try CheckpointLayout.init(source_stem);
+    const target = try CheckpointLayout.init(target_stem);
+    if (std.mem.eql(u8, source_stem, target_stem)) return error.InvalidPath;
+    var lock_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
+    var manifest_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
+    var pending_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
+    const lock_path = try target.stablePath(&lock_buffer, .lock);
+    const target_manifest = try target.stablePath(&manifest_buffer, .manifest);
+    if (try pathOccupied(lock_path) or try pathOccupied(target_manifest)) return error.BackupTargetExists;
+
+    var selection: manifest.Selection = undefined;
+    var point: BackupPoint = undefined;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        selection = try readSelection(source, identity);
+        point = copyGeneration(source, target, selection, identity, scratch) catch |err| {
+            if (attempt >= 8) return err;
+            const now = readSelection(source, identity) catch return err;
+            if (now.generation == selection.generation) return err;
+            continue;
+        };
+        break;
+    }
+    var image_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
+    var wal_buffer: [CheckpointLayout.path_capacity]u8 = undefined;
+    const image_path = try target.generationPath(&image_buffer, point.generation, .image);
+    const wal_path = try target.generationPath(&wal_buffer, point.generation, .wal);
+    errdefer disk.remove(image_path) catch {};
+    errdefer disk.remove(wal_path) catch {};
+    var lock = try disk.File.createExclusive(lock_path);
+    errdefer disk.remove(lock_path) catch {};
+    defer lock.close();
+    try lock.sync();
+    const pending = try temporaryManifestPath(target, point.generation, &pending_buffer);
+    var file = try disk.File.createExclusive(pending);
+    defer disk.remove(pending) catch {};
+    defer file.close();
+    try selection.write(&file);
+    file.close();
+    try disk.publishNew(pending, target_manifest);
+    return point;
+}
+
 const ImagePayload = struct {
     file: *disk.File,
     bytes: u64,
@@ -221,6 +491,9 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
         seen_identity: bool = false,
         checkpoint_layout: ?CheckpointLayout = null,
         checkpoint_selection: ?manifest.Selection = null,
+        /// Generation numbers at or below this are known to hold no file
+        /// (retireGenerations); zero after every open.
+        retire_floor: u64 = 0,
         /// Group commit (PERF-03/04): the last appended sequence, readable
         /// by a flusher outside the writer gate, and the last sequence known
         /// to be on stable storage. `flush_failed` is sticky: after one failed
@@ -485,6 +758,16 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             if (observer) |watch| watch(.after_handoff);
         }
 
+        /// Retire superseded generations of the selected one under this
+        /// writer lock (retireGenerations). Never while the selection may
+        /// be uncertain: a poisoned writer keeps every file.
+        pub fn retireCheckpoints(self: *Self, keep: usize, observer: ?RetireObserver) !Retired {
+            const layout = self.checkpoint_layout orelse return error.InvalidCheckpointStore;
+            const selected = self.checkpoint_selection orelse return error.InvalidCheckpointStore;
+            if (!self.active or self.file.poisoned) return error.StorageUnavailable;
+            return retireGenerations(layout, selected.generation, keep, &self.retire_floor, observer);
+        }
+
         pub fn checkpointBaseSequence(self: *const Self) ?u64 {
             const selected = self.checkpoint_selection orelse return null;
             return selected.anchorSequence() catch unreachable;
@@ -696,6 +979,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             self.writer_lock.close();
             self.checkpoint_layout = null;
             self.checkpoint_selection = null;
+            self.retire_floor = 0;
             self.store = null;
             self.active = false;
         }

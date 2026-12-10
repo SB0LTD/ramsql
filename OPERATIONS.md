@@ -414,8 +414,10 @@ including the final frame; the WAL remains unchanged. A final frame may have
 been acknowledged before later corruption, so its position does not authorize
 discarding it. Unproven zero-filled tails also fail closed. ZPM's separate
 corrupt-tail salvage policy is not selected by the server.
-There is no online backup, pg_dump/pg_basebackup equivalence, replication or
-point-in-time recovery facility.
+A running server can be backed up only in checkpoint mode (see
+[online backup](#online-backup-and-checkpoint) below). There is no
+pg_dump/pg_basebackup equivalence, replication or point-in-time recovery
+facility.
 
 ### Live checkpoint generations
 
@@ -453,13 +455,70 @@ image, WAL anchor and selector are synchronized before the switch. An
 uncertain selector write disables further durable writes until restart.
 Startup requires a valid manifest and matching artifacts.
 
-Keep the manifest, lock, and selected pair on the same local filesystem. Old
-generations and files left by an interrupted checkpoint are retained. Checkpoint
-mode searches up to 64 subsequent generation slots for unused filenames. To
-reclaim space, stop the server, back up the manifest and its selected pair,
-and confirm that the selected generation restores before removing retired
-files. Do not delete the stable lock file. If the initial bootstrap was
-interrupted before publication, use a fresh stem and preserve the source WAL.
+Keep the manifest, lock, and selected pair on the same local filesystem.
+Checkpoint mode searches up to 64 subsequent generation slots for unused
+filenames.
+
+Superseded generations are retired automatically. After every durable
+selection (a rotation, `CHECKPOINT`) and at startup, the server removes the
+image and WAL of generations below the selected one, keeping
+`--checkpoint-keep N` complete generations including the selected one
+(default 2: the selected pair and the one before it, a fallback you can select
+by hand; 1 keeps only the selected pair; 0 keeps every file, the behaviour
+before 0.5.0; at most 64). Temporaries (`*.pending`) that an interrupted
+checkpoint left below the selection are removed too. Files above the selection
+are never touched; a later rotation skips them and retires them once they fall
+below it. Retirement removes the oldest generation first, one file at a time,
+and never the selected or kept ones, so a process killed at any point leaves
+only files the next retirement removes (CI kills the fixture after the scan and
+after every removed file). It scans down from the selection until 64 numbers
+in a row hold no file; files below such a gap (only possible after manual
+deletion) are left alone. A file another process still holds open (an online
+backup reading it on Windows) may stay until the next retirement; that never
+affects writes. Retirement runs under the write gate after the rotation and
+costs one existence check per generation number scanned plus the removals. Do
+not delete the stable lock file. If the initial bootstrap was interrupted
+before publication, use a fresh stem and preserve the source WAL.
+
+### Online backup and CHECKPOINT
+
+`CHECKPOINT` (superuser or `pg_checkpoint`, as in PostgreSQL) publishes a
+generation at once when anything was logged since the selected one, with or
+without `--checkpoint-every`, and then retires superseded generations. It
+holds the write gate like any rotation.
+
+An online backup copies a checkpoint database while the server keeps serving:
+
+```sh
+./ramsql --checkpoint-stem /srv/ramsql/checkpoint --checkpoint-id "$RAMSQL_CHECKPOINT_ID" \
+  --backup-to /backup/ramsql/2026-12-10
+# RAMSQL online backup complete (generation 42, sequence 81733)
+./ramsql --checkpoint-stem /backup/ramsql/2026-12-10 --checkpoint-id "$RAMSQL_CHECKPOINT_ID" ...
+```
+
+It reads the manifest, copies the selected `STEM.gN.image` (verified against
+the manifest's digest) and every complete record of `STEM.gN.wal` present when
+the copy starts into `NEW_STEM.gN.image` and `NEW_STEM.gN.wal`, creates
+`NEW_STEM.lock`, and publishes `NEW_STEM.manifest` last. Each target file is
+created exclusively and synced; an existing target is refused
+(`BackupTargetExists`) and a failed backup removes only the files it created,
+so a target without a manifest is incomplete. The backup never takes the
+writer lock, never writes a source file and does not load the database: it
+needs only the `--transaction-bytes` buffer (pass the same capacity options as
+the server). Its source handles let the server replace the manifest and remove
+retired files meanwhile; a rotation or retirement that moves the selection
+during the copy restarts it on the new generation (up to eight times).
+
+Starting the server on the new stem with the same checkpoint id reopens
+exactly the state at the reported sequence: the image plus the copied WAL
+records, a prefix of the commit order. That prefix contains every commit
+acknowledged before the backup started and may contain one whose
+acknowledgement was still waiting for its flush, which the source's own crash
+recovery would replay the same way. A backup is an independent copy of the
+database with the same identity: never serve the source and a restored copy
+from the same stem, and keep backups on separate storage. To shorten a
+restore's WAL replay, run `CHECKPOINT` first. The ordinary-WAL `--data ...
+--backup-to` backup remains offline.
 
 Base images require no active transaction and a supported committed layout.
 Supported formats preserve base tables, named schemas, standalone/owned sequences,
@@ -476,6 +535,13 @@ multi-database routing and secondary wire protocols to be disabled. CI kills
 processes around publication boundaries and checks acknowledged writes after
 restart; the routine fixture also verifies live rotation, replacement WAL,
 owned routines, delegated privileges and restored procedure/trigger/rule effects.
+
+`tools/test_upgrade.py` opens files written by the published 0.4.9 binary
+(`tests/fixtures/upgrade-0.4.9`: an ordinary WAL, its offline backup and a
+checkpoint stem with three 0.4.9 images and a WAL suffix) and requires the same
+answers, then writes, publishes a generation in the current image format,
+retires the 0.4.9 generations and reopens; `--download` regenerates the
+fixture with the published 0.4.9 archive for the host platform first.
 
 Current commits use typed kind-3 records inside version-1 framing. Frozen legacy
 kind-1/2 SQL logs have restricted recovery support; old binaries cannot read

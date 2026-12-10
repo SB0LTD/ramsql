@@ -17,6 +17,8 @@ from postgres_profile import options as postgres_profile_options
 
 PHASES = ("staged", "before_selection", "after_selection", "after_handoff")
 IDENTITY = "00112233445566778899aabbccddeeff"
+# Superseded generations stay (retirement is tested in test_checkpoint_backup.py).
+KEEP_ALL = ("--checkpoint-keep", "0")
 
 
 class CheckpointServer(DurableServer):
@@ -54,12 +56,12 @@ def server_crashes(binary, root):
     assert selector(stem) == 1 and original.read_bytes() == original_bytes
     again = subprocess.run(bootstrap, capture_output=True, text=True, timeout=40)
     assert again.returncode != 0 and "CheckpointAlreadyExists" in again.stderr, again.stderr
-    with CheckpointServer(binary, stem, storage_options=("--workers", "1")) as server:
+    with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL)) as server:
         execute(server, "INSERT INTO journal VALUES (2)")
         assert selector(stem) == 1
     before = stem.with_suffix(".g1.wal")
     before_cut = before.read_bytes()
-    with CheckpointServer(binary, stem, storage_options=("--workers", "1", "--checkpoint-every", "1")) as server:
+    with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL, "--checkpoint-every", "1")) as server:
         execute(server, "SELECT id FROM journal ORDER BY id", [["1"], ["2"]])
         busy = subprocess.run(CheckpointServer(binary, stem).command(), capture_output=True, text=True, timeout=40)
         assert busy.returncode != 0 and "DataDirectoryBusy" in busy.stderr and "RAMSQL postgres" not in busy.stdout
@@ -70,13 +72,13 @@ def server_crashes(binary, root):
         execute(server, "INSERT INTO journal VALUES (4)")
         assert selector(stem) == 3
     assert before.read_bytes() == old_wal
-    with CheckpointServer(binary, stem, storage_options=("--workers", "1")) as server:
+    with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL)) as server:
         execute(server, "SELECT id FROM journal ORDER BY id", [["1"], ["2"], ["3"], ["4"]])
         execute(server, "INSERT INTO journal VALUES (5)")
-    with CheckpointServer(binary, stem, storage_options=("--workers", "1")) as server:
+    with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL)) as server:
         execute(server, "SELECT id FROM journal ORDER BY id", [["1"], ["2"], ["3"], ["4"], ["5"]])
 
-    with CheckpointServer(binary, stem, storage_options=("--workers", "1", "--checkpoint-every", "1")) as server:
+    with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL, "--checkpoint-every", "1")) as server:
         # Tables that reference each other: the image adds the foreign key
         # that closes the cycle after both tables, so the commit publishes.
         execute(server, "BEGIN; CREATE TABLE cycle_a (id INT PRIMARY KEY, b INT); "
@@ -88,7 +90,7 @@ def server_crashes(binary, root):
         assert selector(stem) == 5
         execute(server, "INSERT INTO journal VALUES (6)")
         assert selector(stem) == 6
-    with CheckpointServer(binary, stem, storage_options=("--workers", "1")) as server:
+    with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL)) as server:
         execute(server, "SELECT id FROM journal ORDER BY id", [[str(i)] for i in range(1, 7)])
         execute(server, "SELECT a.id, a.b, b.a FROM cycle_a a JOIN cycle_b b ON b.id = a.b", [["1", "10", "1"]])
         execute(server, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'cycle'",

@@ -15,6 +15,17 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 [compatibility/release-gates.json](compatibility/release-gates.json) before it is
 published as a full release. Landed so far:
 
+- Checkpoint mode backs up a running server: `ramsql --checkpoint-stem STEM
+  --checkpoint-id ID --backup-to NEW_STEM` copies the selected image (digest
+  verified) and the complete WAL records into a new stem without the writer
+  lock; the copy reopens exactly at the reported sequence. `CHECKPOINT`
+  publishes a generation at once. Superseded generations are retired after
+  every selection and at startup, keeping `--checkpoint-keep N` (default 2;
+  0 keeps every file as before), crash-safe at every removal. Full catalog
+  images (RSBASE11) also hold foreign-key cycles (keys added after the tables)
+  and composite types over a table's row type. Files written by the published
+  0.4.9 binary are tested to open (`tools/test_upgrade.py`). See
+  [OPERATIONS.md](OPERATIONS.md#online-backup-and-checkpoint).
 - PostgreSQL-scale schemas: the default build holds 4,096 tables (up to
   65,536 with `-Dtables`) of up to 1,600 columns, PostgreSQL's limit (were 8
   tables of 8 columns from source and 32 of 9 in hosted archives). Table

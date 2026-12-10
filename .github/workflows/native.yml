@@ -361,6 +361,15 @@ jobs:
           $arguments = @('--fixture', "sig-out/bin/contract-checkpoint-startup$suffix", '--concurrent')
           python tools/test_checkpoint_runtime.py @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Back up running checkpoint databases, retire superseded generations and kill retirement at every file
+        if: matrix.lane == 'durability'
+        run: |
+          $suffix = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
+          python tools/test_checkpoint_backup.py --fixture "sig-out/bin/contract-checkpoint-startup$suffix"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Open WAL, backup and checkpoint files written by the published 0.4.9 binary
+        if: matrix.lane == 'durability'
+        run: python tools/test_upgrade.py
       - name: Test durable PostgreSQL database routing, isolation and restart
         if: matrix.lane == 'durability'
         run: python tools/test_database_cluster.py

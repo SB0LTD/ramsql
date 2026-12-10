@@ -635,6 +635,11 @@ width (1, 2, 4 or 8 bytes, as offsets from the column minimum) and larger TEXT
 columns as dictionary codes, all inside the same 8 bytes per row and column, so
 the narrow scan form adds no bytes (ZPM docs/SQL_NARROW_SCAN.md). Recovery and backup replay
 need enough capacity for historical peaks, not only the final row count. The
-WAL grows until a checkpoint generation replaces it.
+WAL grows until a checkpoint generation replaces it. In checkpoint mode the
+stem holds `--checkpoint-keep` generations (default 2) of one image plus one
+WAL each; a superseded generation is removed after the next durable selection
+(OPERATIONS.md). An online backup (`--checkpoint-stem ... --backup-to`) needs
+disk for one image and one WAL and memory for only the `--transaction-bytes`
+buffer, not a second copy of the database.
 
 For the production scaling plan, see [ROADMAP.md](ROADMAP.md).
