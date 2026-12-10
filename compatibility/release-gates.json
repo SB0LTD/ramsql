@@ -83,11 +83,13 @@
     },
     {
       "id": "operations",
-      "status": "partial",
-      "evidence": "https://github.com/SB0LTD/ramsql/actions/runs/44655295188",
+      "status": "passed",
+      "evidence": "https://github.com/SB0LTD/ramsql/actions/runs/48595694672",
       "requirement": "Service lifecycle, deployment monitoring, general migrations and native SB0 hosted-feature parity.",
-      "qualified": "Six hosted packages, native SB0X and SB0K boot qualification, PostgreSQL cancellation and documented checkpoint recovery. Structured monitoring events and periodic statistics, graceful service lifecycle, multi-address IPv4/IPv6 listeners with authentication timeouts. Native SB0 hosted-feature parity remains open.",
-      "latest_full_matrix_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/48525679496"
+      "qualified": "Six hosted packages, native SB0X and SB0K boot qualification, PostgreSQL cancellation and documented checkpoint recovery. Structured monitoring events and periodic statistics, graceful service lifecycle, multi-address IPv4/IPv6 listeners with authentication timeouts. Native SB0 hosted-feature parity: the full server ships as the SB0X app and passes tools/test_sb0_server.py on Galaxy (TCP, SCRAM, TLS, cancel, WAL, CHECKPOINT, backup; 6 boots, 10 assertions) with the SB0 compiler from Sig 0.6.11; that run is local evidence in compatibility/evidence/sb0x-server-runtime.json, and release CI requires the built image to match it.",
+      "latest_full_matrix_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/48525679496",
+      "previous_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/44655295188",
+      "sb0x_runtime_evidence": "compatibility/evidence/sb0x-server-runtime.json"
     },
     {
       "id": "storage_power_failure",
