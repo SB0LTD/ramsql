@@ -38,6 +38,7 @@ const database_registry = @import("database_registry");
 const database_catalog = @import("database_catalog.sig");
 const disk = @import("db_file");
 const postgres_tls = @import("postgres_tls.sig");
+const monitor = @import("monitor.sig");
 
 pub const Protocol = enum { postgres, mysql, mssql };
 pub const table_capacity = profile.tables;
@@ -523,7 +524,291 @@ fn activitySignal(_: *anyopaque, pid: i32, request: Raw.ActivitySignal) bool {
 }
 
 fn activityRegistry() Raw.ActivityRegistry {
-    return .{ .ptr = @ptrCast(&clients), .sessions = &activitySessions, .signal = &activitySignal };
+    return .{ .ptr = @ptrCast(&clients), .sessions = &activitySessions, .signal = &activitySignal,
+        .server_stats = &serverStatsHook, .memory = &memoryRegionsHook };
+}
+
+// ---- Operations monitoring (0.5.0 operations gate; monitor.sig) ------------
+// Structured events and the counters of ramsql_stat_server,
+// ramsql_stat_memory and --stats-interval. The engine calls the two
+// registry hooks while it executes a statement (under the store lock);
+// monitorTick takes the lock itself.
+
+fn monitorSink(bytes: []const u8) void {
+    sig.io.File.stderr().writeStreamingAll(.{}, bytes) catch {};
+}
+
+fn monitorUnixUs() ?i64 {
+    if (!wall_clock.available) return null;
+    return wall_clock.nowUs() catch null;
+}
+
+/// server.run: events on, counters from zero.
+fn monitorStart() void {
+    monitor.monotonic_ns = &monotonicClock;
+    monitor.unix_us = &monitorUnixUs;
+    monitor.sink = &monitorSink;
+    monitor.enabled = true;
+    monitor.reset();
+    monitor_serving = false;
+    admission_logged_at = std.math.minInt(i64);
+    admission_suppressed = 0;
+}
+
+/// Plan figures ramsql_stat_memory reports (set by run).
+const MonitorPlan = struct {
+    workspace_bytes: usize = 0,
+    result_bytes: usize = 0,
+    response_bytes: usize = 0,
+    cursor_cells: usize = 0,
+    transaction_bytes: usize = 0,
+};
+var monitor_plan: MonitorPlan = .{};
+
+/// An open database: the standalone store, or a ready cluster database.
+const OpenStore = struct { store: *const Store, oid: u32, name: []const u8 };
+
+fn openStores(out: *[cluster_entries_capacity]OpenStore) []OpenStore {
+    if (!cluster_options.database_cluster) {
+        out[0] = .{ .store = store, .oid = store.database_oid, .name = primary_database };
+        return out[0..1];
+    }
+    var count: usize = 0;
+    for (0..cluster_entries_capacity) |index| {
+        const current = cluster_registry.readyStoreAt(index) orelse continue;
+        const metadata = cluster_registry.metadataAt(index) orelse continue;
+        out[count] = .{ .store = current, .oid = metadata.oid, .name = metadata.name };
+        count += 1;
+    }
+    return out[0..count];
+}
+
+fn bytesOf(value: anytype) i64 {
+    return @intCast(@min(value, std.math.maxInt(i64)));
+}
+
+fn serverStatsHook(_: *anyopaque, out: *Raw.ServerStats) void {
+    fillServerStats(out);
+}
+
+fn fillServerStats(out: *Raw.ServerStats) void {
+    const counters = &monitor.counters;
+    var connections: i64 = 0;
+    for (clients) |*client| {
+        if (client.state.load(.acquire) == 2) connections += 1;
+    }
+    var statements = monitor.read(&counters.detached_statements);
+    var commits: i64 = 0;
+    var rollbacks: i64 = 0;
+    var opened: [cluster_entries_capacity]OpenStore = undefined;
+    for (openStores(&opened)) |entry| {
+        const stats = entry.store.database.database_stats;
+        statements +|= stats.statements;
+        commits +|= stats.xact_commit;
+        rollbacks +|= stats.xact_rollback;
+    }
+    const fsyncs = monitor.read(&counters.wal_fsyncs);
+    const last_checkpoint = monitor.read(&counters.checkpoint_last_ns);
+    out.* = .{
+        .start_us = if (monitor.start_unix_us) |us| sql.temporal.fromUnixUs(us) else null,
+        .uptime_us = @divFloor(@max(monotonicClock() - monitor.start_monotonic_ns, 0), 1000),
+        .connections = connections,
+        .max_connections = bytesOf(clients.len),
+        .connections_total = monitor.read(&counters.connections_total),
+        .admission_rejections = monitor.read(&counters.admission_rejections),
+        .auth_failures = monitor.read(&counters.auth_failures),
+        .statements = statements,
+        .xact_commit = commits,
+        .xact_rollback = rollbacks,
+        .wal_bytes = monitor.read(&counters.wal_bytes),
+        .wal_fsyncs = fsyncs,
+        .wal_fsync_avg_us = if (fsyncs != 0) @divFloor(monitor.read(&counters.wal_fsync_ns), fsyncs * 1000) else 0,
+        .wal_fsync_max_us = @divFloor(monitor.read(&counters.wal_fsync_max_ns), 1000),
+        .checkpoints = monitor.read(&counters.checkpoints),
+        .checkpoints_abandoned = monitor.read(&counters.checkpoints_abandoned),
+        .checkpoint_last_duration_us = if (last_checkpoint != 0) @divFloor(last_checkpoint, 1000) else null,
+        .checkpoint_last_stall_us = if (last_checkpoint != 0) @divFloor(monitor.read(&counters.checkpoint_last_stall_ns), 1000) else null,
+        .memory_refusals = memoryRefusals(),
+    };
+}
+
+/// Allocations refused since startup (53200 and region exhaustion): the
+/// memory ledger's, and every database's table banks.
+fn memoryRefusals() i64 {
+    var total: u64 = memory_ledger.stats().refused;
+    if (comptime table_banks) {
+        var opened: [cluster_entries_capacity]OpenStore = undefined;
+        for (openStores(&opened)) |entry| total +|= entry.store.database.bankUsage().refused;
+    }
+    return bytesOf(total);
+}
+
+fn memoryRow(visit: Raw.MemoryVisit, region: Raw.MemoryRegion) Raw.SqlError!void {
+    try visit.each(visit.context, &region);
+}
+
+/// ramsql_stat_memory: the ledger (budget and granted), the per-client
+/// result and response regions, the query workspace, and per database its
+/// table banks, schema region, value heap, cursor pool and WAL buffer.
+fn memoryRegionsHook(_: *anyopaque, visit: Raw.MemoryVisit) Raw.SqlError!void {
+    const ledger = memory_ledger.stats();
+    try memoryRow(visit, .{ .region = "ledger", .used_bytes = bytesOf(ledger.used), .capacity_bytes = bytesOf(ledger.limit) });
+    var results: usize = 0;
+    var responses: usize = 0;
+    for (clients) |*client| {
+        if (client.state.load(.acquire) == 0) continue;
+        results += client.result_region.memory.bytes.len;
+        responses += client.output_region.memory.bytes.len;
+    }
+    try memoryRow(visit, .{ .region = "client_results", .used_bytes = bytesOf(results), .capacity_bytes = bytesOf(monitor_plan.result_bytes *| clients.len) });
+    try memoryRow(visit, .{ .region = "client_responses", .used_bytes = bytesOf(responses), .capacity_bytes = bytesOf(monitor_plan.response_bytes *| clients.len) });
+    try memoryRow(visit, .{ .region = "query_workspace", .capacity_bytes = bytesOf(monitor_plan.workspace_bytes) });
+    var opened: [cluster_entries_capacity]OpenStore = undefined;
+    for (openStores(&opened)) |entry| {
+        const database = &entry.store.database;
+        if (comptime table_banks) {
+            const bank = database.bankUsage();
+            try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "table_banks", .used_bytes = bytesOf(bank.used_words *| 8), .capacity_bytes = bytesOf(bank.arena_words *| 8) });
+            const schema = database.schemaUsage();
+            try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "schema", .used_bytes = bytesOf(schema.used_words *| 8), .capacity_bytes = bytesOf(schema.arena_words *| 8) });
+        }
+        const heap = database.valueHeapStats();
+        if (heap.capacity != 0) try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "value_heap", .used_bytes = bytesOf(heap.used_bytes), .capacity_bytes = bytesOf(heap.capacity) });
+        const cursor_used = Raw.cursorBytes(database.cursors.used_cells) catch 0;
+        const cursor_capacity = Raw.cursorBytes(monitor_plan.cursor_cells) catch 0;
+        try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "cursor_pool", .used_bytes = bytesOf(cursor_used), .capacity_bytes = bytesOf(cursor_capacity) });
+        if (entry.store.encode_buffer.len != 0) try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "wal_buffer", .capacity_bytes = bytesOf(entry.store.encode_buffer.len) });
+    }
+}
+
+/// Periodic monitoring of the serving loops (one thread per mode calls
+/// it): a summary when allocations were refused, and --stats-interval.
+fn monitorTick(now: i64) void {
+    const due = monitor.due(now);
+    if (!due.refusals and !due.stats) return;
+    var stats: Raw.ServerStats = .{};
+    lockStore();
+    fillServerStats(&stats);
+    unlockStore();
+    if (due.refusals) monitor.summarizeRefusals(@intCast(stats.memory_refusals));
+    if (!due.stats) return;
+    const ledger = memory_ledger.stats();
+    monitor.event(.info, "stats", .{
+        .uptime_s = @divFloor(stats.uptime_us, 1000000), .connections = stats.connections, .max_connections = stats.max_connections,
+        .connections_total = stats.connections_total, .admission_rejections = stats.admission_rejections, .auth_failures = stats.auth_failures,
+        .statements = stats.statements, .xact_commit = stats.xact_commit, .xact_rollback = stats.xact_rollback,
+        .wal_bytes = stats.wal_bytes, .wal_fsyncs = stats.wal_fsyncs, .wal_fsync_avg_us = stats.wal_fsync_avg_us, .wal_fsync_max_us = stats.wal_fsync_max_us,
+        .checkpoints = stats.checkpoints, .checkpoints_abandoned = stats.checkpoints_abandoned,
+        .checkpoint_last_duration_us = stats.checkpoint_last_duration_us, .checkpoint_last_stall_us = stats.checkpoint_last_stall_us,
+        .memory_refusals = stats.memory_refusals, .memory_used_bytes = ledger.used, .memory_budget_bytes = ledger.limit,
+    });
+}
+
+/// Connection admission refusals (53300 / 53200 at startup, or a closed
+/// socket for a saturated TLS, MySQL or TDS listener). One line per
+/// second at most; the rest are counted into the next line's `suppressed`.
+var admission_logged_at: i64 = std.math.minInt(i64);
+var admission_suppressed: u64 = 0;
+
+fn admissionRejected(reason: []const u8, protocol: Protocol) void {
+    monitor.count(&monitor.counters.admission_rejections);
+    if (!monitor.wants(.warning)) return;
+    const now = monotonicClock();
+    if (now -| admission_logged_at < std.time.ns_per_s) {
+        admission_suppressed += 1;
+        return;
+    }
+    monitor.event(.warning, "connection_rejected", .{ .reason = reason, .protocol = protocol, .max_connections = clients.len, .suppressed = admission_suppressed });
+    admission_logged_at = now;
+    admission_suppressed = 0;
+}
+
+/// A login's outcome, once per connection: role, database, client address
+/// and method; never a password, proof or key.
+fn observeLogin(client: *Client) void {
+    switch (client.session) {
+        .postgres => |*session| {
+            if (session.authentication) |*auth| {
+                switch (auth.state) {
+                    .complete => loginOutcome(client, true, "scram-sha-256", session.loginUser(), session.loginDatabase()),
+                    .failed => loginOutcome(client, false, "scram-sha-256", session.loginUser(), session.loginDatabase()),
+                    else => {},
+                }
+            } else if (session.startup) loginOutcome(client, true, "trust", session.loginUser(), session.loginDatabase());
+        },
+        .mysql => |*session| {
+            const method = if (password_source != null) "caching_sha2_password" else "trust";
+            if (session.authenticated) {
+                loginOutcome(client, true, method, session.user[0..session.user_len], null);
+            } else if (client.closing and session.user_len != 0) loginOutcome(client, false, method, session.user[0..session.user_len], null);
+        },
+        .mssql => |*session| {
+            const method = if (password_source != null) "sql_login" else "trust";
+            if (session.state == .ready) {
+                loginOutcome(client, true, method, null, null);
+            } else if (client.closing and session.state == .login) loginOutcome(client, false, method, null, null);
+        },
+    }
+}
+
+fn loginOutcome(client: *Client, success: bool, method: []const u8, role: ?[]const u8, database: ?[]const u8) void {
+    client.login_logged = true;
+    const address = client.peer_address[0..client.peer_address_len];
+    const fields = .{ .role = role, .database = database, .client_addr = address, .client_port = client.peer_port, .method = method, .protocol = client.protocol };
+    if (success) {
+        monitor.count(&monitor.counters.auth_successes);
+        // Trusted local logins (--insecure-local) are routine: debug only.
+        monitor.event(if (std.mem.eql(u8, method, "trust")) .debug else .info, "auth_success", fields);
+    } else {
+        monitor.count(&monitor.counters.auth_failures);
+        monitor.event(.warning, "auth_failure", fields);
+    }
+}
+
+/// A connection closed because serving it failed. InvalidReply is a
+/// broken protocol-session invariant (fatal for that connection only).
+fn dispatchFailed(client: *Client, err: anyerror) void {
+    if (!client.login_logged) {
+        client.closing = true;
+        observeLogin(client);
+    }
+    const address = client.peer_address[0..client.peer_address_len];
+    if (err == error.InvalidReply) {
+        monitor.event(.err, "invariant_breach", .{ .reason = @errorName(err), .protocol = client.protocol, .client_addr = address, .action = "connection_closed" });
+    } else monitor.event(.debug, "connection_error", .{ .reason = @errorName(err), .protocol = client.protocol, .client_addr = address });
+}
+
+/// startup (version, listeners, memory plan) and ready: the listeners are
+/// bound and accept connections.
+fn logStartup(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) void {
+    var text: [160]u8 = undefined;
+    var used: usize = 0;
+    for (listeners, protocols, 0..) |listener, protocol, index| {
+        const port = tcp.localPort(listener) catch 0;
+        const part = std.fmt.bufPrint(text[used..], "{s}{s}:{d}", .{ if (index != 0) "," else "", @tagName(protocol), port }) catch break;
+        used += part.len;
+    }
+    const ledger = memory_ledger.stats();
+    const storage: []const u8 = if (options.database_cluster) "cluster" else if (options.memory) "memory" else if (options.checkpoint_stem != null) "checkpoint" else "wal";
+    monitor.event(.info, "startup", .{
+        .version = @import("ramsql").version, .listeners = text[0..used], .storage = storage, .workers = options.workers,
+        .max_connections = options.max_clients, .tls = options.tls_certificate_file != null,
+        .memory_budget_bytes = ledger.limit, .memory_granted_bytes = ledger.used,
+        .log_level = monitor.level, .stats_interval_s = @divFloor(monitor.stats_interval_ns, std.time.ns_per_s),
+    });
+    monitor.event(.info, "ready", .{ .listeners = text[0..used] });
+    monitor_serving = true;
+}
+
+/// Set by logStartup: the server was ready.
+var monitor_serving = false;
+
+/// run's end: shutdown after ready, else a refused startup.
+fn logStopped(outcome: ?anyerror) void {
+    const uptime_s = @divFloor(@max(monotonicClock() - monitor.start_monotonic_ns, 0), std.time.ns_per_s);
+    if (monitor_serving) {
+        monitor.event(if (outcome != null) .err else .info, "shutdown", .{ .reason = if (outcome) |err| @errorName(err) else "stopped", .uptime_s = uptime_s });
+    } else if (outcome) |err| monitor.event(.err, "startup_failed", .{ .reason = @errorName(err) });
 }
 
 /// PostgreSQL's reply to pg_terminate_backend (ProcessInterrupts): FATAL
@@ -740,6 +1025,8 @@ const Client = struct {
     peer_address: [15]u8 = undefined,
     peer_address_len: u8 = 0,
     peer_port: ?i32 = null,
+    /// The login's outcome was logged (monitor: authentication events).
+    login_logged: bool = false,
     ordinary_bytes: u64 = 0,
     local_admission: u64 = 0,
     local_direct_seen: u64 = 0,
@@ -923,7 +1210,10 @@ const Client = struct {
         // While this serve turn holds the exclusive lane, its next frames
         // stay on it: the shared gate cannot be taken under the lane.
         if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
-        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchRead(false)) return;
+        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchRead(false)) {
+            monitor.count(&monitor.counters.detached_statements);
+            return;
+        }
         const flushes = lazy_flushes;
         if (lane_held) lane_held = false else lockStore();
         reactor_stats.exclusive += 1;
@@ -1038,9 +1328,10 @@ const Client = struct {
             owner.publishStagedThrough(persistence.durable.load(.acquire));
             notification_sequence.store(owner.database.notificationSequence(), .release);
             maybeCheckpoint();
-        } else |_| {
+        } else |err| {
             persistence.file.poison();
             owner.failStaged();
+            monitor.event(.err, "wal_poisoned", .{ .reason = @errorName(err), .step = "group_commit_flush", .writes_disabled = true });
         }
         if (self.connection.stagedCommitFailed() or self.connection.stagedSequence() != 0) {
             // Settle synchronously if the flush raced a publication order
@@ -1138,6 +1429,7 @@ const Client = struct {
         self.consume(reply.consumed);
         self.output_len += reply.written;
         reactor_stats.lazy += 1;
+        monitor.count(&monitor.counters.detached_statements);
         // The block's idle-in-transaction timer, as after any request.
         self.idle_transaction_deadline = null;
         self.idle_transaction_after_flush_ms = session.idleTransactionTimeout(&self.connection);
@@ -1534,6 +1826,7 @@ const Client = struct {
         if (owner) |reader| execution_activity.leave(reader.slot);
         if (try dispatched) {
             reactor_stats.fast += 1;
+            monitor.count(&monitor.counters.detached_statements);
             if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
             try self.flush();
         }
@@ -1569,11 +1862,13 @@ const Client = struct {
             if (owner) |reader| execution_activity.enter(reader.slot);
             const dispatched = self.dispatch();
             if (owner) |reader| execution_activity.leave(reader.slot);
-            dispatched catch {
+            dispatched catch |err| {
                 releaseLane();
+                dispatchFailed(self, err);
                 self.close();
                 return false;
             };
+            if (!self.login_logged) observeLogin(self);
             if (!self.closing and self.terminateRequested()) {
                 releaseLane();
                 self.applyTerminate(previous_output);
@@ -1776,10 +2071,16 @@ fn maybeCheckpoint() void {
     }
     if (!quiesceFlushes()) return;
     defer group_commit.mutex.unlock();
+    monitor.checkpointBegin(.inline_rotation, sequence, imageRowSlots());
+    const rotation_started = monotonicClock();
     persistence.rotateCheckpoint(recovery_buffer, null) catch |err| {
+        monitor.checkpointStall(monotonicClock() - rotation_started);
         rotationNotice(err);
         return;
     };
+    // Inline: writers wait for the whole rotation.
+    monitor.checkpointStall(monotonicClock() - rotation_started);
+    if (persistence.checkpoint_selection) |selection| monitor.checkpointPublished(selection.generation);
     retireCheckpoints();
 }
 
@@ -1802,6 +2103,7 @@ fn quiesceFlushes() bool {
         store.settleStaged() catch |err| {
             persistence.file.poison();
             dataNotice(@errorName(err), " (group commit flush failed; writes disabled)\n");
+            monitor.event(.err, "wal_poisoned", .{ .reason = @errorName(err), .step = "checkpoint_settle", .writes_disabled = true });
             group_commit.mutex.unlock();
             return false;
         };
@@ -1813,6 +2115,7 @@ fn quiesceFlushes() bool {
 fn rotationNotice(err: anyerror) void {
     const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";
     dataNotice(@errorName(err), line);
+    monitor.checkpointAbandoned(@errorName(err), store.storage_failed);
 }
 
 /// Row slots the next image reads (bounded: one sum per table slot).
@@ -1920,7 +2223,11 @@ fn rotationWorkerEntry(_: ?*anyopaque) void {
     while (!worker.stop.load(.acquire)) {
         const epoch = worker.signal.epoch.load(.acquire);
         if (worker.wanted.swap(false, .acq_rel)) {
+            monitor.checkpointBegin(.background, persistence.appended.load(.acquire), null);
             backgroundRotation(worker.scratch);
+            // Paths that end without a notice (a failed group-commit flush
+            // reported itself): still close the rotation's record.
+            monitor.checkpointAbandoned("RotationEnded", false);
             worker.busy.store(false, .release);
             continue;
         }
@@ -1973,6 +2280,7 @@ fn abandonBackground(err: anyerror) void {
 
 fn backgroundRotation(scratch: []u8) void {
     lockStore();
+    const cut_started = monotonicClock();
     if (!quiesceFlushes()) {
         unlockStore();
         return;
@@ -1984,6 +2292,7 @@ fn backgroundRotation(scratch: []u8) void {
         unlockStore();
         return;
     };
+    monitor.checkpointStall(monotonicClock() - cut_started);
     unlockStore();
 
     store_mutex.lock();
@@ -2002,6 +2311,7 @@ fn backgroundRotation(scratch: []u8) void {
     while (true) : (attempt += 1) {
         if (rotation_worker.stop.load(.acquire)) return abandonBackground(error.ServerStopping);
         lockStore();
+        const finish_started = monotonicClock();
         if (!quiesceFlushes()) {
             persistence.abandonRotation();
             unlockStore();
@@ -2024,6 +2334,8 @@ fn backgroundRotation(scratch: []u8) void {
             return;
         };
         const selected = persistence.checkpoint_selection.?.generation;
+        monitor.checkpointStall(monotonicClock() - finish_started);
+        monitor.checkpointPublished(selected);
         unlockStore();
         const retired = persistence.retireSelected(selected, checkpoint_keep, null) catch |err| {
             dataNotice(@errorName(err), " (checkpoint retirement deferred)\n");
@@ -2525,7 +2837,9 @@ const OverflowCancel = struct {
                 },
                 .startup => {
                     // A free SQL slot validates the StartupMessage parameters.
-                    const response = switch (self.handOff()) {
+                    const admission = self.handOff();
+                    if (admission != .handled) admissionRejected(@tagName(admission), .postgres);
+                    const response = switch (admission) {
                         .handled => return,
                         .connection_limit => pg.connectionLimitError(&self.output),
                         .memory_limit => pg.memoryLimitError(&self.output),
@@ -2695,10 +3009,17 @@ fn acceptConnections(listener: tcp.Socket, protocol: Protocol, max_clients: usiz
         const slot = free orelse {
             // A saturated TLS listener closes without plaintext PG or TLS
             // negotiation. The plaintext overflow queue must never see it.
-            if (tls_slots.len != 0 or protocol != .postgres or !queueOverflowCancel(socket)) tcp.close(socket);
+            if (tls_slots.len != 0 or protocol != .postgres or !queueOverflowCancel(socket)) {
+                tcp.close(socket);
+                admissionRejected("connection_limit", protocol);
+            }
             continue;
         };
-        configureClient(socket, protocol, slot, &.{}, admissions != null) catch { tcp.close(socket); continue; };
+        configureClient(socket, protocol, slot, &.{}, admissions != null) catch |err| {
+            tcp.close(socket);
+            admissionRejected(@errorName(err), protocol);
+            continue;
+        };
         if (admissions) |pending| pending[slot] = monotonicClock() + admission_timeout_ns;
     }
 }
@@ -2726,6 +3047,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.cancel_request.store(0, .release);
     client.terminate_request.store(0, .release);
     client.socket = socket;
+    client.login_logged = false;
     notePeer(client);
     client.backend_start_us = wallClock();
     client.result_region = .{};
@@ -2839,6 +3161,7 @@ fn configureMysqlLogin(session: *MySQL) !void {
 fn publishClient(client: *Client) void {
     if (client.protocol == .postgres) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
     client.state.store(2, .release);
+    monitor.count(&monitor.counters.connections_total);
     if (parallel or inline_postgres) reactors[client.reactor_owner.load(.acquire)].signal.notify();
 }
 
@@ -3090,6 +3413,7 @@ const Reactor = struct {
             var poll_timeout_ms: u32 = 10;
             const now = sig.os.clockMonotonicNs();
             pass_clock = now;
+            if (local_admission) monitorTick(now);
             // Steady state: the last pass answered every request on the
             // fused read path and left each connection settled (no input,
             // output, lock wait, close or TLS state), nothing was admitted,
@@ -3280,6 +3604,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         for (listeners,protocols) |listener,protocol| try acceptConnections(listener,protocol,options.max_clients,capacity,null);
         const now = sig.os.clockMonotonicNs();
         pollOverflowCancels(now);
+        monitorTick(now);
         var sockets: [2 + overflow_cancels.len]tcp.Socket = @splat(tcp.invalid_socket);
         var readable: [sockets.len]bool = @splat(false);
         var writable: [sockets.len]bool = @splat(false);
@@ -3327,6 +3652,7 @@ fn runTlsAcceptor(listeners: []const tcp.Socket, protocols: []const Protocol, ma
         var readable: [capacity + 3]bool = @splat(false);
         var writable: [capacity + 3]bool = @splat(false);
         const now = monotonicClock();
+        monitorTick(now);
         var buffered = false;
         for (pending[0..max_clients], 0..) |*deadline, slot| {
             const due = deadline.* orelse continue;
@@ -4929,6 +5255,15 @@ fn passwordProtocols(options: Options) bool {
 }
 
 pub fn run(requested: Options) !void {
+    monitorStart();
+    runServer(requested) catch |err| {
+        logStopped(err);
+        return err;
+    };
+    logStopped(null);
+}
+
+fn runServer(requested: Options) !void {
     pages.transparent_huge_pages = requested.huge_pages;
     resetGlobals();
     selected_postgres_compat = requested.postgres_compat;
@@ -4942,6 +5277,8 @@ pub fn run(requested: Options) !void {
     if (options.idle_ms == 0) return error.InvalidServerOptions;
     if (options.workers != 0) try validateWorkers(options);
     const plan = try storagePlan(options);
+    monitor_plan = .{ .workspace_bytes = plan.workspace_bytes, .result_bytes = plan.result_bytes, .response_bytes = plan.response_bytes,
+        .cursor_cells = plan.cursor_cells, .transaction_bytes = plan.transaction_bytes };
     const observed = try initializeMemory(options);
     options.workers = try chooseWorkers(options, &plan, observed);
     try validateWorkers(options);
@@ -5100,6 +5437,7 @@ pub fn run(requested: Options) !void {
         const line = try sig.fmt.bufPrint(&buffer, "RAMSQL {s} 127.0.0.1:{d}\n", .{ @tagName(protocol), try tcp.localPort(listener) });
         try sig.io.File.stdout().writeStreamingAll(.{}, line);
     }
+    logStartup(options, listeners[0..count], protocols[0..count]);
     defer for (clients) |*client| if (client.socket != tcp.invalid_socket) {
         client.close();
     };
@@ -5115,6 +5453,7 @@ pub fn run(requested: Options) !void {
             if (ready) try acceptConnections(listener, protocol, options.max_clients, capacity, null);
         }
         pollOverflowCancels(sig.os.clockMonotonicNs());
+        monitorTick(sig.os.clockMonotonicNs());
         var sockets: [capacity + 2 + overflow_cancels.len]tcp.Socket = @splat(tcp.invalid_socket);
         var readable: [sockets.len]bool = @splat(false);
         var writable: [sockets.len]bool = @splat(false);

@@ -194,6 +194,45 @@ are OIDs that print as names only through `::text` (flag F14). DEFAULT and
 generation expressions are shown in PostgreSQL's canonical form for literals,
 function calls, operators and casts.
 
+### Server statistics views
+
+`ramsql_stat_server` and `ramsql_stat_memory` (pg_catalog, resolved
+unqualified) report the running server; counters start at zero with each
+server start and are not durable. Any role may read them.
+
+`ramsql_stat_server`, one row:
+
+| Column | Type | Meaning |
+|---|---|---|
+| server_start | timestamptz | when the server started |
+| uptime_seconds | float8 | seconds since then |
+| connections | int8 | established connections (all protocols) |
+| max_connections | int8 | `--max-clients` |
+| connections_total | int8 | connections established since start |
+| admission_rejections | int8 | connections refused at the connection or memory limit |
+| auth_failures | int8 | failed logins |
+| statements | int8 | top-level statements the engine started, plus reads answered on the fused read path and transaction control of lazy blocks |
+| xact_commit, xact_rollback | int8 | transactions committed and rolled back, all databases |
+| wal_bytes | int8 | WAL frame bytes appended (header, record, trailer) |
+| wal_fsyncs | int8 | stable flushes of the WAL (commits and group-commit batches) |
+| wal_fsync_avg_us, wal_fsync_max_us | int8 | their average and largest latency, microseconds |
+| checkpoints | int8 | checkpoint generations published |
+| checkpoints_abandoned | int8 | rotations that ended without a new generation |
+| checkpoint_last_duration_us | int8 | the last published rotation's duration; NULL before the first |
+| checkpoint_last_stall_us | int8 | how long writers waited for it; NULL before the first |
+| memory_refusals | int8 | allocations the memory ledger and table banks refused (53200) |
+
+`ramsql_stat_memory`, one row per region:
+
+| Column | Type | Meaning |
+|---|---|---|
+| datid, datname | oid, name | the database; NULL for a server-wide region |
+| region | text | `ledger` (the memory budget and the bytes granted from it), `client_results`, `client_responses` (bytes reserved by connected clients; capacity for `--max-clients`), `query_workspace`; per database `table_banks`, `schema` (table-bank builds), `value_heap` (when configured), `cursor_pool`, `wal_buffer` (durable databases: the largest transaction record) |
+| used_bytes | int8 | bytes in use; NULL where the region does not track use |
+| capacity_bytes | int8 | the region's size |
+
+In cluster mode every open database has its own rows.
+
 `COPY t [(columns)] FROM STDIN` and `COPY {t [(columns)] | (query)} TO STDOUT`
 run over the PostgreSQL simple query protocol with `FORMAT text|csv|binary`,
 `DELIMITER`, `NULL` (at most 64 bytes), `HEADER [true|false|match]`, `QUOTE`

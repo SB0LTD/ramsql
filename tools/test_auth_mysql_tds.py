@@ -128,8 +128,10 @@ class Server:
         self.close()
         if exc[0] is None:
             check(alive, "server crashed during the suite")
-            # Durable startup reports the opened WAL on stderr; nothing else.
-            unexpected = [line for line in self.errors if line.strip() and not line.startswith("ramsql: data file ")]
+            # Durable startup reports the opened WAL on stderr, and structured
+            # events below ERROR (monitor.sig) are expected; nothing else.
+            unexpected = [line for line in self.errors if line.strip() and not line.startswith("ramsql: data file ")
+                          and not re.match(r"^\S+ (?:INFO|DEBUG|WARNING) [a-z_]+(?: |$)", line)]
             check(not unexpected, "server logged errors: " + "".join(unexpected))
 
 

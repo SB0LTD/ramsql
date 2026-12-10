@@ -22,6 +22,7 @@ const batches = @import("db_store");
 const snapshot = @import("snapshot_envelope");
 const manifest = @import("checkpoint_manifest");
 const std = @import("std");
+const monitor = @import("monitor.sig");
 
 pub const change_kind: u16 = 3;
 const database_identity_kind: u16 = 8;
@@ -1119,8 +1120,17 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
 
         fn appendRecord(self: *Self, kind: u16, payload: []const u8) !u64 {
             try self.checkAppend(payload);
-            log.appendKind(&self.file, self.sequence + 1, payload, kind) catch |err| {
+            // log.appendKind: the frame, then the stable flush (timed for
+            // ramsql_stat_server).
+            log.appendKindUnsynced(&self.file, self.sequence + 1, payload, kind) catch |err| {
                 self.flush_failed.store(true, .release);
+                walFailed("append", err);
+                return err;
+            };
+            monitor.walWritten(payload.len + log.header_size + log.trailer_size);
+            self.timedSync() catch |err| {
+                self.flush_failed.store(true, .release);
+                walFailed("fsync", err);
                 return err;
             };
             self.sequence += 1;
@@ -1135,6 +1145,16 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             if (!self.active or self.file.poisoned or self.flush_failed.load(.acquire)) return error.StorageUnavailable;
             if (self.sequence == 0xffffffffffffffff) return error.GenerationExhausted;
             if (payload.len > self.max_batch_bytes) return error.TransactionLogCapacity;
+        }
+
+        fn timedSync(self: *Self) !void {
+            const started = monitor.monotonic_ns();
+            try self.file.sync();
+            monitor.walSynced(monitor.monotonic_ns() - started);
+        }
+
+        fn walFailed(step: []const u8, err: anyerror) void {
+            monitor.event(.err, "wal_error", .{ .step = step, .reason = @errorName(err), .writes_disabled = true });
         }
 
         fn raiseDurable(self: *Self, sequence: u64) void {
@@ -1159,8 +1179,10 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             try self.checkAppend(payload);
             log.appendKindUnsynced(&self.file, self.sequence + 1, payload, change_kind) catch |err| {
                 self.flush_failed.store(true, .release);
+                walFailed("append", err);
                 return err;
             };
+            monitor.walWritten(payload.len + log.header_size + log.trailer_size);
             self.sequence += 1;
             self.appended.store(self.sequence, .release);
             return self.sequence;
@@ -1172,8 +1194,9 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             const self: *Self = @ptrCast(@alignCast(context orelse return error.PersistenceClosed));
             if (!self.active or self.flush_failed.load(.acquire)) return error.StorageUnavailable;
             const upto = self.sequence;
-            self.file.sync() catch |err| {
+            self.timedSync() catch |err| {
                 self.flush_failed.store(true, .release);
+                walFailed("fsync", err);
                 return err;
             };
             self.raiseDurable(upto);
@@ -1189,10 +1212,13 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             if (self.flush_failed.load(.acquire)) return error.StorageUnavailable;
             const upto = self.appended.load(.acquire);
             if (upto <= self.durable.load(.acquire)) return self.durable.load(.acquire);
+            const started = monitor.monotonic_ns();
             self.file.syncConcurrent() catch |err| {
                 self.flush_failed.store(true, .release);
+                walFailed("fsync", err);
                 return err;
             };
+            monitor.walSynced(monitor.monotonic_ns() - started);
             self.raiseDurable(upto);
             return self.durable.load(.acquire);
         }

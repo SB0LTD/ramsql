@@ -221,6 +221,9 @@ jobs:
       - name: Test SCRAM authentication with independent clients
         if: matrix.lane == 'clients'
         run: python tools/test_auth.py
+      - name: Test structured logging, statistics views and --stats-interval
+        if: matrix.lane == 'clients'
+        run: python tools/test_monitoring.py
       - name: Install Microsoft ODBC Driver 18 for SQL Server (Linux)
         if: matrix.lane == 'clients' && runner.os == 'Linux'
         shell: bash
