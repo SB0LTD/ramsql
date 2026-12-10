@@ -167,7 +167,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: ${{ fromJSON(inputs.full && '["clients","reads","durability"]' || '["clients"]') }}
+        # power: block-device fault qualification, Linux runners only (sudo, device mapper).
+        lane: ${{ fromJSON(inputs.full && (startsWith(inputs.os, 'ubuntu') && '["clients","reads","durability","power"]' || '["clients","reads","durability"]') || '["clients"]') }}
     defaults:
       run:
         shell: pwsh
@@ -379,3 +380,27 @@ jobs:
       - name: Require larger runtime storage, durable reopen and restore
         if: matrix.lane == 'durability'
         run: python tools/test_capacity.py
+      - name: Install device-mapper fault targets, strace and xfsprogs
+        if: matrix.lane == 'power'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q strace xfsprogs
+          if ! sudo modprobe dm-log-writes || ! sudo modprobe dm-flakey; then
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe dm-log-writes
+            sudo modprobe dm-flakey
+          fi
+          sudo dmsetup targets
+      - name: Replay power cuts at flush points, fail directory syncs and storage devices under live writers
+        if: matrix.lane == 'power'
+        shell: bash
+        run: |
+          sudo python3 tools/test_power_failure.py --binary sig-out/bin/ramsql --require-log-writes --require-strace --report "$RUNNER_TEMP/power-failure.json"
+      - name: Upload power-failure qualification report
+        if: ${{ matrix.lane == 'power' && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: power-failure-${{ inputs.os }}
+          path: ${{ runner.temp }}/power-failure.json

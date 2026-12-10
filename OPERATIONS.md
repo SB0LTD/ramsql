@@ -396,6 +396,24 @@ shutdown facility. Stop clients and the process using your OS service/process
 tools. Acknowledged writes were already flushed; uncommitted transactions do not
 publish. A process termination test is not proof of physical power-loss safety.
 
+Power loss and storage faults are qualified separately on Linux
+(`tools/test_power_failure.py`, run as root in the CI `power` lane, ext4 and
+xfs). dm-log-writes records every write, flush and FUA of a workload with
+concurrent commits, `CHECKPOINT`, background rotations and online backups; the
+log is replayed to flush/FUA points and to random points between them, as a
+power cut that loses the unflushed writes (renames whose directory sync had not
+happened included). Each state must mount, open, and hold every commit
+acknowledged before the cut, with no partial transaction. dm-flakey also drops
+every write from random moments (power cuts) and fails writes with EIO
+mid-workload; full filesystems give ENOSPC. strace injects EIO into each
+directory fsync, rename and `fdatasync` in turn and EIO/ENOSPC into WAL and
+image writes, in the server and in online backup. Outcomes: a failed WAL write
+or flush fails its commit and every later one (`58030`) until restart; a failed
+image, new-WAL or staging step defers the rotation and removes its files; a
+failed manifest switch (rename or its directory sync) disables writes until
+restart; a failed directory sync while opening refuses startup. A restart
+recovers every acknowledged commit in all cases.
+
 With the writer stopped:
 
 ```sh
