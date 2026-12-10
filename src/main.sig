@@ -3,6 +3,7 @@ const std = @import("std");
 const ram = @import("ramsql");
 const sig = @import("sig");
 const server = @import("server.sig");
+const lifecycle = @import("lifecycle.sig");
 const threads = @import("worker_thread");
 const io = sig.io;
 const fmt = sig.fmt;
@@ -203,9 +204,98 @@ fn budgets(source: []const u8, which: usize) ![]const usize {
     return values[0..used];
 }
 
+/// Service lifecycle options of serve mode (OPERATIONS.md "Service lifecycle").
+const Lifecycle = struct { pid_file: ?[]const u8 = null, service: bool = false, service_log: ?[]const u8 = null };
+var pid_file_buffer: [4096]u8 = undefined;
+var service_log_buffer: [4096]u8 = undefined;
+var health_user_buffer: [64]u8 = undefined;
+
+/// Serve until a shutdown request (SIGTERM/SIGINT, a console event or a
+/// service stop) has ended every session, then exit 0.
+fn serve(options: server.Options, life: Lifecycle) !void {
+    try lifecycle.install(life.service);
+    if (life.pid_file) |path| try lifecycle.createPidFile(path);
+    defer lifecycle.removePidFile();
+    try server.run(options);
+    lifecycle.stopped();
+}
+
+/// `ramsql --service ...` under the Windows Service Control Manager: the
+/// body runs on the service thread (on a sized worker when rows need it).
+const ServiceRun = struct {
+    options: server.Options = .{},
+    life: Lifecycle = .{},
+    failed: bool = false,
+
+    fn entry(raw: ?*anyopaque) void {
+        const self: *ServiceRun = @ptrCast(@alignCast(raw.?));
+        serve(self.options, self.life) catch |err| {
+            report(@errorName(err));
+            self.failed = true;
+        };
+    }
+};
+var service_run: ServiceRun = .{};
+
+fn serviceBody() u8 {
+    // A service has no console: standard output and error go to the
+    // --service-log file (appended), or nowhere.
+    lifecycle.redirectStandardStreams(service_run.life.service_log) catch {};
+    if (worker_stack_bytes > main_stack_bytes and threads.available) {
+        var thread: threads.Thread = .{};
+        thread.start(&ServiceRun.entry, &service_run) catch return 1;
+        thread.join() catch return 1;
+    } else ServiceRun.entry(&service_run);
+    return if (service_run.failed) 1 else 0;
+}
+
+/// `ramsql --health [--host H] [--port N] [--timeout-ms N] [--user U]`:
+/// exits 0 when a PostgreSQL listener answers a startup message, 1 when it
+/// is unreachable, does not answer in time, or is shutting down.
+fn health(args: *process.Argv_Iterator) !u8 {
+    var options: lifecycle.HealthOptions = .{};
+    while (try args.next()) |arg| {
+        // Decide by the name before reading the value: the iterator may
+        // decode the value over the name's bytes.
+        const option: enum { host, port, timeout_ms, user } = if (same(arg, "--host")) .host else if (same(arg, "--port")) .port
+            else if (same(arg, "--timeout-ms")) .timeout_ms else if (same(arg, "--user")) .user else return error.UnknownArgument;
+        const value = try args.next() orelse return error.UnknownArgument;
+        switch (option) {
+            .host => options.address = lifecycle.parseAddress(value) orelse return error.InvalidServerOptions,
+            .port => options.port = try fmt.parseInt(u16, value, 10),
+            .timeout_ms => {
+                options.timeout_ms = try fmt.parseInt(u32, value, 10);
+                if (options.timeout_ms == 0) return error.InvalidServerOptions;
+            },
+            .user => {
+                if (value.len == 0 or value.len > health_user_buffer.len) return error.InvalidServerOptions;
+                @memcpy(health_user_buffer[0..value.len], value);
+                options.user = health_user_buffer[0..value.len];
+            },
+        }
+    }
+    var detail: [64]u8 = undefined;
+    const outcome = lifecycle.probe(options, &detail);
+    const reason = detail[0 .. std.mem.indexOfScalar(u8, &detail, 0) orelse detail.len];
+    var line: [192]u8 = undefined;
+    const a = options.address;
+    try write(try fmt.bufPrint(&line, "{d}.{d}.{d}.{d}:{d} - {s}{s}{s}{s}\n", .{
+        a[0], a[1], a[2], a[3], options.port,
+        switch (outcome) { .accepting => "accepting connections", .rejecting => "rejecting connections", .no_response => "no response" },
+        if (reason.len != 0) " (" else "", reason, if (reason.len != 0) ")" else "",
+    }));
+    return if (outcome == .accepting) 0 else 1;
+}
+
 fn run(init: std.process.Init.Minimal) !u8 {
     var args = process.Argv_Iterator.init(init.args.vector, &args_buf);
     _ = try args.next();
+    var pending_arg = try args.next();
+    if (pending_arg) |arg| if (same(arg, "--health")) return health(&args);
+    if (@import("builtin").os.tag == .linux) {
+        if (std.process.Environ.getPosix(init.environ, "NOTIFY_SOCKET")) |path| lifecycle.setNotifySocket(path);
+    }
+    var life: Lifecycle = .{};
     var options: server.Options = .{};
     var data_buffer: [4096]u8 = undefined;
     var checkpoint_buffer: [4096]u8 = undefined;
@@ -227,7 +317,9 @@ fn run(init: std.process.Init.Minimal) !u8 {
     var work_rows_set = false;
     var auto_capacity = false;
     var explicit: server.AutoExplicit = .{};
-    while (try args.next()) |arg| {
+    while (true) {
+        const arg = (if (pending_arg) |first| first else try args.next()) orelse break;
+        pending_arg = null;
         if (same(arg, "--serve") or same(arg, "--demo") or same(arg, "--stdin") or same(arg, "--help") or same(arg, "--version") or same(arg, "--capabilities") or same(arg,"--machine-capacity")) {
             if (explicit_mode) return error.UnknownArgument;
             explicit_mode = true;
@@ -283,6 +375,19 @@ fn run(init: std.process.Init.Minimal) !u8 {
             has_server_options = true;
         } else if (same(arg, "--packed-hash-load-75")) {
             options.packed_hash_load_75 = true;
+            has_server_options = true;
+        } else if (same(arg, "--service")) {
+            if (life.service) return error.InvalidServerOptions;
+            life.service = true;
+            has_server_options = true;
+        } else if (same(arg, "--pid-file") or same(arg, "--service-log")) {
+            const pid = same(arg, "--pid-file");
+            const value = try args.next() orelse return error.UnknownArgument;
+            const slot = if (pid) &life.pid_file else &life.service_log;
+            const buffer = if (pid) &pid_file_buffer else &service_log_buffer;
+            if (slot.* != null or value.len == 0 or value.len > buffer.len) return error.InvalidServerOptions;
+            @memcpy(buffer[0..value.len], value);
+            slot.* = buffer[0..value.len];
             has_server_options = true;
         } else {
             const option: enum { row_storage, fact_summaries, capacity, postgres_compat, reactor_spin_us, protocol, port, mysql_port, mssql_port, max_clients, workers, idle_ms, max_query_work, max_prepared_transactions, storage_rows, storage_versions, large_object_pages, work_rows, result_rows, tx_writes, transaction_bytes, bulk_write_sets, cursor_rows, read_cache_bytes, table_rows, table_versions, table_integral_words, table_memory, schema_memory, initial_rows, query_refs, data, verifier_file, credentials_file, tls_certificate, tls_key, auth_user, backup_to, timezone_dir, memory_budget, os_headroom, checkpoint_stem, checkpoint_id, checkpoint_every, checkpoint_keep, checkpoint_inline_rows, value_heap_bytes, value_scratch_bytes, max_value_bytes } =
@@ -451,6 +556,10 @@ fn run(init: std.process.Init.Minimal) !u8 {
         return 0;
     }
     if (data_set and options.checkpoint_stem != null) return error.InvalidServerOptions;
+    // Lifecycle options belong to a server that runs until it is stopped.
+    if ((life.service or life.pid_file != null or life.service_log != null) and (mode != .serve or backup_target != null))
+        return error.InvalidServerOptions;
+    if (life.service_log != null and !life.service) return error.InvalidServerOptions;
     if ((checkpoint_keep_set or checkpoint_inline_set) and options.checkpoint_stem == null) return error.InvalidServerOptions;
     if (backup_target) |target| {
         if (mode != .serve or options.memory or options.create_data or options.database_cluster or options.read_cache_bytes != 0) return error.InvalidServerOptions;
@@ -466,13 +575,21 @@ fn run(init: std.process.Init.Minimal) !u8 {
         return 0;
     }
     switch (mode) {
-        .help => try write("ramsql beta (controlled testing; not production)\nUsage: ramsql [--serve|--demo|--stdin|--version|--capabilities|--machine-capacity|--help]\nServer: --protocol postgres|mysql|mssql --port N --mysql-port N --mssql-port N\n        --postgres-compat 16|18 (tooling profile; default 18)\n        --max-clients N --workers auto|N (automatic PostgreSQL read workers by default) --idle-ms N --max-query-work N (0: unlimited); default loopback PostgreSQL:5432\n        --reactor-spin-us N (spin-before-sleep bound after socket traffic, default 200, 0: always sleep)\n        --reactor-stats (one JSON line of socket/request counters per reactor when it becomes idle)\n        --storage-stats (one JSON line of table and schema memory in use whenever a reactor becomes idle)\n        --no-huge-pages (Linux: keep the store on 4 KiB pages instead of transparent huge pages)\nMachine: --machine-capacity (JSON native resources and byte plan; opens no database/listeners)\n         --capacity auto (size rows, work rows, clients, workers and the value heap from this machine; explicit options win)\n         --memory-budget SIZE --os-headroom SIZE (bytes, or with kB/MB/GB/TB = 1024-based units, e.g. 4GiB; also apply to server region admission)\nRead cache: --read-cache-bytes BYTES (opt-in for parallel PostgreSQL autocommit read results)\nInspect: --capabilities (JSON; accepts runtime capacity options; opens no files/listeners)\nCapacity: --rows N --versions N --work-rows N --result-rows N (--work-rows defaults to the largest table's rows)\n          --tx-writes N --bulk-write-sets N --transaction-bytes BYTES (largest transaction; defaults follow --versions)\n          --cursor-rows N (shared cursor pool, in rows of 48 cells: narrower cursors hold more rows, wider ones fewer; default 2 x --result-rows)\n          --fact-summaries N (exact fact-table summaries built on first use; default and ceiling = -Dfact-summaries)\n          --value-heap-bytes BYTES --value-scratch-bytes BYTES --max-value-bytes BYTES (values longer than -Dtext-bytes; a 0 heap keeps them at -Dtext-bytes)\n          --large-object-pages N (opt-in sparse PostgreSQL page capacity)\n          --table-memory SIZE --schema-memory SIZE (table banks: each database region for table storage and for definitions)\n          --initial-rows N (table banks: rows a new table starts with; it doubles as it grows, up to --rows)\n          --table-rows n,n,... --table-versions n,n,... (one budget per table slot; table banks: the planned tables, sizing --table-memory and the largest --rows)\n          --row-storage typed|dense (typed: rows sized by each table's schema, charged at CREATE TABLE; default where available)\n          --table-integral-words n,n,... (experimental build, 0 selects dense storage)\n          --mixed-version-banks (typed rows with mixed scalars, text and binary values)\n          --typed-bank-memory-profile [--query-refs N] (typed slots omit optional scan/hash regions)\n          --packed-hash-load-75 (opt-in for typed-bank row and key hashes)\nPrepared transactions: --max-prepared-transactions N (PostgreSQL durable mode; default 0)\nStorage: --data WAL_PATH (default ramsql.wal; must exist) | --memory\n         --create-data (first start: create a missing WAL; without it a missing WAL fails startup)\n         --database-cluster (durable PostgreSQL, one reactor, four databases)\nBackup: --data EXISTING_WAL --backup-to NEW_PATH (offline)\n        --checkpoint-stem STEM --checkpoint-id HEX32 --backup-to NEW_STEM (online: the server may keep running)\nCheckpoint: --data EXISTING_WAL --bootstrap-checkpoint --checkpoint-stem STEM --checkpoint-id HEX32\n            --checkpoint-stem STEM --checkpoint-id HEX32 [--checkpoint-every COMMITS] [--checkpoint-keep N] [--checkpoint-inline-rows N]\n            (CHECKPOINT publishes a generation; superseded ones are removed, keeping N, default 2, 0: all;\n             images above N row slots, default 4096, 0: all, are written beside the writers)\nAuth: --auth-user USER --auth-verifier-file PATH (PostgreSQL SCRAM verifier)\n      --auth-catalog-role binds USER to an eligible role in an existing durable database\n      --auth-credentials-file PATH authenticates multiple catalog roles in an existing durable database\nTLS: --tls-cert-der PATH --tls-key-raw PATH (authenticated PostgreSQL, MySQL and TDS logins; PostgreSQL SSLRequest or direct TLS)\nTime zones: --timezone-dir ZONEINFO_DIR (default /usr/share/zoneinfo on Linux/macOS)\n      --insecure-local explicitly enables unauthenticated loopback testing\n--stdin: one SQL statement per line. --demo: run the example and exit.\n"),
+        .help => try write("ramsql beta (controlled testing; not production)\nUsage: ramsql [--serve|--health|--demo|--stdin|--version|--capabilities|--machine-capacity|--help]\nServer: --protocol postgres|mysql|mssql --port N --mysql-port N --mssql-port N\n        --postgres-compat 16|18 (tooling profile; default 18)\n        --max-clients N --workers auto|N (automatic PostgreSQL read workers by default) --idle-ms N --max-query-work N (0: unlimited); default loopback PostgreSQL:5432\n        --reactor-spin-us N (spin-before-sleep bound after socket traffic, default 200, 0: always sleep)\n        --reactor-stats (one JSON line of socket/request counters per reactor when it becomes idle)\n        --storage-stats (one JSON line of table and schema memory in use whenever a reactor becomes idle)\n        --no-huge-pages (Linux: keep the store on 4 KiB pages instead of transparent huge pages)\nMachine: --machine-capacity (JSON native resources and byte plan; opens no database/listeners)\n         --capacity auto (size rows, work rows, clients, workers and the value heap from this machine; explicit options win)\n         --memory-budget SIZE --os-headroom SIZE (bytes, or with kB/MB/GB/TB = 1024-based units, e.g. 4GiB; also apply to server region admission)\nRead cache: --read-cache-bytes BYTES (opt-in for parallel PostgreSQL autocommit read results)\nInspect: --capabilities (JSON; accepts runtime capacity options; opens no files/listeners)\nCapacity: --rows N --versions N --work-rows N --result-rows N (--work-rows defaults to the largest table's rows)\n          --tx-writes N --bulk-write-sets N --transaction-bytes BYTES (largest transaction; defaults follow --versions)\n          --cursor-rows N (shared cursor pool, in rows of 48 cells: narrower cursors hold more rows, wider ones fewer; default 2 x --result-rows)\n          --fact-summaries N (exact fact-table summaries built on first use; default and ceiling = -Dfact-summaries)\n          --value-heap-bytes BYTES --value-scratch-bytes BYTES --max-value-bytes BYTES (values longer than -Dtext-bytes; a 0 heap keeps them at -Dtext-bytes)\n          --large-object-pages N (opt-in sparse PostgreSQL page capacity)\n          --table-memory SIZE --schema-memory SIZE (table banks: each database region for table storage and for definitions)\n          --initial-rows N (table banks: rows a new table starts with; it doubles as it grows, up to --rows)\n          --table-rows n,n,... --table-versions n,n,... (one budget per table slot; table banks: the planned tables, sizing --table-memory and the largest --rows)\n          --row-storage typed|dense (typed: rows sized by each table's schema, charged at CREATE TABLE; default where available)\n          --table-integral-words n,n,... (experimental build, 0 selects dense storage)\n          --mixed-version-banks (typed rows with mixed scalars, text and binary values)\n          --typed-bank-memory-profile [--query-refs N] (typed slots omit optional scan/hash regions)\n          --packed-hash-load-75 (opt-in for typed-bank row and key hashes)\nPrepared transactions: --max-prepared-transactions N (PostgreSQL durable mode; default 0)\nStorage: --data WAL_PATH (default ramsql.wal; must exist) | --memory\n         --create-data (first start: create a missing WAL; without it a missing WAL fails startup)\n         --database-cluster (durable PostgreSQL, one reactor, four databases)\nBackup: --data EXISTING_WAL --backup-to NEW_PATH (offline)\n        --checkpoint-stem STEM --checkpoint-id HEX32 --backup-to NEW_STEM (online: the server may keep running)\nCheckpoint: --data EXISTING_WAL --bootstrap-checkpoint --checkpoint-stem STEM --checkpoint-id HEX32\n            --checkpoint-stem STEM --checkpoint-id HEX32 [--checkpoint-every COMMITS] [--checkpoint-keep N] [--checkpoint-inline-rows N]\n            (CHECKPOINT publishes a generation; superseded ones are removed, keeping N, default 2, 0: all;\n             images above N row slots, default 4096, 0: all, are written beside the writers)\nAuth: --auth-user USER --auth-verifier-file PATH (PostgreSQL SCRAM verifier)\n      --auth-catalog-role binds USER to an eligible role in an existing durable database\n      --auth-credentials-file PATH authenticates multiple catalog roles in an existing durable database\nTLS: --tls-cert-der PATH --tls-key-raw PATH (authenticated PostgreSQL, MySQL and TDS logins; PostgreSQL SSLRequest or direct TLS)\nTime zones: --timezone-dir ZONEINFO_DIR (default /usr/share/zoneinfo on Linux/macOS)\n      --insecure-local explicitly enables unauthenticated loopback testing\nLifecycle: --pid-file PATH (created exclusively, removed at shutdown); SIGTERM/SIGINT/Ctrl-C/Ctrl-Break end sessions (57P01) and exit 0, a second one exits at once\n           --service [--service-log PATH] (Windows: run under the Service Control Manager)\nHealth: ramsql --health [--host IPV4] [--port N] [--timeout-ms N] [--user U] (exit 0: accepting connections, 1: not)\n--stdin: one SQL statement per line. --demo: run the example and exit.\n"),
         .version => try write("ramsql " ++ ram.version ++ "\n"),
         .capabilities => try server.describe(options),
         .machine_capacity => try server.describeMachine(options),
         .input => return if (try stdin()) 1 else 0,
         .demo => try demo(),
-        .serve => try server.run(options),
+        .serve => if (life.service) {
+            if (@import("builtin").os.tag != .windows) return error.ServiceUnsupportedOnPlatform;
+            service_run = .{ .options = options, .life = life };
+            return lifecycle.serviceRun("RamSQL", &serviceBody) catch |err| {
+                if (err == error.NotUnderServiceControlManager)
+                    io.File.stderr().writeStreamingAll(.{}, "ramsql: --service runs under the Windows Service Control Manager (sc.exe create ... binPath= \"ramsql.exe --service ...\"); run without --service in a console\n") catch {};
+                return err;
+            };
+        } else try serve(options, life),
     }
     return 0;
 }
