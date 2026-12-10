@@ -134,7 +134,7 @@ is still open.
   A connection close cannot leave its reactor marked busy. The native stress
   contracts pass on Windows/Linux Debug and ReleaseSafe (both Linux backends).
   End-to-end performance is unqualified until the original CI cases run with
-  this exact binary and the released Sig 0.6.10 SDK.
+  this exact binary and the released Sig 0.6.11 SDK.
 - **Response path.** A response is encoded once into the client's response
   buffer and handed to the kernel in one send, in the same serve turn that
   read its request. The buffer is sized for a full result, so a reply of
