@@ -538,7 +538,7 @@ jobs:
   postgres-copy-batches:
     name: Qualify PostgreSQL COPY batches and backpressure
     needs: metadata
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
