@@ -1052,6 +1052,8 @@ const Client = struct {
     admitted_at: i64 = 0,
     /// A statement of this client is parked on a lock.
     blocked: bool = false,
+    /// The reactor counting this client among its lock waiters (setBlocked).
+    waiter_reactor: ?*Reactor = null,
     /// Group commit with a flusher thread: this client's COMMIT is staged
     /// (appended, invisible, locks held) and waits for the WAL to be
     /// durable through this sequence. Its reply is kept unsent in
@@ -1099,6 +1101,25 @@ const Client = struct {
         self.output_len += written;
     }
 
+    /// Parks or resumes this client on a lock. A parked client is counted
+    /// by its reactor (`Reactor.waiting`) from before its reactor next
+    /// checks the lock, so a release that follows that check always sees
+    /// the count and wakes the reactor (wakeLockWaiters).
+    fn setBlocked(self: *Client, value: bool) void {
+        if (self.blocked == value) return;
+        self.blocked = value;
+        if (value) {
+            const here = current_reactor orelse return;
+            self.waiter_reactor = here;
+            _ = here.waiting.fetchAdd(1, .seq_cst);
+            _ = lock_waiters.fetchAdd(1, .seq_cst);
+        } else if (self.waiter_reactor) |reactor| {
+            self.waiter_reactor = null;
+            _ = reactor.waiting.fetchSub(1, .seq_cst);
+            _ = lock_waiters.fetchSub(1, .seq_cst);
+        }
+    }
+
     fn close(self: *Client) void {
         self.settleParkedCommit();
         if (mapped_local_plans.len != 0) self.localPlan().clear();
@@ -1130,7 +1151,9 @@ const Client = struct {
         unlockMemory();
         self.output = &.{};
         self.socket = tcp.invalid_socket;
-        self.blocked = false;
+        self.setBlocked(false);
+        // Disconnecting rolled back this session's locks.
+        if (active) wakeLockWaiters();
         self.idle_transaction_deadline = null;
         self.idle_transaction_after_flush_ms = 0;
         // The owner publishes a closed slot as free after callers of close
@@ -1232,11 +1255,12 @@ const Client = struct {
         self.idle_transaction_deadline = null;
         self.idle_transaction_after_flush_ms = 0;
         self.closing = true;
-        self.blocked = false;
+        self.setBlocked(false);
         self.touched = monotonicClock();
         lockStore();
         self.connection.terminateTimedOut();
         unlockStore();
+        wakeLockWaiters();
         self.output_len = @max(@min(keep, self.output_len), self.output_sent);
         if (self.output_sent != 0) {
             const unsent = self.output[self.output_sent..self.output_len];
@@ -1401,9 +1425,13 @@ const Client = struct {
             // Only a parked COPY row consumes input (through that row).
             if (reply.written != 0 or !self.connection.blocked() or (reply.consumed != 0 and !self.connection.copyBlocked())) return error.InvalidReply;
             self.consume(reply.consumed);
-            self.blocked = true;
+            self.setBlocked(true);
             return;
         }
+        // This request may have released row locks (commit, rollback,
+        // savepoint release): reactors with lock waiters recheck them now
+        // instead of at their next timed pass.
+        wakeLockWaiters();
         if (reply.cancel) |key| cancelBackend(key);
         if (reply.consumed != 0) {
             self.consume(reply.consumed);
@@ -2211,6 +2239,20 @@ var group_commit: GroupCommit = .{};
 fn wakeParkedCommits() void {
     for (reactors[0..reactor_count]) |*reactor| {
         if (reactor.parked.load(.seq_cst) != 0) reactor.waker.notify();
+    }
+}
+
+/// Clients parked on a lock, over every reactor (setBlocked).
+var lock_waiters: std.atomic.Value(u32) = .init(0);
+
+/// After anything that may release row locks: wakes each reactor with a
+/// client parked on a lock, so it rechecks the lock now rather than at the
+/// end of its poll (a lock released by another reactor's commit used to
+/// wait out up to 10 ms). One load when nobody waits.
+fn wakeLockWaiters() void {
+    if (lock_waiters.load(.seq_cst) == 0) return;
+    for (reactors[0..reactor_count]) |*reactor| {
+        if (reactor.waiting.load(.seq_cst) != 0) reactor.waker.notify();
     }
 }
 
@@ -3316,6 +3358,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.idle_transaction_after_flush_ms = 0;
     client.output = &.{};
     client.blocked = false;
+    client.waiter_reactor = null;
     client.connection.initInPlace(store, next_id);
     client.connection.postgres_version = selected_postgres_compat;
     if (comptime @hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) client.connection.bindPrimaryKeyPlans(&client.pk_plans);
@@ -3620,6 +3663,9 @@ const Reactor = struct {
     /// polls it beside the sockets while `parked` is nonzero).
     waker: tcp.Waker = .{},
     parked: std.atomic.Value(u32) = .init(0),
+    /// Clients of this reactor parked on a lock (setBlocked): the wait
+    /// polls the waker too, and lock releases notify it.
+    waiting: std.atomic.Value(u32) = .init(0),
 
     const min_spin_window_ns: i64 = 8000;
     /// Upper bound between full passes (timers, cancels, notifications,
@@ -3649,9 +3695,10 @@ const Reactor = struct {
                 self.set_built = start - full_pass_interval_ns;
             return;
         }
-        if (self.parked.load(.seq_cst) != 0) {
-            // A commit waits for its flush: sleep on the sockets and the
-            // waker together (no spinning), however long the flush takes.
+        if (self.parked.load(.seq_cst) != 0 or (self.waiting.load(.seq_cst) != 0 and self.waker.opened())) {
+            // A commit waits for its flush, or a client for a lock: sleep on
+            // the sockets and the waker together (no spinning), however long
+            // the flush or the lock holder takes.
             if (try waitServer(self.waker.receiver, sockets, readable, writable, timeout_ms)) self.waker.drain();
             return;
         }
@@ -3775,7 +3822,12 @@ const Reactor = struct {
                 // Runnable connections handle interrupts during dispatch. Only a
                 // blocked connection or an already published cancel needs a pass
                 // under the shared store lock before processing socket traffic.
-                if (check_waiters and store_mutex.tryLock()) {
+                // A busy store lock skips the waiter check for this pass; a
+                // lock waiter then rechecks after a 1 ms wait, not the full
+                // poll (its wakeup may already have been consumed).
+                const checked = check_waiters and store_mutex.tryLock();
+                if (check_waiters and !checked) poll_timeout_ms = 1;
+                if (checked) {
                     if (mapped_table_epoch) |epoch_state| epoch_state.beginWrite();
                     store.now_ns = now;
                     slot = first_slot;
@@ -3797,7 +3849,7 @@ const Reactor = struct {
                 }
                 for (woken[0..woken_count]) |index| {
                     const client = &clients[index];
-                    client.blocked = false;
+                    client.setBlocked(false);
                     if (client.serve()) buffered = true;
                 }
                 const observe_locality = self.locality_enabled and now >= self.locality_sample_at;
@@ -3823,7 +3875,7 @@ const Reactor = struct {
                     }
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
-                    if (comptime locality_available) if (observe_locality and client.commit_wait == 0 and placement.migrate(self, client, now)) continue;
+                    if (comptime locality_available) if (observe_locality and client.commit_wait == 0 and !client.blocked and placement.migrate(self, client, now)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
@@ -3929,10 +3981,11 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
             .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000,
             .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000,
         };
-        // Without a waker this reactor's commits wait for their flush in
-        // place (settleCommit), as without the flusher.
-        if (group_flusher.started) reactor.waker.open() catch |err|
-            dataNotice(@errorName(err), " (no commit waker; this reactor's commits wait for their flush)\n");
+        // The waker carries flushed commits (with the flusher) and released
+        // locks. Without one this reactor's commits wait for their flush in
+        // place (settleCommit) and its lock waiters recheck on their poll.
+        reactor.waker.open() catch |err|
+            dataNotice(@errorName(err), " (no reactor waker; commits wait for their flush, lock waiters poll)\n");
     }
     for (reactors[0..reactor_count]) |*reactor| {
         try reactor.thread.start(&Reactor.entry, reactor);
@@ -5886,7 +5939,7 @@ fn runServer(requested: Options) !void {
         for (woken[0..woken_count]) |index| {
             const client = &clients[index];
             if (client.socket == tcp.invalid_socket) continue;
-            client.blocked = false;
+            client.setBlocked(false);
             if (client.serve()) buffered = true;
         }
         for (clients[0..options.max_clients], 0..) |*client, index| {

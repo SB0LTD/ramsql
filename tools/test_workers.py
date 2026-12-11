@@ -44,6 +44,41 @@ def cancel_during_work(binary):
             pg.close()
 
 
+def lock_release_wakes_other_reactor(binary,rounds=80):
+    """A statement parked on a row lock resumes when another reactor's COMMIT releases it, not at its reactor's next
+    timed pass (that wait used to be up to 10 ms: dbMeter transactions p99 21 ms at 8 clients)."""
+    with Server(binary,max_clients=16,extra_arguments=('--workers','4')) as server:
+        # Slots 0 and 1 belong to different reactors (slot % reactors) and nothing migrates them without locality.
+        holder,waiter=PG(server.raw()),PG(server.raw())
+        try:
+            holder.startup();waiter.startup()
+            holder.ok('CREATE TABLE hot(id INT PRIMARY KEY,v INT)')
+            holder.ok('INSERT INTO hot VALUES(1,0)')
+            resumes=[]
+            for _ in range(rounds):
+                holder.ok('BEGIN',status=b'T')
+                holder.ok('UPDATE hot SET v=v+1 WHERE id=1',status=b'T')
+                waiter.sock.sendall(query_packet('UPDATE hot SET v=v+1 WHERE id=1'))
+                time.sleep(0.03)
+                readable,_,_=select.select([waiter.sock],[],[],0)
+                assert not readable,'the waiter must be parked on the row lock'
+                started=time.perf_counter()
+                holder.sock.sendall(query_packet('COMMIT'))
+                messages=waiter.ready()
+                resumes.append(time.perf_counter()-started)
+                assert not errors(messages) and messages[-1]==(b'Z',b'I'),messages
+                assert not errors(holder.ready())
+            holder.ok('SELECT v FROM hot WHERE id=1',[[str(2*rounds)]])
+        finally:
+            holder.close();waiter.close()
+    resumes.sort()
+    late=sum(r>0.005 for r in resumes)
+    # Released locks wake the waiting reactor at once (well under 1 ms here). A waiter left to its reactor's timed
+    # recheck resumed after ~10 ms in several rounds of every run; one late round is allowed for scheduler noise.
+    assert late<=1,f'{late} of {rounds} lock waiters resumed after more than 5 ms: {[round(r*1000,2) for r in resumes[-late:]]}'
+    return dict(rounds=rounds,median_ms=round(resumes[len(resumes)//2]*1000,3),max_ms=round(resumes[-1]*1000,3),late=late)
+
+
 def extended_packets(source,values=()):
     """Actual Parse/Bind/Describe/Execute/Sync, including typed parameters."""
     parse=b'\0'+source.encode()+b'\0'+struct.pack('!H',len(values))+b''.join(struct.pack('!I',23) for _ in values)
@@ -300,6 +335,7 @@ def main():
                              three_way_join_and_cte_queries=192)))
         return
     cancel_during_work(binary)
+    lock_wakeup=lock_release_wakes_other_reactor(binary)
     parallel_read_and_writer_gate(binary)
     parallel_read_and_writer_gate(binary,extended=True)
     concurrent_prepared_reads(binary)
@@ -310,7 +346,7 @@ def main():
                          concurrent_reads=True,writer_exclusion=True,uncommitted_visibility=True,three_way_join_and_cte_queries=192,
                          worker_scratch_reuse=True,reader_session_isolation=True,scratch_reuse=scratch,
                          extended_read_overlap=True,extended_writer_exclusion=True,extended_cancel_timeout=True,
-                         named_prepared_binary_queries=640,reactor_cpu_handoffs=handoffs)))
+                         named_prepared_binary_queries=640,reactor_cpu_handoffs=handoffs,lock_wakeup=lock_wakeup)))
 
 
 if __name__=='__main__':main()
