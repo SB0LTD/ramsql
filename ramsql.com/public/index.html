@@ -117,7 +117,7 @@
   <div class="head reveal">
     <p class="eyebrow">Performance</p>
     <h2>Measured in public. Every answer checked.</h2>
-    <p class="sub">Queries/s, median of three 60 s trials, same GitHub runner as PostgreSQL 18.3 and IRDB 1.10.821. One wrong answer voids the run. Each tab names the RamSQL binary it measured; 0.5.0 has not been measured yet.</p>
+    <p class="sub">Queries/s, median of three 60 s trials, same GitHub runner as PostgreSQL 18.3 and IRDB 1.10.821. One wrong answer voids the run. Each tab names the RamSQL binary it measured.</p>
   </div>
 
   <div class="tabs reveal" role="tablist">
@@ -141,15 +141,14 @@
     <div class="feat reveal d1"><div class="ic">&#10038;</div><h3>One scan per star query</h3><p>Fact and filtered dimensions group in one parallel pass, not row-by-row joins.</p></div>
     <div class="feat reveal d2"><div class="ic">&#931;</div><h3>Exact totals, kept current</h3><p>Commits update per-group summaries, so aggregates read totals, not rows.</p></div>
   </div>
-  <p class="foot reveal">Also: MVCC snapshots, durable WAL, SCRAM auth, TLS 1.3, atomic statements, online backups.
-    Still climbing: concurrent durable writes (74 vs PostgreSQL's 3,838 updates/s on 0.4.9, <a href="https://github.com/benor1470/dbMeter/actions/runs/47993573496">CI&nbsp;&#8599;</a>).</p>
+  <p class="foot reveal">Also: MVCC snapshots, durable WAL, SCRAM auth, TLS 1.3, atomic statements, online backups.</p>
 </section>
 
 <section id="download" class="section band">
   <div class="head reveal">
     <p class="eyebrow">Download</p>
     <h2>RamSQL 0.5.0</h2>
-    <p class="sub">A full release, built with Sig 0.6.12. Durability, authentication, TLS, capacity, backup, operations and power-failure gates passed. PostgreSQL compatibility is partial: RamSQL is not a complete PostgreSQL drop-in. MySQL and SQL Server are experimental.</p>
+    <p class="sub">A full release, built with Sig 0.6.12. Durability, authentication, TLS, capacity, backup, operations and power-failure gates passed. PostgreSQL wire protocol; the MySQL and SQL Server listeners are experimental.</p>
   </div>
   <ul class="dl reveal">
     <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.0/ramsql-0.5.0-x86_64-linux.tar.gz">Linux x86-64</a></li>

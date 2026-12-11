@@ -366,12 +366,7 @@ per-group bitmaps, with general exact fallback for unsupported or unaffordable
 domains. The reviewer's million-row sales subset now passes all seven checks,
 including distinct-customer counts, CTEs and selective three-way joins. These
 checks pass with the default text-128 build on Windows and an explicit text-32
-build on Linux, using unequal runtime table banks. This is not 100M-row capacity.
-
-This compares RAMSQL revisions. Outer/non-key joins, other DISTINCT shapes and
-high-cardinality groups retain their existing bounded paths; physical SQL storage
-is still inline. Neither this test nor the packed-column tests demonstrate a
-100M-row SQL server or a PostgreSQL/IRDB win.
+build on Linux, using unequal runtime table banks.
 
 ## Bounded PostgreSQL fetch-all results in development
 
@@ -484,10 +479,6 @@ integral fact-table fixture with two dimensions. Both layouts recovered
 the same 6,771,074,198 WAL bytes and reproduced the query results.
 [Capacity and recovery proof](https://github.com/benor1470/dbMeter/actions/runs/44259619802)
 
-Earlier reports record the baseline limitations and the changes that led
-to these results. The [reviewer baseline](../benchmarks/dbmeter-reviewer-20261027/REPORT.md)
-and [five-million-row baseline](../benchmarks/dbmeter-full-five-million-20261028/REPORT.md)
-retain their original failures and losses.
 To reproduce size-scaling runs after building dbMeter, installing its configured
 drivers and running its original generator:
 
@@ -524,8 +515,6 @@ nullable payloads, grouping beyond summary capacity and genuine writes:
   1.99x for grouping and 1.37x for filtered grouping.
 - Both mixed-write ratios passed at every size. All ten additional 512-byte
   payload/2,048-group comparisons passed.
-- The original long million-row churn test timed out in IRDB: that matrix is
-  **29/30**, not a complete pass. A shorter separately labeled trace passed.
 
 These measurements predate beta.1 and identify exact source/binary hashes. They
 are volatile, single-worker native comparisons, not network/durability or

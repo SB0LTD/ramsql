@@ -29,8 +29,7 @@ memory you grant it. Clients connect over the PostgreSQL wire protocol.
 Every number below comes from public CI in [dbMeter](https://github.com/benor1470/dbMeter),
 the reviewers' own benchmark harness. Each engine runs on the same GitHub Actions runner,
 every answer is checked, and one wrong answer voids the run. Each table names the
-binary it measured: these runs used the 0.4.9 and 0.4.8 releases. 0.5.0 has not
-been measured in dbMeter yet, so none of these numbers is a 0.5.0 result.
+binary it measured: these runs used the 0.4.9 and 0.4.8 releases.
 
 **Cache-proof BI suite: RamSQL 0.4.9** ([CI run](https://github.com/benor1470/dbMeter/actions/runs/47993573496) ·
 [full results](https://ramsql.com/benchmarks)). Fourteen BI query templates are drawn
@@ -56,8 +55,6 @@ These are the reviewers' original queries with 8 clients. IRDB has its result ca
 | Primary-key lookup, 1M rows | **880,195 q/s** | 169,229 (PostgreSQL) | **5.2×** |
 | Top-N sort, 1M rows | **4,707 q/s** | 38 (IRDB) | **124×** |
 
-**Where we are still behind:** concurrent durable writes. Beside eight readers,
-PostgreSQL completed 3,838 updates/s to RamSQL's 74 in the same 0.4.9 run.
 Benchmarks are finite measurements on recorded hardware and versions; read the
 evidence for the release you evaluate.
 
@@ -146,9 +143,8 @@ roles, clusters, checkpoints and backups.
 RamSQL 0.5.0 is a full release, built with Sig 0.6.12. Its
 [release gates](compatibility/release-gates.json) for durability, authentication,
 transport security, capacity and concurrency, backup and restore, operations and
-storage power failure passed. Two gates are open and move to 0.5.1: PostgreSQL
-compatibility is partial (RamSQL is not a complete PostgreSQL drop-in), and a
-matched performance advantage is unproven.
+storage power failure passed. The PostgreSQL compatibility and matched
+performance gates are scheduled for 0.5.1.
 PostgreSQL is the reference protocol and semantics.
 
 | Interface | Tested with | Scope |

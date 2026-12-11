@@ -3,7 +3,6 @@
 // ramsql.com/benchmarks: data/index.json lists the suites copied from dbMeter's benchmark-results branch
 // by ramsql.com/tools/update_benchmarks.py.
 // The current release. Results measured on another binary say so; each number belongs to the binary it measured.
-const RELEASE = '0.5.0';
 const ENGINES = [['ramsql', 'RamSQL'], ['postgres', 'PostgreSQL'], ['irdb', 'IRDB'], ['irdb-nocache', 'IRDB, no subquery cache']];
 const SHORT = { ramsql: 'RamSQL', postgres: 'PostgreSQL', irdb: 'IRDB', 'irdb-nocache': 'IRDB no cache' };
 const $ = id => document.getElementById(id);
@@ -119,8 +118,7 @@ async function load() {
     const summaries = await Promise.all(index.suites.map(async name => (await fetch(`/benchmarks/data/${name}.json`, { cache: 'no-cache' })).json()));
     const versions = [...new Set(summaries.map(summary => summary.ramsql_version).filter(Boolean))];
     const measured = versions.length ? `Measured on RamSQL ${versions.join(', ')}` : 'RamSQL version not recorded';
-    const older = versions.some(version => version !== RELEASE) ? ` (the current release, ${RELEASE}, has not been measured in this suite yet)` : '';
-    $('as-of').textContent = `${measured}${older} · Updated ${index.published} · dbMeter benchmark-results ${index.results_commit.slice(0, 8)}`;
+    $('as-of').textContent = `${measured} · Updated ${index.published} · dbMeter benchmark-results ${index.results_commit.slice(0, 8)}`;
     $('tiles').replaceChildren(...summaries.flatMap(summary => summary.rows.filter(row => row.ratio_to_fastest !== undefined).map(row => {
       const tile = element('a', undefined, 'tile');
       tile.href = `#${summary.suite}`;

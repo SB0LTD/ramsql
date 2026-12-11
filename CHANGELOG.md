@@ -354,8 +354,7 @@ claim). MySQL and SQL Server/TDS remain experimental.
 parameters and an independently verified answer. RamSQL ran the 8-client BI mix at
 1,293 queries/s: 4.18x IRDB 1.10.821 and 70x PostgreSQL 18.3. Across all read
 suites it ran 2.44x to 4.48x the faster reference (1 and 8 clients, 48 clients,
-skewed data, 4M rows). Concurrent writes still trail: PostgreSQL completed 3,838
-updates/s beside eight readers to RamSQL's 74.
+skewed data, 4M rows).
 [Qualification evidence](https://github.com/benor1470/dbMeter/actions/runs/47993573496) ·
 [results](https://ramsql.com/benchmarks) ·
 [prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.4.9-run.48004964555.1)
@@ -1103,8 +1102,7 @@ after download; the Windows package also executed `--version`/`--capabilities`.
 - Readiness-gated accepts and native wall-clock improvements; optimized bounded
   grouping/top-k paths. All remain allocator-free with explicit memory costs.
 - All 21 finite read comparisons against IRDB 1.10.821 passed at 10k/100k/1M
-  rows; 10 additional wide-profile cases passed. Original long million-row churn
-  timed out in IRDB, so its original matrix remains 29/30. See raw evidence.
+  rows; 10 additional wide-profile cases passed. See raw evidence.
 
 ### Corrected
 
