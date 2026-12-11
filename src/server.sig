@@ -851,6 +851,29 @@ const Reader=struct {
     values_high:usize=0,
     values_at:i64=0,
     surplus:Surplus=.{},
+    /// Query workspace (cells and refs) at the start of `scratch`. Where the
+    /// platform can measure resident pages (page_region.resident_tracking),
+    /// a reader is charged only reader_work_charge of it at admission, like
+    /// a client's result region (PERF-06): its pages past that are touched
+    /// only by statements that need them, are charged as `work_surplus`
+    /// while resident and return once the reader is idle (PERF-16). The
+    /// full charge of every reader's workspace (1.3 GB with --work-rows
+    /// 262144 at 16M rows) left no room for parallel readers beside a
+    /// large table, so every read queued on one lane.
+    work_bytes:usize=0,
+    work_charge:usize=0,
+    work_surplus:Surplus=.{},
+    /// Workspace bytes resident at the last measurement (an upper bound
+    /// since), and the fault counters and lane grants then: a page becomes
+    /// resident only through a minor fault, so a read that faulted no more
+    /// than the slack allows needs no measurement.
+    work_resident:usize=0,
+    work_faults:u64=0,
+    work_process_faults:u64=0,
+    work_lane_grants:u64=0,
+    work_at:i64=0,
+    /// mincore vector of the measurements, one byte per page of a 16 MiB chunk.
+    resident_vector:[4096]u8=undefined,
     fn provision(self:*Reader) !void {
         if(self.context!=null) return;
         lockMemory();defer unlockMemory();
@@ -861,7 +884,8 @@ const Reader=struct {
         // The value scratch is charged like a client's result values: only
         // a statement that builds large values touches it, the machine
         // sampler sees those pages, and releaseValues returns them.
-        try self.scratch.reserveCharged(&memory_ledger,try readerScratchBytes(workspace,selected_reader_value_bytes),workspace);
+        const work_charge=if (comptime pages.resident_tracking) @min(workspace,reader_work_charge) else workspace;
+        try self.scratch.reserveCharged(&memory_ledger,try readerScratchBytes(workspace,selected_reader_value_bytes),work_charge);
         errdefer self.scratch.close() catch @panic("lost failed reader scratch");
         const contexts=try self.metadata.memory.view(Raw.ReadContext,0,1);
         // Freshly mapped, so all zero: only the non-zero defaults are written.
@@ -876,7 +900,52 @@ const Reader=struct {
         contexts[0].workspace.query.lanes = if (lanes.count == 0) null else
             .{ .ptr = &lanes, .helpers = lanes.count, .run = &@TypeOf(lanes).runOpaque };
         self.value_offset=if (selected_reader_value_bytes != 0) workspace else 0;
+        self.work_bytes=workspace;self.work_charge=work_charge;self.work_resident=0;
+        self.markWork();
         self.context=&contexts[0];
+    }
+    /// Fault counters and lane grants of a measured (or empty) workspace.
+    fn markWork(self:*Reader) void {
+        if (comptime !pages.resident_tracking) return;
+        self.work_faults=pages.minorFaults(.thread) orelse 0;
+        self.work_process_faults=pages.minorFaults(.process) orelse 0;
+        self.work_lane_grants=lanes.granted.load(.monotonic);
+    }
+    /// After each read: charge the workspace pages resident past the
+    /// admission charge as a surplus, or return them at once when the
+    /// ledger is full, so the ledger never undercounts.
+    fn settleWork(self:*Reader) void {
+        if (comptime !pages.resident_tracking) return;
+        if (self.work_charge>=self.work_bytes) return;
+        // Helper lanes fault on their own threads: when any statement ran
+        // helpers since the last measurement, count the whole process's
+        // faults (an overcount only measures sooner).
+        const helpers=lanes.granted.load(.monotonic)!=self.work_lane_grants;
+        const now_faults=(if (helpers) pages.minorFaults(.process) else pages.minorFaults(.thread)) orelse ~@as(u64,0);
+        const base=if (helpers) self.work_process_faults else self.work_faults;
+        const faults=now_faults-|base;
+        const covered=self.work_charge+self.work_surplus.bytes;
+        const room=covered-|self.work_resident;
+        if (faults<=room/pages.huge_page_bytes) {
+            if (self.work_surplus.bytes!=0) self.work_at=activityClock();
+            return;
+        }
+        self.work_resident=pages.residentBytes(&self.scratch.memory,0,self.work_bytes,&self.resident_vector) orelse self.work_bytes;
+        self.markWork();
+        if (self.work_resident<=self.work_charge) return;
+        self.work_at=activityClock();
+        if (!self.work_surplus.cover(self.work_resident-self.work_charge)) self.discardWork();
+    }
+    /// Return the workspace pages past the admission charge (its scratch
+    /// is per statement: nothing in it outlives the read).
+    fn discardWork(self:*Reader) void {
+        if (comptime !pages.resident_tracking) return;
+        const keep=std.mem.alignForward(usize,self.work_charge,pages.pageSize());
+        if (keep<self.work_bytes) self.scratch.memory.discard(keep,self.work_bytes-keep) catch {};
+        noteReleased(self.work_resident-|self.work_charge);
+        self.work_resident=pages.residentBytes(&self.scratch.memory,0,self.work_bytes,&self.resident_vector) orelse self.work_charge;
+        self.markWork();
+        self.work_surplus.drop();
     }
     /// After a read that built more than the response charge of large
     /// values, return those scratch pages (PERF-16).
@@ -894,6 +963,7 @@ const Reader=struct {
     }
     /// Called every reactor pass: return the value pages once idle.
     fn releaseIdleValues(self:*Reader,now:i64) void {
+        if(self.work_surplus.bytes!=0 and now-self.work_at>=idle_release_ns) self.discardWork();
         if(self.values_high==0 or now-self.values_at<idle_release_ns) return;
         const bytes=self.scratch.memory.bytes;
         if(self.value_offset!=0 and bytes.len>self.value_offset) {
@@ -905,6 +975,8 @@ const Reader=struct {
     }
     fn close(self:*Reader) void {
         self.surplus.drop();
+        self.work_surplus.drop();
+        self.work_bytes=0;self.work_charge=0;self.work_resident=0;
         self.values_high=0;
         lockMemory();defer unlockMemory();
         self.context=null;
@@ -1484,7 +1556,7 @@ const Client = struct {
         if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = self.connection.primaryKeyPlans();
         // Protocol Describe may lend stack-local interpolation text. No plan
         // or source reference survives the complete codec call or worker reuse.
-        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();
+        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();reader.settleWork();
             if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = null;}
         self.cancel_request.store(0,.release);
         self.connection.execution.reset(store.max_query_work);
@@ -2617,6 +2689,10 @@ fn noteReleased(bytes: usize) void {
     if (page != 0) reactor_stats.pages_released += (bytes + page - 1) / page;
 }
 const client_output_charge: usize = 1024 * 1024;
+/// Admission charge of a reader's query workspace where resident pages can
+/// be measured (Reader.work_charge): the pages a typical read touches.
+const reader_work_charge: usize = 64 * 1024 * 1024;
+
 
 fn clientResultCharge(rows: usize) !usize {
     return @min(try Raw.Result.rowBytes(rows), try Raw.Result.rowBytes(@min(rows, client_result_charge_rows)));
@@ -4341,8 +4417,11 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
     const client = try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0);
     const client_total = try std.math.mul(u64, client.rounded, options.max_clients);
     const worker_total = if (options.workers <= 1) 0 else blk: {
-        // The value scratch is reserved but not charged (Reader.provision).
-        const scratch = try Raw.ReadContext.backingBytesFor(options.work_rows, plan.refs);
+        // The value scratch is reserved but not charged, and the workspace
+        // only up to reader_work_charge where resident pages are measured
+        // (Reader.provision).
+        const workspace = try Raw.ReadContext.backingBytesFor(options.work_rows, plan.refs);
+        const scratch = if (comptime pages.resident_tracking) @min(workspace, reader_work_charge) else workspace;
         const worker = try machine_capacity.startupCharges(&.{ @sizeOf(Raw.ReadContext), scratch }, 0);
         break :blk try std.math.mul(u64, worker.rounded, options.workers);
     };
