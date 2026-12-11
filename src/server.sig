@@ -1052,6 +1052,15 @@ const Client = struct {
     admitted_at: i64 = 0,
     /// A statement of this client is parked on a lock.
     blocked: bool = false,
+    /// Group commit with a flusher thread: this client's COMMIT is staged
+    /// (appended, invisible, locks held) and waits for the WAL to be
+    /// durable through this sequence. Its reply is kept unsent in
+    /// `pending_reply` and no further frame of this client runs; the
+    /// reactor serves its other clients meanwhile (resumeCommit).
+    commit_wait: u64 = 0,
+    pending_reply: Reply = undefined,
+    /// The reactor whose `parked` count this parked commit holds.
+    commit_reactor: ?*Reactor = null,
     cancel_secret: u32 = 0,
     /// notification_sequence when this idle client last drained NOTIFY.
     notify_seen: u64 = 0,
@@ -1077,6 +1086,7 @@ const Client = struct {
     /// store lock and drain its own queue (the codec writes nothing inside a
     /// transaction block, where delivery waits for ReadyForQuery).
     fn deliverNotifications(self: *Client) void {
+        if (self.commit_wait != 0) return;
         if (self.protocol != .postgres or self.blocked or self.closing or self.output_len != 0 or self.input_len != 0) return;
         if (cluster_options.database_cluster and self.database_binding == null) return;
         if (!cluster_options.database_cluster and notification_sequence.load(.acquire) == self.notify_seen) return;
@@ -1090,6 +1100,7 @@ const Client = struct {
     }
 
     fn close(self: *Client) void {
+        self.settleParkedCommit();
         if (mapped_local_plans.len != 0) self.localPlan().clear();
         // A connection closed during COPY FROM returns its row buffers.
         if (self.protocol == .postgres) self.session.postgres.releaseCopyLines();
@@ -1162,6 +1173,7 @@ const Client = struct {
     }
 
     fn expireSessionTimeout(self: *Client, now: i64) void {
+        if (self.commit_wait != 0) return;
         const deadline = self.sessionDeadline() orelse return;
         if (now < deadline) return;
         const transaction_expired = self.connection.transactionDeadline() == deadline;
@@ -1243,6 +1255,7 @@ const Client = struct {
     }
 
     fn dispatch(self: *Client) !void {
+        if (self.commit_wait != 0) return;
         if (self.blocked or self.output_sent != 0 or self.closing or (self.input_len == 0 and !self.connection.copyBlocked() and !self.queuedSimpleQuery())) return;
         if (self.upgrade != null) return;
         if (self.protocol == .mssql and self.transport == null and tls_slots.len != 0 and
@@ -1327,8 +1340,61 @@ const Client = struct {
             maybeCheckpoint();
             unlockStore();
             locked = false;
+            const target = self.connection.stagedSequence();
+            // Park this commit, not the reactor, when the request is
+            // complete (nothing of it runs after the commit): the flusher
+            // makes it durable with every commit staged meanwhile and wakes
+            // this reactor, which serves its other clients until then.
+            // A reactor serving this connection alone loses nothing by
+            // waiting in place, and saves the two thread handoffs.
+            if (current_reactor) |here| if (group_flusher.started and here.waker.opened() and here.set_len > 1 and reply.consumed != 0 and
+                !self.queuedSimpleQuery() and !(self.protocol == .postgres and self.session.postgres.continuingResponse()) and
+                persistence.durable.load(.seq_cst) < target and !persistence.flush_failed.load(.acquire))
+            {
+                self.commit_wait = target;
+                self.pending_reply = reply;
+                self.commit_reactor = here;
+                _ = here.parked.fetchAdd(1, .seq_cst);
+                group_flusher.signal.notify();
+                return;
+            };
             try self.settleCommit();
         }
+        try self.finishReply(reply);
+    }
+
+    /// A parked commit whose record is durable (or whose flush failed):
+    /// publish it under the gate and release its kept reply. False while
+    /// the flush is still pending.
+    fn resumeCommit(self: *Client) !bool {
+        if (self.commit_wait == 0) return true;
+        if (persistence.durable.load(.seq_cst) < self.commit_wait and !persistence.flush_failed.load(.acquire)) return false;
+        self.unpark();
+        releaseLane();
+        try self.settleCommit();
+        try self.finishReply(self.pending_reply);
+        return true;
+    }
+
+    /// Settle a parked commit before its connection goes away: the staged
+    /// transaction must still publish (or fail) with its record.
+    fn settleParkedCommit(self: *Client) void {
+        if (self.commit_wait == 0) return;
+        self.unpark();
+        releaseLane();
+        self.settleCommit() catch {};
+    }
+
+    fn unpark(self: *Client) void {
+        self.commit_wait = 0;
+        if (self.commit_reactor) |reactor| _ = reactor.parked.fetchSub(1, .seq_cst);
+        self.commit_reactor = null;
+    }
+
+    /// The protocol bookkeeping of one handled request, once its reply may
+    /// be sent (after a staged commit is durable and published).
+    fn finishReply(self: *Client, reply: Reply) !void {
+        const output = self.output[self.output_len..];
         if (reply.consumed > self.input_len or reply.written > output.len) return error.InvalidReply;
         self.noteProtocolProgress(reply);
         if (reply.blocked) {
@@ -1752,6 +1818,10 @@ const Client = struct {
     }
 
     fn flush(self: *Client) !void {
+        // A parked commit's reply was encoded after the output queued
+        // before it (earlier results of the same request): all of it stays
+        // in place, unsent, until the commit is durable (resumeCommit).
+        if (self.commit_wait != 0) return;
         if (self.transport) |transport| {
             const result = try transport.flush(self.socket, self.output[self.output_sent..self.output_len], self.closing);
             if (result.sent) self.touched = monotonicClock();
@@ -1823,7 +1893,7 @@ const Client = struct {
     /// entry (read interest only) is what a full pass would build.
     fn settled(self: *const Client) bool {
         if (self.protocol == .postgres and self.session.postgres.continuingResponse()) return false;
-        return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and
+        return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and self.commit_wait == 0 and
             self.output_len == 0 and !self.blocked and !self.closing and (if (self.transport) |transport| transport.quiescent() else true);
     }
 
@@ -1834,6 +1904,7 @@ const Client = struct {
     }
 
     fn wantsWrite(self: *const Client) bool {
+        if (self.commit_wait != 0) return false;
         if (self.output_len != 0) return true;
         if (self.transport) |transport| return self.closing or transport.needsWrite();
         return false;
@@ -1871,7 +1942,7 @@ const Client = struct {
     /// The bounded protocol turn after a receive into a buffer that was
     /// `empty` before it (receiveReady, or a reactor spin probe).
     fn dispatchReceived(self: *Client, empty: bool) !void {
-        if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or
+        if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or self.commit_wait != 0 or
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
         const owner = self.reader;
@@ -1894,6 +1965,21 @@ const Client = struct {
             if (!transport.established()) {
                 self.flush() catch self.close();
                 return self.socket != tcp.invalid_socket and transport.more and !transport.needsWrite();
+            }
+        }
+        if (self.commit_wait != 0) {
+            const owner = self.reader;
+            if (owner) |reader| execution_activity.enter(reader.slot);
+            const resumed = self.resumeCommit();
+            if (owner) |reader| execution_activity.leave(reader.slot);
+            if (resumed) |done| {
+                // Still flushing: the flusher wakes this reactor's wait.
+                if (!done) return false;
+            } else |err| {
+                releaseLane();
+                dispatchFailed(self, err);
+                self.close();
+                return false;
             }
         }
         if (!self.closing and self.terminateRequested()) self.applyTerminate(self.output_len);
@@ -2113,11 +2199,72 @@ const GroupCommit = struct {
             self.flushing = false;
             self.mutex.unlock();
             self.signal.notify();
+            wakeParkedCommits();
             _ = try flushed;
         }
     }
 };
 var group_commit: GroupCommit = .{};
+
+/// After a flush (or a failed one): wake every reactor holding a parked
+/// commit, so it publishes and replies without waiting out its poll.
+fn wakeParkedCommits() void {
+    for (reactors[0..reactor_count]) |*reactor| {
+        if (reactor.parked.load(.seq_cst) != 0) reactor.waker.notify();
+    }
+}
+
+/// Group commit's flusher (with several reactors): flushes whatever is
+/// appended and not yet durable, one fsync for every commit staged before
+/// it starts, so reactors park commits instead of waiting in the flush.
+const GroupFlusher = struct {
+    thread: threads.Thread = .{},
+    signal: threads.Signal = .{},
+    started: bool = false,
+    stop: std.atomic.Value(bool) = .init(false),
+    stack: ?resource_budget.Token = null,
+};
+var group_flusher: GroupFlusher = .{};
+
+fn startGroupFlusher() !void {
+    if (!threads.available) return error.UnsupportedPlatform;
+    const flusher = &group_flusher;
+    flusher.stack = try memory_ledger.acquire(worker_budget_each);
+    errdefer {
+        memory_ledger.release(flusher.stack.?) catch @panic("lost group flusher grant");
+        flusher.stack = null;
+    }
+    flusher.stop.store(false, .release);
+    try flusher.thread.start(&groupFlusherEntry, null);
+    flusher.started = true;
+}
+
+/// After every reactor is gone (no client can park a commit any more).
+fn stopGroupFlusher() void {
+    const flusher = &group_flusher;
+    if (!flusher.started) return;
+    flusher.stop.store(true, .release);
+    flusher.signal.notify();
+    flusher.thread.join() catch @panic("cannot release the group flusher");
+    flusher.started = false;
+    if (flusher.stack) |token| memory_ledger.release(token) catch @panic("lost group flusher grant");
+    flusher.stack = null;
+}
+
+fn groupFlusherEntry(_: ?*anyopaque) void {
+    const flusher = &group_flusher;
+    while (!flusher.stop.load(.acquire)) {
+        const epoch = flusher.signal.epoch.load(.acquire);
+        const upto = persistence.appended.load(.acquire);
+        if (upto > persistence.durable.load(.acquire) and !persistence.flush_failed.load(.acquire)) {
+            // A failure is recorded in flush_failed: each parked commit
+            // then settles as failed (settleCommit).
+            group_commit.wait(upto) catch {};
+            continue;
+        }
+        flusher.signal.wait(epoch, 100);
+    }
+}
 
 /// Only called with the writer gate held. A failed staging attempt leaves
 /// the old WAL authoritative. An uncertain manifest switch closes writes.
@@ -2736,6 +2883,8 @@ const read_ended: i64 = std.math.minInt(i64);
 /// The client whose statement this thread runs on the serialized lane of
 /// the single-reactor server (pollInterrupts asks its socket).
 threadlocal var running_client: ?*Client = null;
+/// The reactor running on this thread (null elsewhere).
+threadlocal var current_reactor: ?*Reactor = null;
 
 fn responseBytes(rows: usize) !usize {
     const required = @max(try PG.responseCapacityFor(rows), @max(try MySQL.responseCapacityFor(rows), try TDS.responseCapacityFor(rows)));
@@ -3466,6 +3615,11 @@ const Reactor = struct {
     settled: bool = false,
     inline_listener: tcp.Socket = tcp.invalid_socket,
     inline_clients: usize = 0,
+    /// Group commit: commits of this reactor's clients waiting for their
+    /// flush, and the wakeup the flusher sends when one lands (the wait
+    /// polls it beside the sockets while `parked` is nonzero).
+    waker: tcp.Waker = .{},
+    parked: std.atomic.Value(u32) = .init(0),
 
     const min_spin_window_ns: i64 = 8000;
     /// Upper bound between full passes (timers, cancels, notifications,
@@ -3493,6 +3647,12 @@ const Reactor = struct {
             const listener = if (overflowRoom(start) and !lifecycle.requested()) self.inline_listener else tcp.invalid_socket;
             if (try waitServer(listener, sockets, readable, writable, timeout_ms))
                 self.set_built = start - full_pass_interval_ns;
+            return;
+        }
+        if (self.parked.load(.seq_cst) != 0) {
+            // A commit waits for its flush: sleep on the sockets and the
+            // waker together (no spinning), however long the flush takes.
+            if (try waitServer(self.waker.receiver, sockets, readable, writable, timeout_ms)) self.waker.drain();
             return;
         }
         if (timeout_ms != 0 and self.spin_window_ns != 0 and start - self.last_io < self.spin_window_ns) {
@@ -3562,6 +3722,8 @@ const Reactor = struct {
     }
 
     fn run(self: *Reactor, comptime local_admission: bool) !void {
+        current_reactor = self;
+        defer current_reactor = null;
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
         const first_slot = if (self.locality_enabled) 0 else self.index;
@@ -3661,7 +3823,7 @@ const Reactor = struct {
                     }
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
-                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, now)) continue;
+                    if (comptime locality_available) if (observe_locality and client.commit_wait == 0 and placement.migrate(self, client, now)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
@@ -3758,6 +3920,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         reactor_stop.store(true, .release);
         for (reactors[0..started]) |*reactor| reactor.signal.notify();
         for (reactors[0..started]) |*reactor| reactor.thread.join() catch @panic("cannot release live reactor ownership");
+        for (reactors[0..reactor_count]) |*reactor| reactor.waker.close();
     }
     for (reactors[0..reactor_count], 0..) |*reactor, index| {
         reactor.* = .{
@@ -3766,6 +3929,10 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
             .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000,
             .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000,
         };
+        // Without a waker this reactor's commits wait for their flush in
+        // place (settleCommit), as without the flusher.
+        if (group_flusher.started) reactor.waker.open() catch |err|
+            dataNotice(@errorName(err), " (no commit waker; this reactor's commits wait for their flush)\n");
     }
     for (reactors[0..reactor_count]) |*reactor| {
         try reactor.thread.start(&Reactor.entry, reactor);
@@ -5626,7 +5793,11 @@ fn runServer(requested: Options) !void {
     defer stopRotationWorker();
     // Writers share one gate only with several reactors: there, durable
     // commits flush outside it in batches (group commit).
-    if (options.workers > 1 and !options.database_cluster and !options.memory) persistence.enableGroupCommit();
+    if (options.workers > 1 and !options.database_cluster and !options.memory) {
+        persistence.enableGroupCommit();
+        startGroupFlusher() catch |err| dataNotice(@errorName(err), " (no group flusher; commits wait for their flush on the reactor)\n");
+    }
+    defer stopGroupFlusher();
     // A single database checks every configured login role at startup. In a
     // cluster each database has its own roles: a credential whose role a
     // database lacks fails there at login, like an unknown user.
