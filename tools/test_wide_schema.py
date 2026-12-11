@@ -408,8 +408,8 @@ def main():
     report = dict(suite='wide-schema', tables=caps['tables'], columns=caps['columns'], database_bytes=caps['database_bytes'],
                   table_memory_bytes=caps['table_memory_bytes'], schema_memory_bytes=caps['schema_memory_bytes'],
                   backing_bytes=caps['backing_bytes'], new_table_bank_bytes=caps['new_table_bank_bytes'])
-    explicit = capabilities(binary, '--table-memory', '64MiB', '--schema-memory', '96MiB', '--initial-rows', '16')
-    check(explicit['table_memory_bytes'] == 64 << 20 and explicit['schema_memory_bytes'] == 96 << 20 and explicit['initial_rows'] == 16, 'explicit regions')
+    explicit = capabilities(binary, '--table-memory', '64MiB', '--schema-memory', '128MiB', '--initial-rows', '16')
+    check(explicit['table_memory_bytes'] == 64 << 20 and explicit['schema_memory_bytes'] == 128 << 20 and explicit['initial_rows'] == 16, 'explicit regions')
     refused = subprocess.run([str(binary), '--capabilities', '--schema-memory', '1MiB'], capture_output=True, text=True, timeout=60)
     check(refused.returncode != 0, 'a schema region without room for the catalog was accepted')
     with tempfile.TemporaryDirectory(prefix='ramsql-wide-') as directory:
