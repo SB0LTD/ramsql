@@ -15,7 +15,7 @@ permissions:
 jobs:
   postgres-inventory:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       TZ: UTC
     steps:
@@ -68,6 +68,22 @@ jobs:
           python tools/test_postgres_inventory.py --binary sig-out/bin/ramsql \
             --harness .sig-cache/inventory-zpm/tests/sql_conformance \
             --work-dir qualification/postgres-inventory
+      - name: Require every in-scope PostgreSQL 18 feature at the pinned ZPM
+        # The 755-record sql_features.txt scoreboard (tests/sql_conformance/
+        # postgres18_feature_status.json): every in-scope feature's probes,
+        # recorded from native PostgreSQL 18.7, run through the PostgreSQL
+        # wire session of this exact ZPM revision.
+        working-directory: .sig-cache/inventory-zpm
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/qualification/postgres-features"
+          "$SIG" build run-contract-sql-features -Doptimize=ReleaseSafe -j2 2>&1 | tee "$GITHUB_WORKSPACE/qualification/postgres-features/contract.log"
+          python - "$GITHUB_WORKSPACE/qualification/postgres-features/totals.json" <<'PY'
+          import json, sys
+          status = json.load(open('tests/sql_conformance/postgres18_feature_status.json'))
+          json.dump({'revision': '${{ steps.zpm.outputs.revision }}', 'totals': status['totals']}, open(sys.argv[1], 'w'), indent=2)
+          print(json.dumps(status['totals']))
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
