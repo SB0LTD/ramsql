@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  RamSQL under launchd (example). Install the binary as /usr/local/bin/ramsql,
+  create /usr/local/var/ramsql (owned by the user below, mode 0700), the SCRAM
+  verifier (create_verifier.py) and the WAL once (the first start with the
+  create-data option, OPERATIONS.md "Installation and startup"), then copy this file to
+  /Library/LaunchDaemons/com.sb0.ramsql.plist (root:wheel, 0644) and run
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.sb0.ramsql.plist
+  Stop: sudo launchctl bootout system/com.sb0.ramsql (SIGTERM: sessions end
+  with FATAL 57P01, the WAL closes, exit 0). ExitTimeOut bounds the wait
+  before launchd sends SIGKILL; the next start recovers from the WAL.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.sb0.ramsql</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/ramsql</string>
+        <string>--serve</string>
+        <string>--data</string>
+        <string>/usr/local/var/ramsql/ramsql.wal</string>
+        <string>--auth-user</string>
+        <string>postgres</string>
+        <string>--auth-verifier-file</string>
+        <string>/usr/local/var/ramsql/postgres.verifier</string>
+        <string>--port</string>
+        <string>5432</string>
+        <string>--pid-file</string>
+        <string>/usr/local/var/ramsql/ramsql.pid</string>
+    </array>
+    <key>UserName</key>
+    <string>_ramsql</string>
+    <key>WorkingDirectory</key>
+    <string>/usr/local/var/ramsql</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+    <key>StandardErrorPath</key>
+    <string>/usr/local/var/log/ramsql.log</string>
+    <key>StandardOutPath</key>
+    <string>/usr/local/var/log/ramsql.log</string>
+</dict>
+</plist>

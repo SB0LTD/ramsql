@@ -81,8 +81,8 @@ pub fn main(init: std.process.Init) !void {
     try check(restored_result.sequence == 3);
     var restored_connection: Store.Connection = .{ .store = &restored_store, .id = 2 };
     try restored_connection.execute("SELECT * FROM t", &result);
-    try check(result.row_count == 2 and std.mem.eql(u8, result.rows[0].cells[1].text.slice(), "restorable"));
-    try check(result.rows[1].cells[0].integer == 3 and std.mem.eql(u8, result.rows[1].cells[1].text.slice(), "committed"));
+    try check(result.row_count == 2 and std.mem.eql(u8, result.row(0)[1].text.slice(), "restorable"));
+    try check(result.row(1)[0].integer == 3 and std.mem.eql(u8, result.row(1)[1].text.slice(), "committed"));
     restored.close();
     // A missing offline source fails without creating an empty database.
     var missing: Persistence = .{};

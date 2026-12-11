@@ -176,7 +176,8 @@ jobs:
           # An explicit target selects the portable CPU baseline, never the
           # build runner's native ISA. Pinned build support honors no-libc.
           args+=(-Dtarget="$TARGET_TRIPLE" -Dintegral-version-banks=true)
-          args+=(-Dtables=32 -Dcolumns=9 -Dtext-bytes=200)
+          # Table banks (the default): 4,096 tables and 1,600 columns.
+          args+=(-Dtext-bytes=200)
           if [[ "$TARGET_SLUG" == *-linux || "$TARGET_SLUG" == *-windows ]]; then
             args+=(-Dlink-libc=false)
           fi
@@ -325,7 +326,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Build, execute and package both native image formats on the verified QEMU host
+      - name: Build, verify and package the SB0X server and the SB0K UART image
         shell: bash
         run: |
           set -euo pipefail
@@ -333,12 +334,29 @@ jobs:
           expected="$(python -c 'import json,os;from pathlib import Path;print(json.loads((Path(os.environ["RUNNER_TEMP"])/"native-toolchain/toolchain.json").read_text())["compiler_sha256"])')"
           printf '%s  %s\n' "$expected" "$root/bin/sig" | sha256sum --check --strict -
           export SIG="$root/bin/sig" SIG_LIB_DIR="$root/lib"
+          # The SB0 channel session (src/platform/sb0_app.sig) keeps its
+          # QEMU run on the public SB0 ABI conformance fixture; it is not
+          # packaged, the SB0X release is the full server below.
+          channel=".sig-cache/release/sb0x-channel"
+          python tools/build_sb0.py --format sb0x --app channel --optimize ReleaseSmall --output "$channel/ramsql.sb0x"
+          python tools/test_sb0.py --format sb0x --image "$channel/ramsql.sb0x" --report "$channel/runtime-test.json"
           for format in sb0x sb0k; do
             slug="aarch64-sb0-$format"
             directory=".sig-cache/release/$slug"
             binary="$directory/bin/ramsql.$format"
-            python tools/build_sb0.py --format "$format" --optimize ReleaseSmall --output "$binary"
-            python tools/test_sb0.py --format "$format" --image "$binary" --report "$directory/runtime-test.json"
+            if [ "$format" = sb0x ]; then
+              # The full server (src/main.sig), build_sb0.py's default SB0X
+              # app. CI cannot boot Galaxy: test_sb0_server.py --evidence
+              # checks the header and Galaxy's loader limits and requires
+              # the committed Galaxy run to have tested this exact image.
+              python tools/build_sb0.py --format sb0x --optimize ReleaseSmall --output "$binary"
+              python tools/test_sb0_server.py --image "$binary" \
+                --evidence compatibility/evidence/sb0x-server-runtime.json --report "$directory/runtime-test.json"
+            else
+              # SB0K is always the UART session, executed here under QEMU.
+              python tools/build_sb0.py --format sb0k --app channel --optimize ReleaseSmall --output "$binary"
+              python tools/test_sb0.py --format sb0k --image "$binary" --report "$directory/runtime-test.json"
+            fi
             python tools/package_release.py package --target "$slug" --binary "$binary" --output "dist/$slug" \
               --revision "$SOURCE_REVISION" --source-date-epoch "$SOURCE_DATE_EPOCH" --optimize ReleaseSmall \
               --verification "$directory/runtime-test.json" --toolchain-manifest "$root/toolchain.json"
@@ -370,7 +388,8 @@ jobs:
     # Hosted artifacts still get tested when an independent native image fails.
     if: always() && needs.metadata.result == 'success' && !cancelled()
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    # Homebrew has no Intel macOS bottles: the TLS clients build from source there (~30 minutes).
+    timeout-minutes: ${{ matrix.slug == 'x86_64-macos' && 70 || 25 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.metadata.outputs.hosted_matrix) }}
@@ -406,12 +425,49 @@ jobs:
         run: python tools/test_cli.py --expect-integral-version-banks
       - name: Test native machine planning and PostgreSQL memory admission
         run: python tools/test_machine_capacity.py
+      - name: Require thousands of tables and 1600-column tables in table and schema memory
+        run: python tools/test_wide_schema.py
       - name: Test TCP framing, fairness and lifecycle
         run: python tools/test_server.py --integral-version-banks
       - name: Test PostgreSQL, MySQL and SQL Server client interoperability
         run: python tools/test_clients.py
       - name: Test authenticated PostgreSQL access
         run: python tools/test_auth.py
+      - name: Test MySQL and TDS password logins over TLS
+        run: python tools/test_auth_mysql_tds.py
+      - name: Install stock PostgreSQL and OpenSSL clients for TLS qualification
+        run: |
+          if ($env:RUNNER_OS -eq 'Windows') {
+            if ($env:PGBIN -and (Test-Path (Join-Path $env:PGBIN 'psql.exe'))) {
+              "$env:PGBIN" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            } else {
+              # Windows on Arm runners carry no PostgreSQL: the x64 client runs emulated.
+              $zip = Join-Path $env:RUNNER_TEMP 'pgsql.zip'
+              Invoke-WebRequest 'https://get.enterprisedb.com/postgresql/postgresql-18.1-1-windows-x64-binaries.zip' -OutFile $zip
+              Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'pg') -Force
+              (Join-Path $env:RUNNER_TEMP 'pg/pgsql/bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            }
+          } elseif ($env:RUNNER_OS -eq 'macOS') {
+            # Leave installed dependencies as they are: on Intel macOS every upgrade is a source build.
+            $env:HOMEBREW_NO_INSTALL_UPGRADE = '1'
+            $env:HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK = '1'
+            brew install libpq openssl@3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "$(brew --prefix libpq)/bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            "$(brew --prefix openssl@3)/bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          } elseif (-not (Get-Command psql -ErrorAction SilentlyContinue)) {
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Qualify PostgreSQL TLS (SSLRequest and direct) on the exact artifact
+        run: |
+          $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
+          foreach ($workers in 2, 4) {
+            python tools/test_postgres_tls.py --binary $binary --workers $workers --require-direct --require-key-update `
+              --scratch "$env:RUNNER_TEMP/release-tls-$workers" --report "runtime-evidence/tls-$env:TARGET_SLUG-$workers.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Test synchronous durability, corruption and crash recovery
         run: python tools/test_persistence.py --integral-prepared
 
@@ -430,6 +486,8 @@ jobs:
 
       - name: Require native worker shared-store and protocol safety on exact artifact
         run: python tools/test_workers.py
+      - name: Require consistent snapshots under mixed durable reads and writes on exact artifact
+        run: python tools/test_mixed_concurrency.py --seconds 20
       - name: Require bounded joined aggregates on the exact artifact
         run: python tools/test_streamed_joins.py
       - name: Require retained read paths and bounded results on the exact artifact
@@ -445,7 +503,7 @@ jobs:
         run: |
           python tools/package_release.py runtime-report --verification .sig-cache/verified-artifact.json `
             --report "runtime-evidence/runtime-$env:TARGET_SLUG.json" `
-            --tests tools/test_cli.py tools/test_server.py tools/test_clients.py tools/test_auth.py tools/test_persistence.py tools/test_checkpoint_runtime.py tools/test_capacity.py tools/test_beta.py tools/test_reviewer_runtime.py tools/test_workers.py tools/test_machine_capacity.py tools/test_streamed_joins.py tools/test_database_cluster.py tools/test_lazy_blocks.py tools/test_statement_reuse.py tools/test_pk_path.py tools/test_response_path.py tools/test_abandoned.py tools/test_result_streaming.py
+            --tests tools/test_cli.py tools/test_server.py tools/test_clients.py tools/test_auth.py tools/test_auth_mysql_tds.py tools/test_postgres_tls.py tools/test_persistence.py tools/test_checkpoint_runtime.py tools/test_capacity.py tools/test_beta.py tools/test_reviewer_runtime.py tools/test_workers.py tools/test_mixed_concurrency.py tools/test_wide_schema.py tools/test_machine_capacity.py tools/test_streamed_joins.py tools/test_database_cluster.py tools/test_lazy_blocks.py tools/test_statement_reuse.py tools/test_pk_path.py tools/test_response_path.py tools/test_abandoned.py tools/test_result_streaming.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
@@ -503,7 +561,7 @@ jobs:
   postgres-copy-batches:
     name: Qualify PostgreSQL COPY batches and backpressure
     needs: metadata
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

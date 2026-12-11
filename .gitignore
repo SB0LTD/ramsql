@@ -9,4 +9,6 @@ __pycache__/
 # Local durable database and credentials
 *.wal
 *.wal.*
+# Committed fixtures (tests/fixtures/upgrade-0.4.9: WALs written by 0.4.9)
+!tests/fixtures/**/*.wal
 *.verifier

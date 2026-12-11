@@ -14,6 +14,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 from threading import Event
 import time
 
@@ -67,7 +68,7 @@ def expect_close(port, request):
         client.sendall(request)
         try:
             response = client.recv(1)
-        except ConnectionResetError:
+        except (ConnectionResetError, ConnectionAbortedError):
             response = b""
         assert response == b"", response
 
@@ -98,9 +99,85 @@ def fragmented_ssl_request(port, ca, gss_first=False):
             assert payload[4:] == b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0", payload
 
 
+def tls_context(ca, alpn=None):
+    context = ssl.create_default_context(cafile=str(ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    if alpn is not None:
+        context.set_alpn_protocols(alpn)
+    return context
+
+
+def expect_no_plaintext(port, request):
+    """The server may answer a TLS alert record, never a PostgreSQL byte."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+        client.sendall(request)
+        response = b""
+        try:
+            while chunk := client.recv(64):
+                response += chunk
+        except (ConnectionResetError, ConnectionAbortedError):
+            pass
+        assert response == b"" or response[:1] == b"\x15", response
+
+
+def tls_refused(port, ca, alpn, ssl_request):
+    """A handshake the server must refuse (ALPN policy): no startup is read."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        if ssl_request:
+            raw.sendall(SSL_REQUEST)
+            assert raw.recv(1) == b"S"
+        try:
+            with tls_context(ca, alpn).wrap_socket(raw, server_hostname="localhost") as encrypted:
+                encrypted.sendall(STARTUP)
+                observed = encrypted.recv(1)
+        except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError):
+            return
+        raise AssertionError(f"TLS completed without the required ALPN policy: {observed!r}")
+
+
+def direct_startup(port, ca):
+    """PostgreSQL 17+ direct TLS: ClientHello first, ALPN "postgresql"."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        with tls_context(ca, ["postgresql"]).wrap_socket(raw, server_hostname="localhost") as encrypted:
+            assert encrypted.version() == "TLSv1.3"
+            assert encrypted.selected_alpn_protocol() == "postgresql"
+            encrypted.sendall(STARTUP)
+            tag, payload = receive(encrypted)
+            assert tag == b"R" and struct.unpack("!I", payload[:4]) == (10,)
+            assert payload[4:] == b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0", payload
+
+
+def libssl():
+    """The OpenSSL library a ctypes client can drive (KeyUpdate), or None."""
+    if sys.platform == "win32":
+        candidates = sorted(Path(sys.base_prefix, "DLLs").glob("libssl-3*.dll"))
+    elif sys.platform == "darwin":
+        candidates = [Path(prefix, "opt/openssl@3/lib/libssl.3.dylib") for prefix in ("/opt/homebrew", "/usr/local")]
+    else:
+        found = ctypes.util.find_library("ssl")
+        candidates = [Path(found)] if found else []
+    for candidate in candidates:
+        try:
+            return C.CDLL(str(candidate))
+        except OSError:
+            continue
+    return None
+
+
+def socket_timeout(raw, seconds):
+    if sys.platform == "win32":
+        value = struct.pack("<I", seconds * 1000)
+    else:
+        value = struct.pack("@ll", seconds, 0)
+    for option in (socket.SO_RCVTIMEO, socket.SO_SNDTIMEO):
+        raw.setsockopt(socket.SOL_SOCKET, option, value)
+
+
 def key_update_query(port, ca, password, salt):
     """Exercise a real OpenSSL client KeyUpdate on an authenticated worker socket."""
-    lib = C.CDLL(ctypes.util.find_library("ssl"))
+    lib = libssl()
+    if lib is None:
+        return False
     ptr, int32, string = C.c_void_p, C.c_int, C.c_char_p
     signatures = {
         "TLS_client_method": (ptr,),
@@ -137,8 +214,7 @@ def key_update_query(port, ca, password, salt):
         raw.sendall(SSL_REQUEST)
         assert raw.recv(1) == b"S"
         raw.setblocking(True)
-        for option in (socket.SO_RCVTIMEO, socket.SO_SNDTIMEO):
-            raw.setsockopt(socket.SOL_SOCKET, option, struct.pack("@ll", 5, 0))
+        socket_timeout(raw, 5)
         context = lib.SSL_CTX_new(lib.TLS_client_method())
         assert context
         try:
@@ -170,6 +246,35 @@ def key_update_query(port, ca, password, salt):
                 lib.SSL_free(client)
         finally:
             lib.SSL_CTX_free(context)
+    return True
+
+
+def locality_handoffs(server, connect, workers):
+    """Linux: one TLS session follows its receive CPU across reactors."""
+    original = os.sched_getaffinity(0)
+    cpus = sorted(original)[:workers]
+    with connect() as client:
+        client.execute("CREATE TABLE IF NOT EXISTS locality_tls(id INT PRIMARY KEY, v INT)")
+        client.execute("INSERT INTO locality_tls VALUES (1, 37) ON CONFLICT DO NOTHING")
+        backend = client.info.backend_pid
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                for cpu in reversed(cpus):
+                    os.sched_setaffinity(0, {cpu})
+                    until = time.monotonic() + 0.2
+                    while time.monotonic() < until:
+                        assert client.execute("SELECT v FROM locality_tls WHERE id = %s", (1,), prepare=True).fetchone() == (37,)
+            finally:
+                os.sched_setaffinity(0, original)
+            assert client.info.backend_pid == backend
+            reports = [json.loads(line)["reactor_stats"] for line in list(server.errors) if line.startswith('{"reactor_stats"')]
+            handoffs = sum(report["locality_handoffs"] for report in reports)
+            if handoffs >= 1:
+                return handoffs
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"no TLS locality handoff: {reports}")
+            time.sleep(0.1)
 
 
 def main():
@@ -178,12 +283,17 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--workers", type=int, choices=[2, 4], required=True)
     parser.add_argument("--port", type=int, help="fixed listener port for transport qualification")
+    parser.add_argument("--require-direct", action="store_true",
+                        help="fail unless libpq 17+ direct TLS (sslnegotiation=direct) is exercised")
+    parser.add_argument("--require-key-update", action="store_true",
+                        help="fail unless an OpenSSL client KeyUpdate is exercised")
     args = parser.parse_args()
     if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     binary = args.binary.resolve(strict=True)
     work = args.scratch.resolve()
     work.mkdir(mode=0o700)
+    args.report.parent.mkdir(parents=True, exist_ok=True)
     ca, cert, key = identity(work)
     password = secrets.token_urlsafe(24)
     verifier = work / "ramsql.verifier"
@@ -196,7 +306,7 @@ def main():
     wal = work / "database.wal"
     evidence = dict(source=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                     binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                    psql=subprocess.check_output(["psql", "--version"], text=True).strip(),
+                    psql=subprocess.check_output(["psql", "--version"], text=True).strip(), platform=sys.platform,
                     libpq=psycopg.pq.version(), workers=args.workers, checks=[],
                     observed_slot_retirement_retries=0)
     def record(check):
@@ -224,11 +334,24 @@ def main():
                 evidence["observed_slot_retirement_retries"] += 1
                 time.sleep(0.01)
 
+    # The server closes a TLS request without an error frame while a slot it
+    # just served is still retiring (connect_after_retirement); stock psql
+    # reports that close in the platform's words.
+    retiring = ("server closed the connection unexpectedly", "could not receive data from server",
+                "Connection reset by peer", "Software caused connection abort")
+
     def psql(port, source, **overrides):
         command = ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-w", "-qAt", "--dbname",
                    psycopg.conninfo.make_conninfo(**settings(port, **overrides))]
-        result = subprocess.run(command, input=source, text=True, capture_output=True, timeout=20,
-                                env=dict(os.environ, PGPASSWORD=password))
+        deadline = time.monotonic() + 0.5
+        while True:
+            result = subprocess.run(command, input=source, text=True, capture_output=True, timeout=20,
+                                    env=dict(os.environ, PGPASSWORD=password))
+            if (result.returncode == 0 or result.stdout or time.monotonic() >= deadline or
+                    not any(text in result.stderr for text in retiring)):
+                break
+            evidence["observed_slot_retirement_retries"] += 1
+            time.sleep(0.01)
         assert result.returncode == 0, result.stderr
         return result.stdout
 
@@ -245,7 +368,8 @@ def main():
         port = server.port
         expect_close(port, STARTUP)
         expect_close(port, bytes.fromhex("0000001004d2162e0000000100000000"))
-        expect_close(port, bytes.fromhex("1603010003010000"))
+        # A truncated direct ClientHello gets at most a TLS alert.
+        expect_no_plaintext(port, bytes.fromhex("1603010003010000"))
         fragmented_ssl_request(port, ca)
         fragmented_ssl_request(port, ca, gss_first=True)
         for forbidden in (STARTUP, GSS_REQUEST):
@@ -255,11 +379,36 @@ def main():
                 raw.sendall(forbidden)
                 try:
                     observed = raw.recv(1)
-                except ConnectionResetError:
+                except (ConnectionResetError, ConnectionAbortedError):
                     observed = b""
                 assert observed == b"", observed
         record("ssl_request_required_and_fragmented")
         record("gss_refusal_requires_ssl_and_cannot_repeat")
+        direct_startup(port, ca)
+        tls_refused(port, ca, None, ssl_request=False)
+        tls_refused(port, ca, ["http/1.1"], ssl_request=False)
+        tls_refused(port, ca, ["http/1.1"], ssl_request=True)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            raw.sendall(GSS_REQUEST)
+            assert raw.recv(1) == b"N"
+            raw.sendall(bytes.fromhex("16030100"))
+            try:
+                observed = raw.recv(1)
+            except (ConnectionResetError, ConnectionAbortedError):
+                observed = b""
+            assert observed == b"", observed
+        record("direct_tls_requires_alpn_postgresql_and_ssl_request_refuses_other_alpn")
+        libpq_major = psycopg.pq.version() // 10000
+        psql_major = int(re.search(r"\(PostgreSQL\)\s+(\d+)", evidence["psql"])[1])
+        if libpq_major >= 17:
+            with psycopg.connect(password=password, sslnegotiation="direct", **settings(port)) as direct:
+                assert direct.execute("SELECT 'direct'").fetchone() == ("direct",)
+                assert direct.pgconn.ssl_in_use
+            if psql_major >= 17:
+                assert psql(port, "SELECT 11;\n", sslnegotiation="direct") == "11\n"
+            record("libpq_direct_tls_scram_plus")
+        elif args.require_direct:
+            raise AssertionError(f"libpq {psycopg.pq.version()} cannot negotiate direct TLS")
         rejected(port, password, "certificate", host="wrong.example")
         rejected(port, "wrong", "auth")
         assert psql(port, "SELECT 9;\n", channel_binding="disable") == "9\n"
@@ -270,8 +419,10 @@ def main():
                            "COPY (SELECT id,v FROM secure_data ORDER BY id) TO STDOUT;\n")
         assert "TLSv1.3" in result and result.endswith("1\tfirst\n2\tsecond\n"), result
         record("stock_psql_tls13_copy_both_directions")
-        key_update_query(port, ca, password, salt)
-        record("worker_tls_key_update_with_authenticated_sql")
+        if key_update_query(port, ca, password, salt):
+            record("worker_tls_key_update_with_authenticated_sql")
+        elif args.require_key_update:
+            raise AssertionError("no OpenSSL library for the KeyUpdate client")
 
         with psycopg.connect(password=password, autocommit=True, **settings(port)) as session:
             for identifier, row in ((2, "second"), (1, "first")):
@@ -376,13 +527,14 @@ def main():
                         final, signature = raw_final(bare, server_first, fields, keys)
                         finish(encrypted, final, signature)
                         encrypted.sendall(frame(b"X"))
-                        with encrypted.unwrap() as drained:
-                            # The TLS close alert already completed. TCP can
-                            # reset if the server closes before our alert is read.
-                            try:
+                        # The TLS close alert already completed. TCP can reset
+                        # (Windows: abort) if the server closes before our
+                        # alert is read, during unwrap or the drain.
+                        try:
+                            with encrypted.unwrap() as drained:
                                 assert drained.recv(1) == b""
-                            except ConnectionResetError:
-                                pass
+                        except (ConnectionResetError, ConnectionAbortedError):
+                            pass
             with psycopg.connect(password=password, **settings(port)) as replacement:
                 assert replacement.execute("SELECT 1").fetchone() == (1,)
         record("replace_retired_tls_slot_without_retry")
@@ -392,6 +544,37 @@ def main():
     with TlsServer(binary, wal, **options) as reopened:
         assert psql(reopened.port, "SELECT id,v FROM secure_data ORDER BY id;\n") == "1|first\n2|second\n"
     record("durable_process_reopen")
+
+    # Automatic worker selection, the shared read cache and (Linux) reactor
+    # CPU locality are available with TLS like on the plaintext listener.
+    configured = options["storage_options"]
+    without_workers = tuple(item for index, item in enumerate(configured)
+                            if item != "--workers" and (index == 0 or configured[index - 1] != "--workers"))
+    automatic = json.loads(subprocess.check_output([str(binary), "--capabilities", *without_workers], cwd=work))
+    assert automatic["tls"] is True
+    if (os.cpu_count() or 1) >= 2:
+        assert automatic["sql_execution_workers"] > 1, automatic
+    evidence["automatic_workers"] = automatic["sql_execution_workers"]
+    cached = dict(options, storage_options=(*configured, "--read-cache-bytes", "8MiB"))
+    with TlsServer(binary, wal, **cached) as cache_server:
+        with psycopg.connect(password=password, autocommit=True, **settings(cache_server.port)) as cache_client:
+            for _ in range(3):
+                assert cache_client.execute("SELECT id, v FROM secure_data ORDER BY id").fetchall() == [(1, "first"), (2, "second")]
+    record("shared_read_cache_with_tls")
+    if sys.platform == "linux" and len(os.sched_getaffinity(0)) >= args.workers:
+        original = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, sorted(original)[:args.workers])
+        try:
+            located = dict(options, storage_options=(*configured, "--reactor-cpu-locality", "--reactor-stats"))
+            local_server = TlsServer(binary, wal, **located).__enter__()
+        finally:
+            os.sched_setaffinity(0, original)
+        try:
+            evidence["locality_handoffs"] = locality_handoffs(
+                local_server, lambda: psycopg.connect(password=password, autocommit=True, **settings(local_server.port)), args.workers)
+        finally:
+            local_server.__exit__(None, None, None)
+        record("reactor_cpu_locality_with_tls")
     with DurableServer(binary, work / "plain.wal", create=True, cwd=work,
                        storage_options=("--workers", "1")) as plain:
         assert psql(plain.port, "SELECT 17;\n", sslmode="disable", channel_binding="disable") == "17\n"

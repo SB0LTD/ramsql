@@ -67,13 +67,19 @@ def main():
     # Admission charges each client its bounded working set (server lane,
     # B12 wave 7), not its whole result and response reservation.
     per_client=caps['admission_bytes_per_client']+128*1024
+    # Table banks: the server writes its 4,096 table descriptors and the
+    # schema region's relation table at startup (about 21 MiB more resident
+    # than eight fixed slots), which the --machine-capacity process never
+    # touches. Windows commits whole reservations up front, so those pages
+    # are already in startup_region_bytes there.
+    fixed=16*1024**2 if caps.get('table_banks') and os.name!='nt' else 0
     for workers in (1,4):
         if workers>1:
             if not caps['native_workers_available']:
                 continue
         fixture=report('--max-clients','8','--workers',str(workers))
         existing=max(fixture['process_committed'],fixture['process_resident'])
-        byte_cap=existing+fixture['startup_region_bytes']+per_client*2+max(16*1024**2,per_client//2)
+        byte_cap=existing+fixture['startup_region_bytes']+per_client*2+max(16*1024**2,per_client//2)+fixed
         with Server(binary,max_clients=8,extra_arguments=('--memory-budget',str(byte_cap),
                     '--os-headroom',str(32*1024**2),'--workers',str(workers))) as server:
             held=[]
@@ -105,6 +111,22 @@ def main():
             finally:
                 for client in held:
                     client.close()
+    # --capacity auto sizes every budget not set explicitly from this machine.
+    def capabilities(*arguments):
+        result=subprocess.run([str(binary),'--capabilities',*arguments],capture_output=True,timeout=60)
+        assert result.returncode==0 and not result.stderr,result
+        return json.loads(result.stdout)
+    auto=capabilities('--capacity','auto')
+    assert auto['rows_per_table']>=4096 and auto['work_rows']>=4096 and auto['clients']>=4 and auto['workers']>=1,auto
+    sized=capabilities('--capacity','auto','--rows','8192','--max-clients','6','--workers','2')
+    assert sized['rows_per_table']==8192 and sized['clients']==6 and sized['workers']==2,sized
+    machine=report('--capacity','auto')
+    assert machine['startup_fits'],machine
+    assert subprocess.run([str(binary),'--capabilities','--capacity','sometimes'],capture_output=True,timeout=15).returncode==2
+    # A plan that cannot fit fails before mapping anything, naming its bytes.
+    refused=subprocess.run([str(binary),'--memory','--insecure-local','--port','0','--rows','100000000',
+        '--os-headroom',str(1<<20)],capture_output=True,timeout=60)
+    assert refused.returncode==1 and b'startup needs ' in refused.stderr and b'--capacity auto' in refused.stderr,refused
     print('PASS machine capacity: native facts, checked plans, preflight, startup and real PG memory admission/reuse')
 
 if __name__=='__main__':

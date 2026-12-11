@@ -535,7 +535,11 @@ def main():
     prepared_transactions(binary, artifacts)
     out_of_line_values(binary, artifacts)
     cases += 1
-    if options.integral_prepared:
+    banked = json.loads(subprocess.run([str(binary), "--capabilities"], capture_output=True, check=True,
+                                       timeout=15).stdout).get("table_banks", False)
+    # Packed fixed-slot layouts (--table-integral-words) do not exist with
+    # table banks; tools/test_wide_schema.py replays banked storage.
+    if options.integral_prepared and not banked:
         packed = artifacts / "packed"
         packed.mkdir()
         caps = subprocess.run([str(binary), "--capabilities"], capture_output=True, check=True, timeout=15)
@@ -648,7 +652,6 @@ def main():
         "flip-trailer": lambda data: data.__setitem__(len(data) - 1, data[-1] ^ 1),
         "flip-payload": lambda data: data.__setitem__(tail + 40, data[tail + 40] ^ 0x10),
         "flip-header": lambda data: data.__setitem__(tail + 12, data[tail + 12] ^ 4),
-        "zeroed-record": lambda data: data.__setitem__(slice(tail, len(data)), bytes(len(data) - tail)),
     }
     for name, damage in damaged_tails.items():
         candidate = artifacts / f"torn-final-{name}.wal"
@@ -661,11 +664,38 @@ def main():
         offline_backup(binary, candidate, destination, ("CorruptLogHeader", "CorruptLogRecord"))
         check(not destination.exists(), f"{name}: corrupt final record was published as a backup")
         cases += 1
-    zero_tail = artifacts / "torn-zero-tail.wal"
-    zero_tail.write_bytes(original + bytes(64))
-    refuse(binary, zero_tail, ("CorruptLogHeader", "CorruptLogRecord"))
-    check(zero_tail.read_bytes() == original + bytes(64), "unproven zero-filled tail was rewritten")
-    cases += 1
+    # A power cut can persist the WAL's new length before the appended bytes
+    # (ext4 commits i_size without ordering writes into an allocated block):
+    # the cut append reads as zeros from where the last synced append ended
+    # to the end of the file. It was never synced, so never acknowledged, and
+    # is byte-for-byte the same as a final record later zeroed by the disk.
+    # Startup trims it and opens (tools/test_power_failure.py replays it).
+    reference = artifacts / "torn-zero-reference.wal"
+    reference.write_bytes(original[:tail])
+    with DurableServer(binary, reference) as server:
+        pg = server.connect()
+        try:
+            before_last = wire.rows(pg.ok("SELECT * FROM durable ORDER BY id"))
+        finally:
+            pg.close()
+    zero_tails = {
+        "torn-zeroed-record": (bytearray(original[:tail]) + bytes(len(original) - tail), tail, before_last),
+        "torn-zero-tail": (bytearray(original) + bytes(64), len(original), None),
+    }
+    for name, (contents, valid, wanted) in zero_tails.items():
+        candidate = artifacts / f"{name}.wal"
+        candidate.write_bytes(contents)
+        with DurableServer(binary, candidate) as server:
+            if wanted is None:
+                assert_database(server, expected)
+            else:
+                pg = server.connect()
+                try:
+                    check(wire.rows(pg.ok("SELECT * FROM durable ORDER BY id")) == wanted, f"{name}: wrong rows after trim")
+                finally:
+                    pg.close()
+        check(candidate.read_bytes() == original[:valid], f"{name}: zero tail was not trimmed to the synced records")
+        cases += 1
     # The server writes only kind-3 change records.
     check(set(record_kinds(original)) == {3}, "server wrote a non-kind-3 WAL record")
     # Checksummed kind-3 records with semantic or structural damage, and any

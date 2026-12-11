@@ -1,5 +1,12 @@
 # Beta usability and implementation audit
 
+> **0.5.0 status.** This is the beta-era audit, kept as history. 0.5.0 is a full
+> release: its durability, authentication, transport security, capacity and
+> concurrency, backup and restore, operations and storage power-failure
+> [gates](release-gates.json) passed. PostgreSQL compatibility (partial) and
+> matched performance (unproven) remain open for 0.5.1; see the
+> [roadmap](../ROADMAP.md).
+
 ## Reviewer follow-up (beta.2 candidate)
 
 The beta.1 review reproduced important limitations. Runtime workspace/results,

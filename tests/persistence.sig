@@ -48,9 +48,9 @@ fn publishedAlpha1(path: []const u8) !void {
     var result: PgRaw.Result = .{};
     try connection.execute("SELECT * FROM upgrade ORDER BY id", &result);
     try check(result.row_count == 2 and result.column_types[0] == .integer32 and result.column_types[1] == .integer);
-    try check(result.rows[0].cells[0].integer == -2147483648 and result.rows[0].cells[1].integer == 9223372036854775807);
-    try check(std.mem.eql(u8, result.rows[0].cells[2].text.slice(), "retained; semicolon"));
-    try check(result.rows[1].cells[0].integer == 2147483647 and result.rows[1].cells[1].integer == -9223372036854775808 and result.rows[1].cells[2] == .null_value);
+    try check(result.row(0)[0].integer == -2147483648 and result.row(0)[1].integer == 9223372036854775807);
+    try check(std.mem.eql(u8, result.row(0)[2].text.slice(), "retained; semicolon"));
+    try check(result.row(1)[0].integer == 2147483647 and result.row(1)[1].integer == -9223372036854775808 and result.row(1)[2] == .null_value);
     try connection.execute("INSERT INTO upgrade VALUES (0, 0, 'alpha.2')", &result);
     try check(persistence.sequence == 6 and store.database.csn == 6);
     persistence.close();
@@ -58,8 +58,8 @@ fn publishedAlpha1(path: []const u8) !void {
     const updated = try persistence.init(path, &store, &scratch);
     try check(updated.sequence == 6 and !updated.truncated_tail);
     try connection.execute("SELECT * FROM upgrade ORDER BY id", &result);
-    try check(result.row_count == 3 and result.rows[1].cells[0].integer == 0);
-    try check(std.mem.eql(u8, result.rows[1].cells[2].text.slice(), "alpha.2"));
+    try check(result.row_count == 3 and result.row(1)[0].integer == 0);
+    try check(std.mem.eql(u8, result.row(1)[2].text.slice(), "alpha.2"));
 }
 
 const PgRaw = sql.Database(.{ .tables = 2, .columns = 3, .rows_per_table = 8, .text_bytes = 64, .integer_bits = 32 });
@@ -72,8 +72,8 @@ fn sameRows(a: anytype, b: anytype) bool {
     if (a.column_count != b.column_count or a.row_count != b.row_count) return false;
     for (0..a.column_count) |column| if (a.column_types[column] != b.column_types[column]) return false;
     for (0..a.row_count) |row| for (0..a.column_count) |column| {
-        const x = a.rows[row].cells[column];
-        const y = b.rows[row].cells[column];
+        const x = a.row(row)[column];
+        const y = b.row(row)[column];
         switch (x) {
             .null_value => if (y != .null_value) return false,
             .integer => |value| if (y != .integer or y.integer != value) return false,
@@ -146,7 +146,7 @@ fn changeRecords(path: []const u8) !void {
     var ordered: PgRaw.Result = .{};
     try connection.execute("SELECT * FROM t", &unordered);
     try connection.execute("SELECT * FROM t ORDER BY id DESC", &ordered);
-    try check(unordered.row_count == 2 and unordered.rows[0].cells[0].integer == 2 and unordered.rows[1].cells[0].integer == 3);
+    try check(unordered.row_count == 2 and unordered.row(0)[0].integer == 2 and unordered.row(1)[0].integer == 3);
     persistence.close();
     store = .{};
     const reopened = try persistence.init(path, &store, &recovery);
@@ -155,11 +155,11 @@ fn changeRecords(path: []const u8) !void {
     try check(sameRows(&result, &unordered));
     try connection.execute("SELECT * FROM t ORDER BY id DESC", &result);
     try check(sameRows(&result, &ordered));
-    try check(std.mem.eql(u8, result.rows[0].cells[1].text.slice(), "three; updated"));
+    try check(std.mem.eql(u8, result.row(0)[1].text.slice(), "three; updated"));
     // Rowids continue where the writer left them: a new row sorts last.
     try connection.execute("INSERT INTO t VALUES (0, 'after reopen', NULL)", &result);
     try connection.execute("SELECT id FROM t", &result);
-    try check(result.row_count == 3 and result.rows[2].cells[0].integer == 0);
+    try check(result.row_count == 3 and result.row(2)[0].integer == 0);
     persistence.close();
 
     // A CRC-valid kind-3 record with a semantic conflict fails closed and
@@ -213,14 +213,14 @@ fn changeRecords(path: []const u8) !void {
     store = .{};
     _ = try persistence.init(path, &store, &recovery);
     try connection.execute("SELECT * FROM p", &result);
-    try check(result.row_count == 1 and result.column_types[0] == .integer32 and result.rows[0].cells[1].boolean);
+    try check(result.row_count == 1 and result.column_types[0] == .integer32 and result.row(0)[1].boolean);
     try connection.execute("UPDATE p SET flag = FALSE", &result);
     try check(persistence.sequence == 3);
     persistence.close();
     store = .{};
     _ = try persistence.init(path, &store, &recovery);
     try connection.execute("SELECT * FROM p WHERE flag = FALSE", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 2147483647);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 2147483647);
     try check(try allKindThree(&persistence.file, 3));
     persistence.close();
     // A pure kind-2 log whose second record uses OR (outside the alpha grammar).
@@ -282,7 +282,7 @@ fn wideContinuation(path: []const u8) !void {
     _ = try persistence.init(path, &store, &recovery);
     try connection.execute("SELECT * FROM wide", &result);
     try check(sameRows(&result, &before) and result.row_count == 2 and result.column_types[0] == .integer);
-    try check(result.rows[0].cells[0].integer == 9223372036854775807 and result.rows[1].cells[1].integer == 6);
+    try check(result.row(0)[0].integer == 9223372036854775807 and result.row(1)[1].integer == 6);
     try check(try allKindThree(&persistence.file, 3));
 }
 
@@ -320,21 +320,21 @@ fn typedValues(path: []const u8) !void {
     try check(sameRows(&result, &before) and result.row_count == 2);
     try check(result.column_types[1] == .numeric and result.column_typmods[1] == (8 << 16 | 3) + 4 and result.column_typmods[2] == 1);
     var buffer: [PgRaw.Io.format_bytes]u8 = undefined;
-    try check(std.mem.eql(u8, try PgRaw.Io.format(&result.rows[0].cells[1], false, &store.database.session, &buffer), "-24.692"));
-    try check(std.mem.eql(u8, try PgRaw.Io.format(&result.rows[0].cells[2], false, &store.database.session, &buffer), "2026-10-22 12:00:00.2+00"));
+    try check(std.mem.eql(u8, try PgRaw.Io.format(&result.row(0)[1], false, &store.database.session, &buffer), "-24.692"));
+    try check(std.mem.eql(u8, try PgRaw.Io.format(&result.row(0)[2], false, &store.database.session, &buffer), "2026-10-22 12:00:00.2+00"));
     try connection.execute("SELECT * FROM docs", &result);
     try check(sameRows(&result, &docs_before));
-    try check(std.mem.eql(u8, try PgRaw.Io.format(&result.rows[0].cells[1], false, &store.database.session, &buffer), "{\"a\": null, \"b\": [1, 2.50]}"));
-    try check(std.mem.eql(u8, result.rows[0].cells[2].text.slice(), "{\"b\" : 1}"));
+    try check(std.mem.eql(u8, try PgRaw.Io.format(&result.row(0)[1], false, &store.database.session, &buffer), "{\"a\": null, \"b\": [1, 2.50]}"));
+    try check(std.mem.eql(u8, result.row(0)[2].text.slice(), "{\"b\" : 1}"));
     try connection.execute("SELECT id FROM docs WHERE doc @> '{\"b\":[2.5]}'", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 1);
 }
 
 fn firstInteger(connection: *PgStore.Connection, source: []const u8) !i64 {
     var result: PgRaw.Result = .{};
     try connection.execute(source, &result);
     try check(result.row_count == 1);
-    return result.rows[0].cells[0].integer;
+    return result.row(0)[0].integer;
 }
 
 /// Step 3.7 (design §4.6, §5.12/§5.13): identity and sequence log-ahead
@@ -383,9 +383,9 @@ fn sequences(path: []const u8) !void {
     try check(try firstInteger(&c, "SELECT nextval('s')") == 34);
     try check(try firstInteger(&c, "SELECT nextval('c')") == 34);
     try c.execute("SELECT label FROM ident WHERE id = 34", &result);
-    try check(result.row_count == 1 and std.mem.eql(u8, result.rows[0].cells[0].text.slice(), "d"));
+    try check(result.row_count == 1 and std.mem.eql(u8, result.row(0)[0].text.slice(), "d"));
     try c.execute("SELECT COUNT(*) FROM ident", &result);
-    try check(result.rows[0].cells[0].integer == 4);
+    try check(result.row(0)[0].integer == 4);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -432,8 +432,8 @@ pub fn main(init: std.process.Init) !void {
     const recovered = try persistence.init(path, &store, &recovery_buffer);
     try check(recovered.sequence == 3 and recovered.truncated_tail and try persistence.file.length() == committed_length);
     try connection.execute("SELECT * FROM t ORDER BY id", &result);
-    try check(result.row_count == 2 and result.rows[0].cells[0].integer == 1 and result.rows[1].cells[0].integer == 2);
-    try check(std.mem.eql(u8, result.rows[0].cells[1].text.slice(), "committed; newline"));
+    try check(result.row_count == 2 and result.row(0)[0].integer == 1 and result.row(1)[0].integer == 2);
+    try check(std.mem.eql(u8, result.row(0)[1].text.slice(), "committed; newline"));
     try connection.execute("INSERT INTO t VALUES (3, 'after restart')", &result);
     try check(persistence.sequence == 4 and store.database.csn == 4);
     // Actual native I/O failure occurs before publishing the validated mutation.
@@ -490,7 +490,7 @@ pub fn main(init: std.process.Init) !void {
     const single_recovery = try persistence.init(path, &store, &recovery_buffer);
     try check(single_recovery.sequence == 2);
     try store.database.execute("SELECT * FROM single WHERE id = 7", &result);
-    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 7);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 7);
     const usage = store.database.usage();
     try check(store.database.tableCount() == 1 and store.database.csn == 2);
     try check(usage.transactions == 0 and usage.row_locks == 0 and usage.table_locks == 0 and usage.pending_versions == 0);

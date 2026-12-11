@@ -7,7 +7,7 @@
 | Layer | RAMSQL delivery infrastructure |
 | Size | 1,593 lines, 81 KB (`release.yml` 551, `package_release.py` 486) |
 | Owner lane | `A4` (workflow, supply chain), `A5` (release notes, license text) |
-| Status | beta: v0.3.0-beta.2 published as a prerelease with 29 assets (`gh release view`) |
+| Status | v0.5.0 is the first full (non-prerelease) release; audited at v0.3.0-beta.2 (a prerelease with 29 assets) |
 | Formatting | not applicable (Python, YAML); no linter configured |
 
 ## 1. Purpose and scope
@@ -79,6 +79,16 @@ publishing to a package registry, deployment, and installers.
   publication (`release.yml:534-545`). Bundle checksums are re-checked (`:530`).
 
 ## 5. Current status and evidence
+
+> **0.5.0 update.** v0.5.0 is published as a full release built with Sig
+> 0.6.12. Seven gates passed (implemented_subset_durability, authentication,
+> transport_security, capacity_concurrency, backup_restore, operations,
+> storage_power_failure); postgres_compatibility (partial) and
+> matched_performance (unproven) are deferred to 0.5.1. Archives are
+> `ramsql-0.5.0-<target>.tar.gz` (`.zip` for Windows) for the six hosted
+> targets, `aarch64-sb0-sb0x` and `aarch64-sb0-sb0k`, plus the bare
+> `ramsql.sb0x` and `ramsql.sb0k` images. SB0X is the full server; its runtime
+> evidence is a local Galaxy run. The list below is the audited revision.
 
 - `compatibility/release-gates.json:4` is `"release_allowed": false`. Gates:
   postgres_compatibility **failed**, implemented_subset_durability passed,

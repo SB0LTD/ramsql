@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import package_release as package
 import release_matrix as matrix
+import test_sb0_server as sb0_server
 from test_qualify_postgres import synthetic_bundle
 
 
@@ -37,6 +38,18 @@ def synthetic_binary(entry: dict) -> bytes:
         struct.pack_into("<HHH", data, 84, 112, 2, 0x20B)
     else:
         data[:4] = entry["format"].upper().encode()
+    return bytes(data)
+
+
+def synthetic_sb0x(memory_size: int = 0x2000, file_pad: int = 0) -> bytes:
+    # One RX segment after the header and its table: shape only, not a program.
+    data = bytearray(64 + 40 + 64 + file_pad)
+    data[:4] = b"SB0X"
+    data[4] = 1
+    struct.pack_into("<Q", data, 8, 0x80)
+    struct.pack_into("<H", data, 16, 1)
+    struct.pack_into("<Q", data, 32, memory_size)
+    struct.pack_into("<QQQQII", data, 64, 104, 0, 64, 0x1000, 5, 0)
     return bytes(data)
 
 
@@ -94,9 +107,9 @@ class ReleaseContracts(unittest.TestCase):
                 self.assertEqual(entry['build_runner'],'ubuntu-latest')
 
     def test_hosted_sdk_pins_match_the_published_manifest_bytes(self):
-        manifest_path = matrix.ROOT / "toolchains/sig-0.6.7-release-manifest.json"
+        manifest_path = matrix.ROOT / "toolchains/sig-0.6.12-release-manifest.json"
         data = manifest_path.read_bytes()
-        self.assertEqual(hashlib.sha256(data).hexdigest(), "a300d7a24dd2a50102b15c383873ce87b847073bf0946d2c33ba45a0518a3ced")
+        self.assertEqual(hashlib.sha256(data).hexdigest(), "c9fb6b413de62e93b9eec07f63ba417d7fd9b3e47c3c6e58ad7e8c5657b66e63")
         manifest = json.loads(data)
         self.assertEqual(manifest["schema"], "sb0.sig.release.v1")
         self.assertEqual("sig-" + manifest["version"], matrix.SIG_TAG)
@@ -111,12 +124,12 @@ class ReleaseContracts(unittest.TestCase):
 
     def test_native_source_and_bootstrap_are_separate_from_hosted_sdk(self):
         metadata = matrix.metadata()
-        revision = "659265f17de3dcc833682f767b338dd7f5c520f0"
+        revision = "0d06e290ebda938fa405d1ee89d0f11fc102521d"
         self.assertEqual(metadata["native_sig_revision"], revision)
         bootstrap = metadata["native_sig_bootstrap"]
-        self.assertEqual(bootstrap["tag"], "sig-0.6.7-zig0.17.0.659265f")
+        self.assertEqual(bootstrap["tag"], "sig-0.6.12-zig0.17.0.0d06e29")
         self.assertEqual(bootstrap["asset"], bootstrap["tag"] + "-x86_64-linux.tar.xz")
-        self.assertEqual(bootstrap["sha256"], "c1d88c2263ddcec99c62ca6a762ad1d8e41d9c34177682ee2e575e84c809d214")
+        self.assertEqual(bootstrap["sha256"], "3405de985eaade5cba964393c5103bdf20696fb58346c1c14d77321881d1747e")
         self.assertEqual(package.native_bootstrap_toolchain()["sha256"], bootstrap["sha256"])
 
     def test_public_sig_runtime_is_an_independent_immutable_source_pin(self):
@@ -296,6 +309,59 @@ class ReleaseContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pinned native"):
             package.validate_toolchain(provenance, native)
 
+
+    def test_sb0x_server_evidence_must_name_the_exact_image(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            image = synthetic_sb0x()
+            binary = base / "ramsql.sb0x"
+            binary.write_bytes(image)
+            evidence = base / "evidence.json"
+            report = base / "runtime-test.json"
+            passed = {"suite": "sb0x-server", "status": "passed", "passed": True, "image_bytes": len(image),
+                      "boots": 6, "assertions": 10, "image_sha256": "0" * 64}
+            evidence.write_text(json.dumps(passed))
+            with self.assertRaisesRegex(SystemExit, "is not an image"):
+                sb0_server.check_evidence(image, binary, evidence, report)
+            self.assertFalse(report.exists())
+            evidence.write_text(json.dumps(dict(passed, passed=False, image_sha256=hashlib.sha256(image).hexdigest())))
+            with self.assertRaisesRegex(SystemExit, "not a passed"):
+                sb0_server.check_evidence(image, binary, evidence, report)
+            evidence.write_text(json.dumps(dict(passed, image_sha256=hashlib.sha256(image).hexdigest())))
+            self.assertEqual(sb0_server.check_evidence(image, binary, evidence, report), 0)
+            checked = json.loads(report.read_text())
+            self.assertTrue(checked["passed"])
+            self.assertEqual(checked["ci_check"]["image_sha256_matches_evidence"], "passed")
+            other = dict(passed, image_sha256="1" * 64)
+            evidence.write_text(json.dumps({"reports": [other, dict(passed, image_sha256=hashlib.sha256(image).hexdigest())]}))
+            self.assertEqual(sb0_server.check_evidence(image, binary, evidence, report), 0)
+            evidence.write_text(json.dumps({"reports": [other]}))
+            with self.assertRaisesRegex(SystemExit, "is not an image"):
+                sb0_server.check_evidence(image, binary, evidence, report)
+
+    def test_sb0x_server_image_fits_galaxy(self):
+        self.assertEqual(sb0_server.image_layout(synthetic_sb0x())["image_memory_bytes"], 0x2000)
+        with self.assertRaisesRegex(ValueError, "user image window"):
+            sb0_server.image_layout(synthetic_sb0x(memory_size=sb0_server.GALAXY_USER_IMAGE_LIMIT))
+        with self.assertRaisesRegex(ValueError, "app loader buffer"):
+            sb0_server.image_layout(synthetic_sb0x(file_pad=sb0_server.GALAXY_IMAGE_CEILING))
+        with self.assertRaisesRegex(ValueError, "not an SB0X"):
+            sb0_server.image_layout(b"SB0K" + bytes(60))
+
+    def test_release_packages_the_full_server_as_sb0x(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("python tools/build_sb0.py --format sb0x --optimize ReleaseSmall --output \"$binary\"", workflow)
+        self.assertIn("--evidence compatibility/evidence/sb0x-server-runtime.json", workflow)
+        self.assertIn("python tools/build_sb0.py --format sb0k --app channel", workflow)
+        evidence = json.loads((Path(__file__).resolve().parents[1]
+                               / "compatibility/evidence/sb0x-server-runtime.json").read_text(encoding="utf-8"))
+        reports = evidence.get("reports", [evidence])
+        self.assertTrue(reports)
+        for report in reports:
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["suite"], "sb0x-server")
+            self.assertRegex(report["image_sha256"], r"^[0-9a-f]{64}$")
+            self.assertLessEqual(report["image_bytes"], sb0_server.GALAXY_IMAGE_CEILING)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

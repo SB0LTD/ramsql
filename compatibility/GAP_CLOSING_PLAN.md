@@ -1,5 +1,12 @@
 # RAMSQL gap-closing plan
 
+> **0.5.0 status.** 0.5.0 shipped as a full release built with Sig 0.6.12; seven
+> of nine [gates](release-gates.json) passed and native SB0 runs the full server
+> as the SB0X Galaxy app. The open PostgreSQL compatibility and matched
+> performance gates move to 0.5.1 ([roadmap](../ROADMAP.md)). The sections below
+> are dated records; their release links and Sig versions describe the builds
+> they name.
+
 ## Reader ownership and Sig 0.6.7 qualification
 
 Pure-Sig ZPM [#396](https://github.com/SB0LTD/zpm/pull/396) removes shared

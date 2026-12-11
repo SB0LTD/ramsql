@@ -353,7 +353,7 @@ fn oracleTopN(comptime V: usize) void {
 fn checkRegion() !void {
     try same(result.row_count == 5);
     for (region_order, 0..) |region, row| {
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try same(std.mem.eql(u8, textOf(&cells[0]).?, regions[region - 1]));
         try same(integerOf(&cells[1]) == totals.rows[region] and integerOf(&cells[2]) == totals.a[region] and integerOf(&cells[3]) == totals.b[region]);
     }
@@ -364,7 +364,7 @@ fn checkRegionMonth() !void {
     for (region_order) |region| for (0..24) |month| {
         const group = region * 24 + month;
         if (grid_rows[group] == 0) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         var name: [7]u8 = "2025-01".*;
         name[3] = @intCast('5' + month / 12);
         name[5] = @intCast('0' + (month % 12 + 1) / 10);
@@ -383,7 +383,7 @@ fn checkCategory(rank: bool) !void {
         const category = row + 1;
         var distinct: i64 = 0;
         for (seen[category]) |word| distinct += @popCount(word);
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try same(integerOf(&cells[1]) == totals.rows[category] and integerOf(&cells[2]) == distinct and integerOf(&cells[3]) == totals.b[category]);
         if (rank) {
             var position: i64 = 1;
@@ -399,14 +399,15 @@ fn checkProducts(share: bool) !void {
     for (big_totals[1..1001]) |value| grand += value;
     var previous: i128 = std.math.maxInt(i128);
     var previous_key: usize = 0;
-    for (result.rows[0..10]) |row| {
-        const key: usize = @intCast(integerOf(&row.cells[0]));
-        try same(integerOf(&row.cells[1]) == product_units[key] and integerOf(&row.cells[2]) == big_totals[key]);
+    for (0..10) |index| {
+        const row = result.row(index);
+        const key: usize = @intCast(integerOf(&row[0]));
+        try same(integerOf(&row[1]) == product_units[key] and integerOf(&row[2]) == big_totals[key]);
         try same(big_totals[key] < previous or (big_totals[key] == previous and key > previous_key));
         if (share) {
             // ROUND(100.0 * revenue / total, 4), half away from zero.
             const expected = @divFloor(big_totals[key] * 2_000_000 + grand, 2 * grand);
-            try same(scaledOf(&row.cells[3], 4) == expected);
+            try same(scaledOf(&row[3], 4) == expected);
         }
         previous = big_totals[key];
         previous_key = key;
@@ -425,7 +426,7 @@ fn checkSegment(rollup: bool) !void {
         var segment_total: i128 = 0;
         for (0..4) |band| {
             const group = segment * 4 + band;
-            const cells = result.rows[row].cells;
+            const cells = result.row(row);
             try same(std.mem.eql(u8, textOf(&cells[0]).?, segments[segment]) and integerOf(&cells[1]) == @as(i128, @intCast(band * 5)));
             try same(integerOf(&cells[2]) == totals.rows[group] and integerOf(&cells[3]) == totals.b[group]);
             if (rollup) try same(scaledOf(&cells[4], 2) == @divFloor(totals.b[group] * 200 + totals.rows[group], 2 * totals.rows[group]));
@@ -434,7 +435,7 @@ fn checkSegment(rollup: bool) !void {
             row += 1;
         }
         if (rollup) {
-            const cells = result.rows[row].cells;
+            const cells = result.row(row);
             try same(cells[1] == .null_value and integerOf(&cells[2]) == segment_rows and integerOf(&cells[3]) == segment_total);
             row += 1;
         }
@@ -442,7 +443,7 @@ fn checkSegment(rollup: bool) !void {
         grand_total += segment_total;
     }
     if (rollup) {
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try same(cells[0] == .null_value and cells[1] == .null_value and integerOf(&cells[2]) == grand_rows and integerOf(&cells[3]) == grand_total);
         row += 1;
     }
@@ -465,7 +466,7 @@ fn checkHighValue(threshold: i128, average: bool) !void {
     var row: usize = 0;
     for (0..4) |segment| {
         if (customers[segment] == 0) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try same(std.mem.eql(u8, textOf(&cells[0]).?, segments[segment]));
         try same(integerOf(&cells[1]) == customers[segment] and integerOf(&cells[2]) == sales_count[segment] and integerOf(&cells[3]) == best[segment]);
         if (average) try same(scaledOf(&cells[4], 2) == @divFloor(sum[segment] * 200 + customers[segment], 2 * customers[segment]));
@@ -478,7 +479,7 @@ fn checkStore() !void {
     var row: usize = 0;
     for (1..21) |category| {
         if (totals.rows[category] == 0) continue;
-        const cells = result.rows[row].cells;
+        const cells = result.row(row);
         try same(integerOf(&cells[1]) == totals.rows[category] and integerOf(&cells[2]) == totals.a[category] and integerOf(&cells[3]) == totals.b[category]);
         row += 1;
     }
@@ -488,8 +489,9 @@ fn checkStore() !void {
 fn checkTopN() !void {
     const t = &db.tables[0];
     try same(result.row_count == top_count);
-    for (result.rows[0..result.row_count], 0..) |row, rank| {
-        try same(integerOf(&row.cells[0]) == DB.scanValue(t, 0, top_slots[rank]) and integerOf(&row.cells[1]) == top_values[rank]);
+    for (0..result.row_count) |rank| {
+        const row = result.row(rank);
+        try same(integerOf(&row[0]) == DB.scanValue(t, 0, top_slots[rank]) and integerOf(&row[1]) == top_values[rank]);
     }
 }
 
@@ -497,10 +499,11 @@ fn checkFilter() !void {
     const t = &db.tables[0];
     try same(result.row_count == filter_count);
     // The SQL result keeps physical order; compare as sets of (id, val).
-    for (result.rows[0..result.row_count]) |row| {
-        const id = integerOf(&row.cells[0]);
+    for (0..result.row_count) |index| {
+        const row = result.row(index);
+        const id = integerOf(&row[0]);
         const found = for (filter_hits[0..filter_count]) |slot| {
-            if (DB.scanValue(t, 0, slot) == id) break DB.scanValue(t, 2, slot) == integerOf(&row.cells[1]);
+            if (DB.scanValue(t, 0, slot) == id) break DB.scanValue(t, 2, slot) == integerOf(&row[1]);
         } else false;
         try same(found);
     }

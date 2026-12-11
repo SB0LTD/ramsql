@@ -24,7 +24,7 @@ from release_matrix import ROOT, SIG_ASSET, SIG_SHA256, SIG_TAG, TARGETS, NATIVE
 from qualify_postgres import validate_bundle as validate_qualification_bundle
 
 HOSTED_RUNTIME_TESTS = ["tools/test_cli.py", "tools/test_server.py", "tools/test_clients.py",
-                        "tools/test_auth.py", "tools/test_persistence.py", "tools/test_checkpoint_runtime.py", "tools/test_capacity.py", "tools/test_beta.py", "tools/test_reviewer_runtime.py", "tools/test_workers.py", "tools/test_machine_capacity.py", "tools/test_streamed_joins.py", "tools/test_database_cluster.py",
+                        "tools/test_auth.py", "tools/test_auth_mysql_tds.py", "tools/test_postgres_tls.py", "tools/test_persistence.py", "tools/test_checkpoint_runtime.py", "tools/test_capacity.py", "tools/test_beta.py", "tools/test_reviewer_runtime.py", "tools/test_workers.py", "tools/test_mixed_concurrency.py", "tools/test_wide_schema.py", "tools/test_machine_capacity.py", "tools/test_streamed_joins.py", "tools/test_database_cluster.py",
                         "tools/test_lazy_blocks.py", "tools/test_statement_reuse.py", "tools/test_pk_path.py", "tools/test_response_path.py", "tools/test_abandoned.py", "tools/test_result_streaming.py"]
 
 
@@ -43,6 +43,8 @@ DOCUMENTS.update({'compatibility/RELEASE.md': 'RELEASE.md',
                   'compatibility/REVIEWER_BETA_2.md': 'REVIEWER_BETA_2.md'})
 
 LOCAL_LAUNCHER = "pg-local-launcher"
+SERVICE_UNITS = {"linux": ROOT / "packaging/systemd/ramsql.service",
+                 "macos": ROOT / "packaging/launchd/com.sb0.ramsql.plist"}
 
 
 def packaged_document(source: str, revision: str) -> bytes:
@@ -121,17 +123,25 @@ def runtime_provenance() -> dict:
 
 def capabilities(entry: dict) -> dict:
     hosted_server = entry["kind"] == "hosted"
+    native_server = entry["kind"] == "native-sb0" and entry["format"] == "sb0x"
     return {
         "runtime": entry["runtime"], "image_format": entry["format"],
         "allocator_free_sig": True,
         "hosted_tcp_server": hosted_server,
         "hosted_durable_wal": hosted_server,
         "native_sb0": entry["kind"] == "native-sb0",
-        "native_transport": {"sb0x": "SB0 channel", "sb0k": "PL011 UART"}.get(entry["format"]),
-        "native_authentication": "trusted transport, memory only" if entry["kind"] == "native-sb0" else None,
+        # SB0X is the full server (src/main.sig) as a Galaxy app; SB0K is
+        # the memory-only UART session.
+        "native_transport": {"sb0x": "PostgreSQL wire over TCP (Galaxy sockets), optional TLS",
+                             "sb0k": "PL011 UART"}.get(entry["format"]),
+        "native_authentication": ("SCRAM-SHA-256" if native_server else
+                                  "trusted transport, memory only" if entry["kind"] == "native-sb0" else None),
+        "native_durable_storage": "WAL, checkpoints and online backup on the Galaxy app disk" if native_server else None,
+        "native_runtime_evidence": ("local Galaxy QEMU run of the exact image (tools/test_sb0_server.py)" if native_server
+                                    else "CI QEMU run of the exact image" if entry["kind"] == "native-sb0" else None),
         "full_sb0s_distribution_integration": False,
         "production_postgres_drop_in": False,
-        "release_stage": "beta",
+        "release_stage": "release",
         "tls": False,
         "role_authorization": False,
         "mysql_tds": "experimental shared SQL subset; unauthenticated loopback only" if hosted_server else "unavailable",
@@ -231,6 +241,11 @@ def package(args: argparse.Namespace) -> dict:
     for source, destination in DOCUMENTS.items():
         files[destination] = (packaged_document(source, args.revision), 0o644)
     files["create_verifier.py"] = ((ROOT / "tools/create_verifier.py").read_bytes(), 0o644)
+    # Service manager examples (OPERATIONS.md "Service lifecycle"); Windows
+    # services are created with sc.exe, documented there.
+    service_unit = SERVICE_UNITS.get(entry.get("runtime"))
+    if service_unit is not None:
+        files[service_unit.name] = (service_unit.read_bytes(), 0o644)
     launcher_path = getattr(args, "local_launcher", None)
     if launcher_path is not None:
         if entry["slug"] != "x86_64-linux":

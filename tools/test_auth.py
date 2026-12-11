@@ -107,7 +107,11 @@ def running_server(binary, verifier):
         process.stdout.close()
         error_reader.join(timeout=2)
         process.stderr.close()
-        check(not errors, "server logged an unexpected error during authentication")
+        # Structured events below ERROR (startup, ready, auth_success,
+        # auth_failure; monitor.sig) and the lifecycle lines are expected; anything else is not.
+        unexpected = [line for line in errors if not re.match(r"^\S+ (?:INFO|DEBUG|WARNING) [a-z_]+(?: |$)", line)
+                  and not re.match(r"^ramsql: (?:ready to accept connections|shutdown requested |shutdown complete)", line)]
+        check(not unexpected, "server logged an unexpected error during authentication: " + "".join(unexpected))
 
 
 def connect_raw(port, username="postgres"):

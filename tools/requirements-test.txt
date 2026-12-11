@@ -1,3 +1,7 @@
 psycopg[binary]==3.3.6
 PyMySQL==1.2.3
 python-tds==1.17.1
+pyOpenSSL==26.5.1
+cryptography==51.0.1
+mysql-connector-python==26.10.0
+pyodbc==5.5.0

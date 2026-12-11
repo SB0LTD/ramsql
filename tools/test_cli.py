@@ -36,6 +36,10 @@ def main():
         assert actual == expected, f"{label}: expected {expected!r}, got {actual!r}"
 
     expect("version", run(["--version"]), stdout=("ramsql " + source_version() + "\n").encode())
+    # The Windows icon/version resource names the same release.
+    resource = (Path(__file__).resolve().parents[1] / "src" / "windows" / "ramsql.rc").read_text(encoding="utf-8")
+    numeric = ",".join((source_version().split("-")[0].split(".") + ["0"])[:4])
+    assert f"FILEVERSION {numeric}" in resource and f'"ProductVersion", "{source_version()}"' in resource, "src/windows/ramsql.rc version"
     help_result = run(["--help"])
     assert help_result.returncode == 0 and not help_result.stderr, help_result
     assert b"ramsql" in help_result.stdout and b"--stdin" in help_result.stdout
@@ -103,104 +107,126 @@ def main():
                         '--data', str(wal), '--create-data', *cache_flags])
         assert rejected.returncode == 2 and not rejected.stdout and b'InvalidServerOptions' in rejected.stderr, rejected
         assert not wal.exists()
-    assert caps['integral_version_banks'] is args.expect_integral_version_banks, caps
-    assert caps['compact_version_stamps'] is args.expect_compact_version_stamps, caps
-    if args.expect_compact_version_stamps:
-        assert caps['storage_version_bytes'] == 32, caps
-    elif args.expect_integral_version_banks:
-        assert caps['storage_version_bytes'] == 48, caps
-    slots = caps['tables']
-    assert caps['table_integral_words'] == [0] * slots, caps
-    assert caps['typed_bank_memory_profile'] is False
-    assert caps['packed_hash_load_percent'] == 50, caps
-    assert caps['query_reference_bytes'] == 4 * caps['query_refs']
-    capacity_args = ['--rows', '1024', '--versions', '3072', '--workers', '1']
-    def integral_args(words):
-        return ['--table-integral-words', ','.join(map(str, words))]
-    compact = [1] + [0] * (slots - 1)
-    candidate = run(['--capabilities', *capacity_args, *integral_args(compact)])
-    if args.expect_integral_version_banks:
-        assert candidate.returncode == 0 and not candidate.stderr, candidate
-        parsed = json.loads(candidate.stdout)
-        assert parsed['table_integral_words'] == compact and parsed['integral_version_banks'] is True
-        assert parsed['table_rows'] == caps['table_rows'] and parsed['table_versions'] == caps['table_versions']
-        assert parsed['backing_bytes'] < caps['backing_bytes'], (parsed, caps)
-        zeros = run(['--capabilities', *capacity_args, *integral_args([0] * slots)])
-        assert zeros.returncode == 0 and json.loads(zeros.stdout) == caps, zeros
-        with tempfile.TemporaryDirectory(prefix='ramsql-typed-capacity-') as directory:
-            wal = Path(directory) / 'must-not-be-created.wal'
-            large = ['--table-rows', ','.join(map(str, [100_000_000] + [1] * (slots - 1))),
-                     '--table-versions', ','.join(map(str, [100_065_536] + [2] * (slots - 1))),
-                     *integral_args([6] + [0] * (slots - 1)), '--work-rows', '65536',
-                     '--max-clients', '4', '--data', str(wal), '--create-data']
-
-            def facts(command, *arguments):
-                inspected = run([command, *large, *arguments])
-                assert inspected.returncode == 0 and not inspected.stderr, inspected
-                assert not wal.exists()
-                return json.loads(inspected.stdout)
-
-            stock = facts('--capabilities')
-            lean_flag = '--typed-bank-memory-profile'
-            lean = facts('--capabilities', lean_flag)
-            observed = facts('--machine-capacity', lean_flag, '--memory-budget', '1')
-            assert observed['startup_fits'] is False and observed['new_region_bytes'] == 0
-            assert observed['startup_region_bytes'] >= observed['legacy_startup_bytes']
-            for key in ('backing_bytes', 'query_workspace_bytes', 'query_refs', 'query_reference_bytes',
-                        'read_context_payload_bytes_per_worker', 'table_storage', 'typed_bank_memory_profile',
-                        'compact_version_stamps', 'storage_version_bytes'):
-                assert observed[key] == lean[key], (key, observed, lean)
-            assert lean['typed_bank_memory_profile'] is True
-            packed = facts('--capabilities', lean_flag, '--packed-hash-load-75')
-            assert packed['packed_hash_load_percent'] == 75, packed
-            assert packed['table_storage'] == lean['table_storage']
-            assert packed['backing_bytes'] == lean['backing_bytes'] - 1_073_741_824
-            assert lean['query_refs'] == 65536 * 4 * (caps['relations'] + 4)
-            assert stock['query_refs'] == max(400_000_000, lean['query_refs'])
-            assert lean['table_storage'][0] == dict(rows=100_000_000, versions=100_065_536,
-                integral_row_words=6, committed_scan_projection=False, secondary_hashes=0)
-            assert lean['table_storage'][1:] == stock['table_storage'][1:]
-            assert stock['table_storage'][0]['secondary_hashes'] > 0
-            if caps['columns'] == 8 and stock['table_storage'][0]['committed_scan_projection']:
-                hash_bytes = stock['table_storage'][0]['secondary_hashes'] * 268_435_456 * 4
-                removed = 7_700_000_000 + hash_bytes + stock['query_reference_bytes'] - lean['query_reference_bytes']
-                assert stock['backing_bytes'] - lean['backing_bytes'] == removed
-                assert observed['startup_region_bytes'] < 14_347_884_288
-            overridden = facts('--capabilities', lean_flag, '--query-refs', str(lean['query_refs'] + 123))
-            assert overridden['query_refs'] == lean['query_refs'] + 123
-            # References end the table region and cost exactly 4 bytes each
-            # while no aligned region follows them (value heap off).
-            inline = facts('--capabilities', lean_flag, '--value-heap-bytes', '0')
-            inline_more = facts('--capabilities', lean_flag, '--value-heap-bytes', '0',
-                                '--query-refs', str(inline['query_refs'] + 123))
-            assert inline_more['backing_bytes'] == inline['backing_bytes'] + 123 * 4
-            # The value heap and its scratch start 16-byte aligned after the
-            # cursor pool (storagePlan): the same growth, rounded to 16 bytes.
-            growth = overridden['backing_bytes'] - lean['backing_bytes']
-            if lean['value_heap_bytes'] == 0:
-                assert growth == 123 * 4, growth
-            else:
-                assert growth % 16 == 0 and abs(growth - 123 * 4) < 16, growth
-        for flags in ([lean_flag], [lean_flag, *integral_args([0] * slots)],
-                      ['--packed-hash-load-75'], ['--packed-hash-load-75', *integral_args([0] * slots)],
-                      ['--query-refs', '1', *integral_args(compact)],
-                      [lean_flag, '--query-refs', '0', *integral_args(compact)],
-                      [lean_flag, '--query-refs', '2147483648', *integral_args(compact)]):
-            rejected = run(['--machine-capacity', *flags])
-            assert rejected.returncode == 2 and not rejected.stdout and b'InvalidServerOptions' in rejected.stderr, rejected
+    if caps.get('table_banks'):
+        # Table banks: tables take table and schema memory at CREATE; the
+        # per-slot storage options of the fixed-slot layout are refused.
+        assert caps['integral_version_banks'] is True and caps['row_storage'] == 'typed', caps
+        assert caps['table_integral_words'] == [] and caps['table_memory_bytes'] > 0 and caps['schema_memory_bytes'] > 0, caps
+        for refused in (['--table-integral-words', '1'], ['--row-storage', 'dense'],
+                        ['--table-versions', '8'], ['--initial-rows', '0'], ['--table-memory', '0'],
+                        ['--rows', '4', '--initial-rows', '8'], ['--schema-memory', '1MiB']):
+            for command in ('--capabilities', '--machine-capacity'):
+                rejected = run([command, *refused])
+                assert rejected.returncode in (1, 2) and not rejected.stdout, (refused, rejected)
+        sized = json.loads(run(['--capabilities', '--rows', '16', '--table-rows', '1000,10', '--table-versions', '3000,20']).stdout)
+        assert sized['rows_per_table'] == 1000 and sized['versions_per_table'] == 3000, sized
+        assert sized['table_memory_bytes'] < caps['table_memory_bytes'], (sized, caps)
     else:
-        assert candidate.returncode == 2 and b'InvalidServerOptions' in candidate.stderr, candidate
-        packed = run(['--capabilities', '--packed-hash-load-75', *integral_args(compact)])
-        assert packed.returncode == 2 and not packed.stdout and b'InvalidServerOptions' in packed.stderr, packed
-        rejected = run(['--machine-capacity', '--typed-bank-memory-profile', *integral_args(compact)])
-        assert rejected.returncode == 2 and not rejected.stdout and b'InvalidServerOptions' in rejected.stderr, rejected
-    for invalid in ([0] * (slots - 1), [0] * (slots + 1), [-1] + compact[1:],
-                    [1 << 62] + compact[1:]):
-        for command in ('--capabilities', '--machine-capacity'):
-            rejected = run([command, *capacity_args, *integral_args(invalid)])
-            assert rejected.returncode in (1, 2) and not rejected.stdout, rejected
-            assert any(reason in rejected.stderr for reason in
-                       (b'InvalidServerOptions', b'InvalidParameterValue', b'InvalidCharacter', b'Overflow')), rejected
+        assert caps['integral_version_banks'] is args.expect_integral_version_banks, caps
+        assert caps['compact_version_stamps'] is args.expect_compact_version_stamps, caps
+        if args.expect_compact_version_stamps:
+            assert caps['storage_version_bytes'] == 32, caps
+        elif args.expect_integral_version_banks:
+            assert caps['storage_version_bytes'] == 48, caps
+        slots = caps['tables']
+        assert caps['table_integral_words'] == [0] * slots, caps
+        assert caps['typed_bank_memory_profile'] is False
+        assert caps['packed_hash_load_percent'] == 50, caps
+        assert caps['query_reference_bytes'] == 4 * caps['query_refs']
+        capacity_args = ['--rows', '1024', '--versions', '3072', '--workers', '1']
+        def integral_args(words):
+            return ['--table-integral-words', ','.join(map(str, words))]
+        compact = [1] + [0] * (slots - 1)
+        candidate = run(['--capabilities', *capacity_args, *integral_args(compact)])
+        if args.expect_integral_version_banks:
+            assert candidate.returncode == 0 and not candidate.stderr, candidate
+            parsed = json.loads(candidate.stdout)
+            assert parsed['table_integral_words'] == compact and parsed['integral_version_banks'] is True
+            assert parsed['table_rows'] == caps['table_rows'] and parsed['table_versions'] == caps['table_versions']
+            # Typed rows are the default and lay out no row data at startup;
+            # fixed banks and explicit dense storage lay it out per slot.
+            assert caps['row_storage'] == 'typed' and parsed['row_storage'] == 'dense', (caps, parsed)
+            dense_caps = json.loads(run(['--capabilities', *capacity_args, '--row-storage', 'dense']).stdout)
+            assert dense_caps['row_storage'] == 'dense' and caps['backing_bytes'] < dense_caps['backing_bytes'], (caps, dense_caps)
+            assert parsed['backing_bytes'] < dense_caps['backing_bytes'], (parsed, dense_caps)
+            zeros = run(['--capabilities', *capacity_args, *integral_args([0] * slots)])
+            assert zeros.returncode == 0 and json.loads(zeros.stdout) == dense_caps, zeros
+            clash = run(['--capabilities', *capacity_args, '--row-storage', 'typed', *integral_args(compact)])
+            assert clash.returncode == 2 and b'InvalidServerOptions' in clash.stderr, clash
+            with tempfile.TemporaryDirectory(prefix='ramsql-typed-capacity-') as directory:
+                wal = Path(directory) / 'must-not-be-created.wal'
+                large = ['--table-rows', ','.join(map(str, [100_000_000] + [1] * (slots - 1))),
+                         '--table-versions', ','.join(map(str, [100_065_536] + [2] * (slots - 1))),
+                         *integral_args([6] + [0] * (slots - 1)), '--work-rows', '65536',
+                         '--max-clients', '4', '--data', str(wal), '--create-data']
+
+                def facts(command, *arguments):
+                    inspected = run([command, *large, *arguments])
+                    assert inspected.returncode == 0 and not inspected.stderr, inspected
+                    assert not wal.exists()
+                    return json.loads(inspected.stdout)
+
+                stock = facts('--capabilities')
+                lean_flag = '--typed-bank-memory-profile'
+                lean = facts('--capabilities', lean_flag)
+                observed = facts('--machine-capacity', lean_flag, '--memory-budget', '1')
+                assert observed['startup_fits'] is False and observed['new_region_bytes'] == 0
+                assert observed['startup_region_bytes'] >= observed['legacy_startup_bytes']
+                for key in ('backing_bytes', 'query_workspace_bytes', 'query_refs', 'query_reference_bytes',
+                            'read_context_payload_bytes_per_worker', 'table_storage', 'typed_bank_memory_profile',
+                            'compact_version_stamps', 'storage_version_bytes'):
+                    assert observed[key] == lean[key], (key, observed, lean)
+                assert lean['typed_bank_memory_profile'] is True
+                packed = facts('--capabilities', lean_flag, '--packed-hash-load-75')
+                assert packed['packed_hash_load_percent'] == 75, packed
+                assert packed['table_storage'] == lean['table_storage']
+                assert packed['backing_bytes'] == lean['backing_bytes'] - 1_073_741_824
+                assert lean['query_refs'] == 65536 * 4 * (caps['relations'] + 4)
+                assert stock['query_refs'] == max(400_000_000, lean['query_refs'])
+                assert lean['table_storage'][0] == dict(rows=100_000_000, versions=100_065_536,
+                    integral_row_words=6, committed_scan_projection=False, secondary_hashes=0)
+                assert lean['table_storage'][1:] == stock['table_storage'][1:]
+                assert stock['table_storage'][0]['secondary_hashes'] > 0
+                if caps['columns'] == 8 and stock['table_storage'][0]['committed_scan_projection']:
+                    hash_bytes = stock['table_storage'][0]['secondary_hashes'] * 268_435_456 * 4
+                    removed = 7_700_000_000 + hash_bytes + stock['query_reference_bytes'] - lean['query_reference_bytes']
+                    assert stock['backing_bytes'] - lean['backing_bytes'] == removed
+                    assert observed['startup_region_bytes'] < 14_347_884_288
+                overridden = facts('--capabilities', lean_flag, '--query-refs', str(lean['query_refs'] + 123))
+                assert overridden['query_refs'] == lean['query_refs'] + 123
+                # References end the table region and cost exactly 4 bytes each
+                # while no aligned region follows them (value heap off).
+                inline = facts('--capabilities', lean_flag, '--value-heap-bytes', '0')
+                inline_more = facts('--capabilities', lean_flag, '--value-heap-bytes', '0',
+                                    '--query-refs', str(inline['query_refs'] + 123))
+                assert inline_more['backing_bytes'] == inline['backing_bytes'] + 123 * 4
+                # The value heap and its scratch start 16-byte aligned after the
+                # cursor pool (storagePlan): the same growth, rounded to 16 bytes.
+                growth = overridden['backing_bytes'] - lean['backing_bytes']
+                if lean['value_heap_bytes'] == 0:
+                    assert growth == 123 * 4, growth
+                else:
+                    assert growth % 16 == 0 and abs(growth - 123 * 4) < 16, growth
+            for flags in ([lean_flag], [lean_flag, *integral_args([0] * slots)],
+                          ['--packed-hash-load-75'], ['--packed-hash-load-75', *integral_args([0] * slots)],
+                          ['--query-refs', '1', *integral_args(compact)],
+                          [lean_flag, '--query-refs', '0', *integral_args(compact)],
+                          [lean_flag, '--query-refs', '2147483648', *integral_args(compact)]):
+                rejected = run(['--machine-capacity', *flags])
+                assert rejected.returncode == 2 and not rejected.stdout and b'InvalidServerOptions' in rejected.stderr, rejected
+        else:
+            assert candidate.returncode == 2 and b'InvalidServerOptions' in candidate.stderr, candidate
+            packed = run(['--capabilities', '--packed-hash-load-75', *integral_args(compact)])
+            assert packed.returncode == 2 and not packed.stdout and b'InvalidServerOptions' in packed.stderr, packed
+            rejected = run(['--machine-capacity', '--typed-bank-memory-profile', *integral_args(compact)])
+            assert rejected.returncode == 2 and not rejected.stdout and b'InvalidServerOptions' in rejected.stderr, rejected
+        for invalid in ([0] * (slots - 1), [0] * (slots + 1), [-1] + compact[1:],
+                        [1 << 62] + compact[1:]):
+            for command in ('--capabilities', '--machine-capacity'):
+                rejected = run([command, *capacity_args, *integral_args(invalid)])
+                assert rejected.returncode in (1, 2) and not rejected.stdout, rejected
+                assert any(reason in rejected.stderr for reason in
+                           (b'InvalidServerOptions', b'InvalidParameterValue', b'InvalidCharacter', b'Overflow')), rejected
     automatic = json.loads(run(["--capabilities", "--workers", "auto", "--max-clients", "2"]).stdout)
     assert 1 <= automatic['workers'] <= 2 and automatic['exclusive_sql_workers'] == 1
     assert automatic['parallel_simple_reads'] is (automatic['workers'] > 1)

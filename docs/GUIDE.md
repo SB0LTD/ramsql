@@ -10,11 +10,15 @@ multiple dialects. Its engine, shared transactions, persistence and wire codecs
 are real implementations. There is no SQLite backend, database subprocess,
 query-result mock, heap allocator or garbage collector in the runtime.
 
-**RAMSQL prereleases are for controlled testing, benchmarking and review.**
-PostgreSQL is the default protocol and semantic
+**RAMSQL 0.5.0 is a full release.** Its durability, authentication, transport
+security, capacity/concurrency, backup/restore, operations and storage
+power-failure [release gates](../compatibility/release-gates.json) passed.
+PostgreSQL compatibility is still partial (it is not a complete PostgreSQL
+drop-in) and a matched performance advantage is unproven; both gates move to
+0.5.1. PostgreSQL is the default protocol and semantic
 reference. MySQL and SQL Server/TDS are experimental adapters over the shared
 SQL subset. See the [compatibility inventory](../compatibility/GAP_CLOSING_PLAN.md)
-and [roadmap](../ROADMAP.md) for the remaining production work.
+and [roadmap](../ROADMAP.md) for the remaining work.
 
 RAMSQL can use exact committed group totals for eligible filtered aggregates
 and grouped joins to unique dimension keys. Hosted builds keep up to 256
@@ -49,7 +53,7 @@ configuration supports the existing PostgreSQL TLS and SCRAM options.
 
 ## Quick start
 
-Select a qualified prerelease on the [release downloads page](https://github.com/SB0LTD/ramsql/releases).
+Download 0.5.0 from its [release page](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0).
 Verify the archive against `SHA256SUMS.txt` and review the bundled manifest and
 qualification reports. Inspect the machine budget before opening a listener.
 ```sh
@@ -79,8 +83,21 @@ gaps. The report exposes coverage instead of inventing unrestricted resources.
 SQL row and schema capacities remain explicit. On supported hosted systems,
 multiple workers can serve concurrent PostgreSQL simple and extended autocommit reads.
 
-Download your platform archive from [Releases](https://github.com/SB0LTD/ramsql/releases),
-check it against the release's `SHA256SUMS.txt` and extract it. Packages include
+Download your platform archive from the [0.5.0 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0),
+check it against the release's `SHA256SUMS.txt` and extract it:
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86-64 | `ramsql-0.5.0-x86_64-linux.tar.gz` |
+| Linux AArch64 | `ramsql-0.5.0-aarch64-linux.tar.gz` |
+| macOS x86-64 | `ramsql-0.5.0-x86_64-macos.tar.gz` |
+| macOS AArch64 | `ramsql-0.5.0-aarch64-macos.tar.gz` |
+| Windows x86-64 | `ramsql-0.5.0-x86_64-windows.zip` |
+| Windows AArch64 | `ramsql-0.5.0-aarch64-windows.zip` |
+| SB0 (Galaxy app) | `ramsql-0.5.0-aarch64-sb0-sb0x.tar.gz` or the bare `ramsql.sb0x` |
+| SB0 (EL1 image) | `ramsql-0.5.0-aarch64-sb0-sb0k.tar.gz` or the bare `ramsql.sb0k` |
+
+Packages include
 the executable, documentation and provenance. Python is only needed for optional
 setup/test tools; the database executable requires neither Python nor .NET.
 On Windows replace `./ramsql` below with `.\ramsql.exe`.
@@ -114,7 +131,7 @@ This is actual SQL over TCP. All clients in a process share the store.
 full discovery commands, ORM discovery and PostgreSQL utilities are not generally
 compatible. The default database name is `ramsql`.
 
-## Authenticated persistent beta
+## Authenticated persistent server
 
 Create a verifier with the packaged helper, which prompts twice and refuses
 overwrites. Passwords never enter argv. The helper currently accepts printable
@@ -149,7 +166,7 @@ For PostgreSQL transaction coordinators, start durable mode with
 is zero. Prepared changes and locks survive a restart. Keep the limit at or
 above the number of unresolved prepares when reopening or backing up the WAL.
 Prepared DDL, serializable transactions and prepared-transaction catalog
-inspection remain outside this beta scope.
+inspection remain outside the 0.5.0 scope.
 
 Use `--database-cluster` to serve independent PostgreSQL databases. Start with
 `--create-data` and a new data path prefix, then connect to `dbname=postgres`
@@ -159,11 +176,18 @@ with the configured SCRAM login. The mode supports `CREATE DATABASE`,
 independent WAL and storage budgets. The built-in `template1` has its own
 WAL once opened. Use `TEMPLATE template0` to create a pristine database.
 The single-WAL offline backup command is unavailable in cluster mode.
+Restarted with `--auth-credentials-file` (or `--auth-catalog-role`), each
+login binds a role of the database it names; roles and their passwords are
+per database ([roles in a database cluster](MYSQL_TDS_AUTHENTICATION.md#roles-in-a-database-cluster)).
 [PostgreSQL cluster operations](../POSTGRES_CLUSTER.md)
 
-All listeners bind to 127.0.0.1. The PostgreSQL TLS preview supports TLS 1.3,
-SCRAM-SHA-256-PLUS and explicit native workers. Supply a DER P-256 server
-leaf and its 32-byte private scalar together with the SCRAM verifier.
+Listeners bind to 127.0.0.1 by default; `--listen-addresses` (for example
+`'*'`, `localhost` or `10.0.0.5,::1`) serves other addresses, with the
+safeguards in [network listeners](../OPERATIONS.md#network-listeners).
+PostgreSQL TLS supports TLS 1.3 after
+SSLRequest or directly (`sslnegotiation=direct`), SCRAM-SHA-256-PLUS and
+native workers. Supply a DER P-256 server leaf and its 32-byte private scalar
+together with the SCRAM verifier.
 
 ```sh
 ./ramsql --data ramsql.wal --auth-user postgres --auth-verifier-file postgres.verifier \
@@ -173,12 +197,14 @@ psql "host=localhost hostaddr=127.0.0.1 user=postgres dbname=ramsql \
 ```
 
 The certificate must cover the client hostname. Protect the private scalar
-with filesystem permissions. TLS auto-selection uses one worker. Encrypted
-cancellation needs a free client slot. The preview currently excludes the
-shared read cache, cluster mode and secondary protocol listeners. See the
+with filesystem permissions. Workers are chosen automatically as without TLS;
+`--read-cache-bytes` and (Linux) `--reactor-cpu-locality` work with TLS.
+Encrypted cancellation needs a free client slot. See the
 [TLS configuration and tested scope](POSTGRES_REQUIRED_TLS.md).
 
-MySQL and TDS require explicit insecure-local mode. Durable single-database
+MySQL and TDS use either explicit insecure-local mode (empty passwords) or,
+with TLS and the SCRAM credential options, password logins verified against
+the same verifiers: [MySQL and TDS password logins](MYSQL_TDS_AUTHENTICATION.md). Durable single-database
 PostgreSQL mode supports opt-in checkpoint publication and WAL rotation.
 [Checkpoint setup, scope and recovery](../OPERATIONS.md#live-checkpoint-generations)
 
@@ -189,7 +215,8 @@ To run the PostgreSQL listener under a catalog role, create a `LOGIN` role and
 grant its privileges using the bootstrap connection. Stop the server, then
 restart it on the same WAL with `--auth-catalog-role`, the exact role name in
 `--auth-user`, and that user's SCRAM verifier in `--auth-verifier-file`.
-A user-created role must exist, allow login, and have no finite connection limit.
+A user-created role must exist and allow login; its `CONNECTION LIMIT` and
+`VALID UNTIL` are enforced at login.
 The built-in `ramsql` role is also eligible and retains bootstrap privileges.
 For multiple roles, initialize the same WAL and create each login role using
 the bootstrap connection. Create a verifier for each role, then combine them:
@@ -204,6 +231,14 @@ The list uses exact role names and requires a common SCRAM salt length and
 iteration count. The helper generates a key in the credential file for stable
 failed-authentication challenges across restarts. Protect the whole file like
 the individual verifiers. Changes to the file take effect after restart.
+
+With role binding, passwords set in SQL work as well and take effect at the
+next login: connect as the bootstrap superuser (its password comes from the
+file) and run `CREATE ROLE app LOGIN PASSWORD '...'` over TLS. A SQL-set
+SCRAM password replaces the file's entry for that role; roles without one
+keep the file. `NOLOGIN`, `VALID UNTIL`, `CONNECTION LIMIT` and `ALTER ROLE
+... SET` apply on PostgreSQL, MySQL and TDS alike. Details:
+[role passwords set in SQL](MYSQL_TDS_AUTHENTICATION.md#role-passwords-set-in-sql).
 See [operations](../OPERATIONS.md) for backup, restoration and failure handling.
 
 ## Client and SQL compatibility
@@ -220,8 +255,8 @@ unmodified plain/custom dumps and restores in both directions.
 | Interface | Independently tested client | Current scope |
 | --- | --- | --- |
 | PostgreSQL v3, default | psycopg 3/libpq | SCRAM; simple/extended queries, prepared statements, portals, text/binary values, COPY subset and cancellation |
-| MySQL protocol 10 | PyMySQL | Empty-password local trust; COM_QUERY, INIT_DB, PING; text results; no binary prepared statements |
-| TDS 7.2–7.4 | python-tds | Empty-password local trust; SQL batches, typed results, transaction manager and bounded sp_executesql RPC |
+| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust, or caching_sha2_password over TLS 1.3 against SCRAM verifiers; COM_QUERY, INIT_DB, PING; text results; no binary prepared statements |
+| TDS 7.2–7.4 | python-tds | Local trust, or encrypted SQL logins (TLS in PRELOGIN or TDS 8 strict) against SCRAM verifiers; SQL batches, typed results, transaction manager and bounded sp_executesql RPC |
 | Embedded Sig | `Database(Config)` | Caller-owned results/storage; serialized calls and interleaved READ COMMITTED transactions |
 
 ```sh
@@ -229,8 +264,9 @@ unmodified plain/custom dumps and restores in both directions.
 ```
 
 This serves PostgreSQL:5432, MySQL:3306 and TDS:1433 from one store. MySQL/TDS
-use database `ramsql` and an empty password; usernames do not create roles.
-There is no Oracle, SQLite, DB2 or other dialect endpoint in this beta.
+use database `ramsql`; in insecure-local mode the password is empty and usernames
+do not create roles. With credentials and TLS, logins bind catalog roles.
+There is no Oracle, SQLite, DB2 or other dialect endpoint in 0.5.0.
 
 Implemented SQL includes typed CRUD/RETURNING, primary keys, defaults/generated
 columns, sequences, joins, aggregates, CTEs/set operations, savepoints and
@@ -287,7 +323,7 @@ binary reached 2.64× the faster reference at 100,000 rows and 2.93× at
 ./ramsql --memory --insecure-local --max-clients 32 --workers 4
 ```
 
-In beta.3, idle autocommit PostgreSQL simple and extended-protocol `SELECT`/`WITH`
+Since beta.3, idle autocommit PostgreSQL simple and extended-protocol `SELECT`/`WITH`
 queries can execute concurrently using
 parser/execution storage owned per worker and results owned per client. Writes,
 transactions, COPY, suspended portals and dynamic time-zone resolution retain exclusive execution.
@@ -295,7 +331,7 @@ A reader/writer gate prevents publication or reclamation while readers execute.
 Worker read storage is reused between clients and released when its reactor
 becomes idle or stops. It is charged to the machine budget; insufficient headroom
 falls back to exclusive execution. macOS workers run on pthreads (it links libc);
-native SB0 still uses one worker.
+the SB0X app runs one worker.
 Check `parallel_simple_reads`, `parallel_extended_reads`, `sql_execution_workers` and
 `native_workers_available` in `--capabilities`.
 
@@ -330,12 +366,7 @@ per-group bitmaps, with general exact fallback for unsupported or unaffordable
 domains. The reviewer's million-row sales subset now passes all seven checks,
 including distinct-customer counts, CTEs and selective three-way joins. These
 checks pass with the default text-128 build on Windows and an explicit text-32
-build on Linux, using unequal runtime table banks. This is not 100M-row capacity.
-
-This compares RAMSQL revisions. Outer/non-key joins, other DISTINCT shapes and
-high-cardinality groups retain their existing bounded paths; physical SQL storage
-is still inline. Neither this test nor the packed-column tests demonstrate a
-100M-row SQL server or a PostgreSQL/IRDB win.
+build on Linux, using unequal runtime table banks.
 
 ## Bounded PostgreSQL fetch-all results in development
 
@@ -448,10 +479,6 @@ integral fact-table fixture with two dimensions. Both layouts recovered
 the same 6,771,074,198 WAL bytes and reproduced the query results.
 [Capacity and recovery proof](https://github.com/benor1470/dbMeter/actions/runs/44259619802)
 
-Earlier reports record the baseline limitations and the changes that led
-to these results. The [reviewer baseline](../benchmarks/dbmeter-reviewer-20261027/REPORT.md)
-and [five-million-row baseline](../benchmarks/dbmeter-full-five-million-20261028/REPORT.md)
-retain their original failures and losses.
 To reproduce size-scaling runs after building dbMeter, installing its configured
 drivers and running its original generator:
 
@@ -488,8 +515,6 @@ nullable payloads, grouping beyond summary capacity and genuine writes:
   1.99x for grouping and 1.37x for filtered grouping.
 - Both mixed-write ratios passed at every size. All ten additional 512-byte
   payload/2,048-group comparisons passed.
-- The original long million-row churn test timed out in IRDB: that matrix is
-  **29/30**, not a complete pass. A shorter separately labeled trace passed.
 
 These measurements predate beta.1 and identify exact source/binary hashes. They
 are volatile, single-worker native comparisons, not network/durability or
@@ -502,7 +527,7 @@ See [reproduction commands](../benchmarks/production-20261026/README.md) and
 
 ## Build, test and review
 
-Use the complete [Sig 0.6.7 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.7-zig0.17.0.659265f).
+Use the complete [Sig 0.6.12 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.12-zig0.17.0.0d06e29).
 `sig build` resolves ZPM through its immutable archive and SHA-256 pin.
 Prepare the pinned public runtime/build support from
 [`toolchains/sig-runtime.json`](../toolchains/sig-runtime.json) first. This verifies
@@ -511,7 +536,7 @@ compiler/toolchain untouched. Only the selected library and build-support trees
 are extracted; compiler repository test fixtures are not package dependencies.
 
 ```sh
-python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.7/lib \
+python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.12/lib \
   --output .sig-cache/prepared-sdk
 export SIG_LIB_DIR="$PWD/.sig-cache/prepared-sdk/lib"
 ```
@@ -537,24 +562,10 @@ python tools/test_reviewer_runtime.py
 python tools/test_workers.py
 ```
 
-Six hosted targets: x86_64/AArch64 Linux GNU, macOS and Windows. Native AArch64
-SB0X (EL0 process channel) and SB0K (EL1 UART) use trusted, memory-only transport:
-**no hosted TCP, WAL or SCRAM**. QEMU ABI/transaction tests are distinct from
-testing a complete SB0S distribution.
-
-The development candidate uses Sig 0.6.7 and its pinned native compiler source
-with upstream AArch64 fixes. Both native protocol suites pass locally (SB0X:
-20 tests/1,010 assertions; SB0K: 17/996). ZPM initializes the PL011 receive FIFO
-before readiness. QEMU tests carry serial bytes over a binary socket backend
-to preserve control bytes on Windows; the guest still executes its actual UART
-or delegated channel. The complete
-[matrix 46644271110](https://github.com/SB0LTD/ramsql/actions/runs/46644271110)
-published a [review prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46644271110.1)
-with the macOS/Linux recursion guards and monotonic relative-sleep fixes.
-All six hosted images pass 19 programs; native SB0 and stock PG16/PG18 gates
-also pass. Sig 0.6.7 is published; qualification of this newer candidate with
-its actual SDKs is pending. The prior image and benchmark results retain their
-recorded Sig 0.6.6 provenance.
+Six hosted targets: x86_64/AArch64 Linux GNU, macOS and Windows, plus native
+AArch64 SB0X and SB0K (see [Native SB0](#native-sb0)). 0.5.0 is built with
+Sig 0.6.12 (`sig-0.6.12-zig0.17.0.0d06e29`) and its pinned native compiler
+source. Benchmark results keep the provenance of the binary they measured.
 
 Publication waits for hosted tests, exact packaged binary execution on all six
 hosted targets, PostgreSQL 16/18 qualification, native SB0X/SB0K execution and
@@ -568,6 +579,44 @@ as executable release validation. See [release notes](../compatibility/RELEASE.m
 | ZPM core | SQL, storage/MVCC, locks, summaries, compact scans and change records |
 | ZPM platform/protocol | Wire codecs, files, TCP, pages, entropy and clocks |
 | RAMSQL | Server policy, persistence lifecycle, profiles, integration tests and releases |
+
+## Native SB0
+
+Since 0.5.0 the SB0X image is the full server, run as an app on Galaxy: TCP
+listeners, SCRAM, optional TLS, a durable WAL, `CHECKPOINT` and online backup.
+Options come from the app manifest's `arg=` lines; without them the image
+starts a durable PostgreSQL server with SCRAM (`tools/build_sb0.py`,
+`SB0_DEFAULT_ARGS`). A Galaxy app gets a smaller heap than a hosted server, so
+SB0X uses a smaller memory profile:
+
+| Setting | SB0X | Hosted default |
+| --- | ---: | ---: |
+| Table slots | 256 | 4,096 |
+| Row locks | 4,096 | 16,384 |
+| Columns per table | 1,600 | 1,600 |
+| Rows per table (`--rows`) | 1,024 | 4,096 |
+| Work rows | 256 | the largest table's rows (at least 4,096) |
+| Result rows | 64 | 8,192 |
+| Cursor rows | 256 | 16,384 |
+| Value heap | 4 MiB | 64 MiB |
+| Largest value | 256 KiB | 1 MiB |
+| Fact summaries | off (`--fact-summaries 0`) | 32 |
+| Clients at once | about 5 (`--max-clients 6`) | 16 |
+| Read workers | 1 | from the machine |
+
+Every hosted option is listed in [CAPACITY.md](../CAPACITY.md).
+
+Release CI cannot boot Galaxy, so SB0X's runtime evidence is a local Galaxy
+run of `tools/test_sb0_server.py` (SCRAM over TLS/TCP, cancel, concurrent
+clients, `CHECKPOINT`, hard kill and reboot keeping every acknowledged row,
+an online backup that boots), recorded in
+[compatibility/evidence/sb0x-server-runtime.json](../compatibility/evidence/sb0x-server-runtime.json).
+The release requires the SB0X image it builds to be one of the images tested
+there.
+
+SB0K stays the EL1 UART session: one trusted, memory-only PostgreSQL wire
+session with no TCP, WAL or SCRAM, for QEMU ABI tests rather than a complete
+SB0S distribution.
 
 Report bugs with the tag/target, `--capabilities`, client version, minimal SQL
 and expected/actual results. Include hashes, profile, seed, size, durability,

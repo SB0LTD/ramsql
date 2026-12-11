@@ -10,6 +10,22 @@
 | Status | prototype (memory-only, trusted transport) |
 | Formatting (`sig fmt --check`) | dirty (REPO-21; not re-run here) for `sb0_app.sig`; not applicable to `.ld` |
 
+> **Native server (shipped in 0.5.0).** SB0X is the full server:
+> `tools/build_sb0.py --format sb0x` (default `--app server`) compiles
+> `src/main.sig` + `src/server.sig` with the hosted module graph, a smaller
+> profile (256 table slots, 4,096 row locks, 1,600 columns; runtime budgets in
+> `SB0_CAPACITY_ARGS`) and an `_start` from `src/platform/sb0_entry.sig`.
+> Options come from the Boot Handoff Block argument block (APP.MFT `arg=`
+> lines, bytes 112..127 of the BHB) or, when absent, from arguments baked into
+> the image (`SB0_DEFAULT_ARGS`, `--sb0-arg`). Per-OS calls outside ZPM live in
+> `src/platform/host.sig`. Built with Sig 0.6.12, it passes
+> `tools/test_sb0_server.py` on Galaxy (SCRAM over TLS/TCP, cancel, concurrent
+> clients, CHECKPOINT, hard kill and reboot, online backup); release CI cannot
+> boot Galaxy, so that evidence is local
+> (`compatibility/evidence/sb0x-server-runtime.json`). `sb0_app.sig` stays the
+> SB0K UART boot profile; the sections below describe it and the earlier SB0X
+> channel app as audited at the pinned revision.
+
 ## 1. Purpose and scope
 
 This is the native AArch64 SB0 entry point. It serves one PostgreSQL wire

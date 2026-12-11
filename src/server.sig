@@ -22,6 +22,8 @@ const entropy = @import("entropy");
 const Persistence = @import("persistence.sig").Persistence(Raw, Store);
 const sql = @import("sql");
 const tcp = @import("tcp_server");
+/// --listen-addresses parsing (operations gate, network deployment).
+pub const listening = @import("listen_addresses.sig");
 const pg = @import("postgres");
 const mysql = @import("mysql");
 const tds = @import("tds");
@@ -38,9 +40,24 @@ const database_registry = @import("database_registry");
 const database_catalog = @import("database_catalog.sig");
 const disk = @import("db_file");
 const postgres_tls = @import("postgres_tls.sig");
+/// Per-OS calls outside ZPM (sleep, peer address, path spelling).
+const host = @import("platform/host.sig");
+const monitor = @import("monitor.sig");
+const lifecycle = @import("lifecycle.sig");
 
 pub const Protocol = enum { postgres, mysql, mssql };
 pub const table_capacity = profile.tables;
+/// Table banks (-Dtable-banks, ZPM Config.external_banks + external_schema):
+/// each database binds a table-storage region (--table-memory) and a schema
+/// region (--schema-memory) at startup; tables take their storage and
+/// definitions from them when created and return them when dropped.
+pub const table_banks = profile.table_banks;
+/// Tables the default --table-memory holds at --rows rows each: the slot
+/// count of the former default build, whose storage was reserved per slot.
+pub const default_bank_tables: usize = 8;
+pub const default_initial_rows: usize = 16;
+/// Columns per table slot the default --schema-memory holds on average.
+pub const default_schema_columns: usize = 16;
 pub const Options = struct {
     protocol: Protocol = .postgres,
     postgres_compat: stores.PostgresVersion = .pg18,
@@ -56,6 +73,13 @@ pub const Options = struct {
     checkpoint_stem: ?[]const u8 = null,
     checkpoint_id: ?[16]u8 = null,
     checkpoint_every: u64 = 0,
+    /// Generations kept at or below the selected one (it included) when
+    /// superseded ones are retired; 0 keeps every file.
+    checkpoint_keep: usize = 2,
+    /// Images of at most this many row slots are written in the rotation's
+    /// own writer turn; larger ones on the checkpoint worker, between
+    /// writers' turns (0: always on the worker).
+    checkpoint_inline_rows: u64 = default_checkpoint_inline_rows,
     /// Durable startup creates a missing `data` file only when set; otherwise
     /// a missing file is DataFileMissing before any listener opens.
     create_data: bool = false,
@@ -67,6 +91,13 @@ pub const Options = struct {
     auth_catalog_role: bool = false,
     tls_certificate_file: ?[]const u8 = null,
     tls_key_file: ?[]const u8 = null,
+    /// Listener addresses of every protocol (--listen-addresses); loopback
+    /// by default. Non-loopback addresses need authentication.
+    listen_addresses: listening.List = .default,
+    /// A connection that has not completed its login (PostgreSQL startup
+    /// and authentication, the MySQL handshake, TDS LOGIN7) this long after
+    /// it was admitted is closed, even if it keeps sending bytes.
+    authentication_timeout_ms: u32 = 10000,
     idle_ms: u32 = 30000,
     /// Upper bound of a reactor's spin-before-sleep window in microseconds
     /// (Reactor.wait); zero always blocks in the socket wait.
@@ -74,6 +105,9 @@ pub const Options = struct {
     /// Print each reactor's socket/request counters (one JSON line on
     /// stderr) whenever it becomes idle (diagnostics and contracts).
     reactor_stats: bool = false,
+    /// Print the primary database's table storage and schema memory in
+    /// use (one JSON line on stderr) whenever a reactor becomes idle.
+    storage_stats: bool = false,
     /// Linux placement within an existing one-CPU-per-worker mask.
     reactor_cpu_locality: bool = false,
     /// Linux: back large fully charged regions (the store) with transparent
@@ -92,9 +126,27 @@ pub const Options = struct {
     storage_rows: usize = profile.rows,
     large_object_pages: usize = 0,
     storage_versions: ?usize = null,
-    table_rows: ?[profile.tables]usize = null,
-    table_versions: ?[profile.tables]usize = null,
-    table_integral_words: ?[profile.tables]usize = null,
+    /// One entry per table slot (table banks: at most one per slot; each
+    /// sizes the first table created in that slot, which then grows).
+    table_rows: ?[]const usize = null,
+    table_versions: ?[]const usize = null,
+    table_integral_words: ?[]const usize = null,
+    /// Table banks: bytes of each database's table-storage region (row
+    /// slots, versions, row and key indexes, index runs; typed rows are
+    /// charged separately when a table is created). null: room for
+    /// default_bank_tables tables of --rows rows with every index.
+    table_memory: ?usize = null,
+    /// Table banks: bytes of each database's schema region (catalog
+    /// relations and table definitions). null: every table slot with
+    /// default_schema_columns columns on average.
+    schema_memory: ?usize = null,
+    /// Table banks: row slots a new table starts with; it moves to a block
+    /// twice as large when full, up to --rows. null: min(64, --rows).
+    initial_rows: ?usize = null,
+    /// Row storage of table slots: typed rows sized by each table's schema
+    /// (default where the build has typed banks), or dense rows of the
+    /// compiled width. Null picks the default.
+    row_storage: ?RowStorage = null,
     mixed_version_banks: bool = false,
     typed_bank_memory_profile: bool = false,
     packed_hash_load_75: bool = false,
@@ -108,8 +160,9 @@ pub const Options = struct {
     tx_writes: ?usize = null,
     /// Concurrent transactions that can exceed -Dtx-writes; null selects 2.
     bulk_write_sets: ?usize = null,
-    /// Materialized cursor rows of all sessions (DECLARE, PL/pgSQL FOR
-    /// loops); null selects max(-Dcursor-rows, 2 x --result-rows).
+    /// Shared cursor pool of all sessions (DECLARE, PL/pgSQL FOR loops), in
+    /// rows of cursor_row_cells cells (a narrower cursor holds more rows, a
+    /// wider one fewer); null selects max(-Dcursor-rows, 2 x --result-rows).
     cursor_rows: ?usize = null,
     /// Change-record encode and recovery buffer bytes; null derives it from
     /// the write sets (storagePlan). Never lower it below a value that wrote
@@ -123,10 +176,17 @@ pub const Options = struct {
     value_heap_bytes: ?usize = null,
     value_scratch_bytes: ?usize = null,
     max_value_bytes: ?usize = null,
+    /// Exact fact summaries readers may build (at most -Dfact-summaries);
+    /// null selects the compiled count. Each pair is charged to the memory
+    /// budget the first time it is built, not at startup.
+    fact_summaries: ?usize = null,
     work_rows: usize = profile.work_rows,
     result_rows: usize = profile.result_rows,
     memory_budget: ?u64 = null,
-    os_headroom: ?u64 = null,
+    // Native SB0: the memory is the process heap Galaxy maps for this
+    // process alone (the kernel takes only thread TLS from it), so keep 1 MiB
+    // rather than a hosted OS's share.
+    os_headroom: ?u64 = if (@import("builtin").os.tag == .sb0) 1024 * 1024 else null,
     /// zoneinfo directory for named time zones (null: UTC, offsets and
     /// POSIX TZ strings only).
     timezone_dir: ?[]const u8 = default_timezone_dir,
@@ -139,7 +199,15 @@ pub const default_timezone_dir: ?[]const u8 = if (@import("builtin").os.tag == .
 // set Store.Connection.dialect themselves; PostgreSQL keeps the default.
 // Every client plus two spare slots can hold a transaction at once.
 const config: sql.Config = storageConfig(.{
+    .product = "RamSQL " ++ @import("ramsql").version,
     .external_storage = true,
+    // Table banks (-Dtable-banks): definitions and table storage come from
+    // runtime regions bound per database (bindSchemaMemory,
+    // bindBankMemory), sized by --schema-memory and --table-memory.
+    .external_schema = profile.table_banks,
+    .external_banks = profile.table_banks,
+    .key_columns = profile.key_columns,
+    .view_dependencies = profile.view_dependencies,
     .external_workspace = true,
     .external_results = true,
     .tables = profile.tables,
@@ -150,6 +218,9 @@ const config: sql.Config = storageConfig(.{
     .expr_nodes = profile.expr_nodes,
     .relations = profile.relations,
     .projection_columns = profile.projection_columns,
+    // Result storage is sized at 48 cells a row; wider rows take more of it
+    // (ZPM sizes result rows by the statement's width).
+    .result_width = @min(48, profile.projection_columns),
     .rows_per_table = profile.rows,
     .name_bytes = 63,
     .text_bytes = profile.text_bytes,
@@ -161,6 +232,8 @@ const config: sql.Config = storageConfig(.{
     .work_rows = profile.work_rows,
     .summary_groups = profile.summary_groups,
     .fact_summaries = profile.fact_summaries,
+    // Runtime region, charged per built slot (bindFactSummaries).
+    .external_fact_summaries = true,
     .compact_integral_scans = profile.compact_integral_scans,
     .factorized_aggregates = true,
     .block_presence_filters = true,
@@ -223,10 +296,21 @@ const config: sql.Config = storageConfig(.{
     .numeric_digits = profile.numeric_digits,
     .jsonpath_nodes = profile.jsonpath_nodes,
     .jsonpath_items = profile.jsonpath_items,
+    .list_keys = profile.list_keys,
+    .block_aggregates = profile.block_aggregates,
+    .windows = profile.windows,
+    .window_keys = profile.window_keys,
+    .window_key_pool = profile.window_key_pool,
+    .block_windows = profile.block_windows,
+    .block_window_keys = profile.block_window_keys,
     .pool_reserve_divisor = profile.pool_reserve_divisor,
+    .workspace_row_cells = profile.workspace_row_cells,
+    .rollup_columns = profile.rollup_columns,
 });
 comptime {
-    if (profile.sequences < profile.tables) @compileError("-Dsequences must be at least -Dtables (SERIAL / IDENTITY per table)");
+    // ZPM write sets name a sequence in a byte: past 255 tables, SERIAL and
+    // IDENTITY columns share the 255 sequence slots.
+    if (profile.sequences < @min(profile.tables, 255)) @compileError("-Dsequences must be at least min(-Dtables, 255) (SERIAL / IDENTITY per table)");
 }
 
 fn storageConfig(defaults: sql.Config) sql.Config {
@@ -276,11 +360,6 @@ fn entropySource(out: []u8) bool {
     entropy.fill(out) catch return false;
     return true;
 }
-
-var sleep_word: std.atomic.Value(u32) = .init(0);
-const DarwinSleep = struct {
-    extern "c" fn usleep(microseconds: c_uint) c_int;
-};
 
 /// The execution control of the statement this thread runs (dispatch and
 /// dispatchRead set it), for the sleep hook.
@@ -341,6 +420,7 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     const s = reactor_stats;
     reactor_stats = .{};
     const plans = readerCounts(reader);
+    if (s.exclusive != 0) reportStorageStats();
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
     var buffer: [768]u8 = undefined;
     const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d}}}}}\n", .{
@@ -353,39 +433,11 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
 /// execution checkpoint per step. Without this hook it would spin on the
 /// wall clock for the whole sleep.
 fn sleepMicroseconds(microseconds: u64) void {
-    const target = @import("builtin");
-    const bounded: u64 = @max(@min(microseconds, 1000000), 1);
-    if (target.os.tag == .linux) {
-        const request: std.os.linux.timespec = .{ .sec = @intCast(bounded / 1000000), .nsec = @intCast((bounded % 1000000) * 1000) };
-        _ = std.os.linux.nanosleep(&request, null);
-    } else if (target.os.tag == .macos) {
-        _ = DarwinSleep.usleep(@intCast(bounded));
-    } else {
-        // Nothing wakes this word: a bounded wait of at least 1 ms.
-        threads.waitForChange(&sleep_word, 0, @intCast(@max(bounded / 1000, 1)));
-    }
+    host.sleepMicroseconds(microseconds);
     // A checkpoint polls for cancel requests and statement_timeout only
     // every poll_interval (256) checkpoints, which would be 2.56 s of
     // sleep: poll at the next one, so both take effect within one step.
     if (running_control) |control| control.until_poll = 0;
-}
-
-const ThreadYield = struct {
-    extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
-    extern "c" fn sched_yield() c_int;
-};
-
-/// Offer the rest of this time slice to another runnable thread. Returns at
-/// once when none is runnable on this processor.
-fn yieldProcessor() void {
-    const target = @import("builtin");
-    if (target.os.tag == .linux) {
-        _ = std.os.linux.sched_yield();
-    } else if (target.os.tag == .windows) {
-        _ = ThreadYield.SwitchToThread();
-    } else if (target.os.tag == .macos) {
-        _ = ThreadYield.sched_yield();
-    } else std.atomic.spinLoopHint();
 }
 
 /// pg_stat_activity, pg_locks and the backend signal functions see every
@@ -454,7 +506,294 @@ fn activitySignal(_: *anyopaque, pid: i32, request: Raw.ActivitySignal) bool {
 }
 
 fn activityRegistry() Raw.ActivityRegistry {
-    return .{ .ptr = @ptrCast(&clients), .sessions = &activitySessions, .signal = &activitySignal };
+    return .{ .ptr = @ptrCast(&clients), .sessions = &activitySessions, .signal = &activitySignal,
+        .server_stats = &serverStatsHook, .memory = &memoryRegionsHook };
+}
+
+// ---- Operations monitoring (0.5.0 operations gate; monitor.sig) ------------
+// Structured events and the counters of ramsql_stat_server,
+// ramsql_stat_memory and --stats-interval. The engine calls the two
+// registry hooks while it executes a statement (under the store lock);
+// monitorTick takes the lock itself.
+
+fn monitorSink(bytes: []const u8) void {
+    sig.io.File.stderr().writeStreamingAll(.{}, bytes) catch {};
+}
+
+fn monitorUnixUs() ?i64 {
+    if (!wall_clock.available) return null;
+    return wall_clock.nowUs() catch null;
+}
+
+/// server.run: events on, counters from zero.
+fn monitorStart() void {
+    monitor.monotonic_ns = &monotonicClock;
+    monitor.unix_us = &monitorUnixUs;
+    monitor.sink = &monitorSink;
+    monitor.enabled = true;
+    monitor.reset();
+    monitor_serving = false;
+    admission_logged_at = std.math.minInt(i64);
+    admission_suppressed = 0;
+}
+
+/// Plan figures ramsql_stat_memory reports (set by run).
+const MonitorPlan = struct {
+    workspace_bytes: usize = 0,
+    result_bytes: usize = 0,
+    response_bytes: usize = 0,
+    cursor_cells: usize = 0,
+    transaction_bytes: usize = 0,
+};
+var monitor_plan: MonitorPlan = .{};
+
+/// An open database: the standalone store, or a ready cluster database.
+const OpenStore = struct { store: *const Store, oid: u32, name: []const u8 };
+
+fn openStores(out: *[cluster_entries_capacity]OpenStore) []OpenStore {
+    if (!cluster_options.database_cluster) {
+        out[0] = .{ .store = store, .oid = store.database_oid, .name = primary_database };
+        return out[0..1];
+    }
+    var count: usize = 0;
+    for (0..cluster_entries_capacity) |index| {
+        const current = cluster_registry.readyStoreAt(index) orelse continue;
+        const metadata = cluster_registry.metadataAt(index) orelse continue;
+        out[count] = .{ .store = current, .oid = metadata.oid, .name = metadata.name };
+        count += 1;
+    }
+    return out[0..count];
+}
+
+fn bytesOf(value: anytype) i64 {
+    return @intCast(@min(value, std.math.maxInt(i64)));
+}
+
+fn serverStatsHook(_: *anyopaque, out: *Raw.ServerStats) void {
+    fillServerStats(out);
+}
+
+fn fillServerStats(out: *Raw.ServerStats) void {
+    const counters = &monitor.counters;
+    var connections: i64 = 0;
+    for (clients) |*client| {
+        if (client.state.load(.acquire) == 2) connections += 1;
+    }
+    var statements = monitor.read(&counters.detached_statements);
+    var commits: i64 = 0;
+    var rollbacks: i64 = 0;
+    var opened: [cluster_entries_capacity]OpenStore = undefined;
+    for (openStores(&opened)) |entry| {
+        const stats = entry.store.database.database_stats;
+        statements +|= stats.statements;
+        commits +|= stats.xact_commit;
+        rollbacks +|= stats.xact_rollback;
+    }
+    const fsyncs = monitor.read(&counters.wal_fsyncs);
+    const last_checkpoint = monitor.read(&counters.checkpoint_last_ns);
+    out.* = .{
+        .start_us = if (monitor.start_unix_us) |us| sql.temporal.fromUnixUs(us) else null,
+        .uptime_us = @divFloor(@max(monotonicClock() - monitor.start_monotonic_ns, 0), 1000),
+        .connections = connections,
+        .max_connections = bytesOf(clients.len),
+        .connections_total = monitor.read(&counters.connections_total),
+        .admission_rejections = monitor.read(&counters.admission_rejections),
+        .auth_failures = monitor.read(&counters.auth_failures),
+        .statements = statements,
+        .xact_commit = commits,
+        .xact_rollback = rollbacks,
+        .wal_bytes = monitor.read(&counters.wal_bytes),
+        .wal_fsyncs = fsyncs,
+        .wal_fsync_avg_us = if (fsyncs != 0) @divFloor(monitor.read(&counters.wal_fsync_ns), fsyncs * 1000) else 0,
+        .wal_fsync_max_us = @divFloor(monitor.read(&counters.wal_fsync_max_ns), 1000),
+        .checkpoints = monitor.read(&counters.checkpoints),
+        .checkpoints_abandoned = monitor.read(&counters.checkpoints_abandoned),
+        .checkpoint_last_duration_us = if (last_checkpoint != 0) @divFloor(last_checkpoint, 1000) else null,
+        .checkpoint_last_stall_us = if (last_checkpoint != 0) @divFloor(monitor.read(&counters.checkpoint_last_stall_ns), 1000) else null,
+        .memory_refusals = memoryRefusals(),
+    };
+}
+
+/// Allocations refused since startup (53200 and region exhaustion): the
+/// memory ledger's, and every database's table banks.
+fn memoryRefusals() i64 {
+    var total: u64 = memory_ledger.stats().refused;
+    if (comptime table_banks) {
+        var opened: [cluster_entries_capacity]OpenStore = undefined;
+        for (openStores(&opened)) |entry| total +|= entry.store.database.bankUsage().refused;
+    }
+    return bytesOf(total);
+}
+
+fn memoryRow(visit: Raw.MemoryVisit, region: Raw.MemoryRegion) Raw.SqlError!void {
+    try visit.each(visit.context, &region);
+}
+
+/// ramsql_stat_memory: the ledger (budget and granted), the per-client
+/// result and response regions, the query workspace, and per database its
+/// table banks, schema region, value heap, cursor pool and WAL buffer.
+fn memoryRegionsHook(_: *anyopaque, visit: Raw.MemoryVisit) Raw.SqlError!void {
+    const ledger = memory_ledger.stats();
+    try memoryRow(visit, .{ .region = "ledger", .used_bytes = bytesOf(ledger.used), .capacity_bytes = bytesOf(ledger.limit) });
+    var results: usize = 0;
+    var responses: usize = 0;
+    for (clients) |*client| {
+        if (client.state.load(.acquire) == 0) continue;
+        results += client.result_region.memory.bytes.len;
+        responses += client.output_region.memory.bytes.len;
+    }
+    try memoryRow(visit, .{ .region = "client_results", .used_bytes = bytesOf(results), .capacity_bytes = bytesOf(monitor_plan.result_bytes *| clients.len) });
+    try memoryRow(visit, .{ .region = "client_responses", .used_bytes = bytesOf(responses), .capacity_bytes = bytesOf(monitor_plan.response_bytes *| clients.len) });
+    try memoryRow(visit, .{ .region = "query_workspace", .capacity_bytes = bytesOf(monitor_plan.workspace_bytes) });
+    var opened: [cluster_entries_capacity]OpenStore = undefined;
+    for (openStores(&opened)) |entry| {
+        const database = &entry.store.database;
+        if (comptime table_banks) {
+            const bank = database.bankUsage();
+            try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "table_banks", .used_bytes = bytesOf(bank.used_words *| 8), .capacity_bytes = bytesOf(bank.arena_words *| 8) });
+            const schema = database.schemaUsage();
+            try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "schema", .used_bytes = bytesOf(schema.used_words *| 8), .capacity_bytes = bytesOf(schema.arena_words *| 8) });
+        }
+        const heap = database.valueHeapStats();
+        if (heap.capacity != 0) try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "value_heap", .used_bytes = bytesOf(heap.used_bytes), .capacity_bytes = bytesOf(heap.capacity) });
+        const cursor_used = Raw.cursorBytes(database.cursors.used_cells) catch 0;
+        const cursor_capacity = Raw.cursorBytes(monitor_plan.cursor_cells) catch 0;
+        try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "cursor_pool", .used_bytes = bytesOf(cursor_used), .capacity_bytes = bytesOf(cursor_capacity) });
+        if (entry.store.encode_buffer.len != 0) try memoryRow(visit, .{ .database_oid = entry.oid, .database = entry.name, .region = "wal_buffer", .capacity_bytes = bytesOf(entry.store.encode_buffer.len) });
+    }
+}
+
+/// Periodic monitoring of the serving loops (one thread per mode calls
+/// it): a summary when allocations were refused, and --stats-interval.
+fn monitorTick(now: i64) void {
+    const due = monitor.due(now);
+    if (!due.refusals and !due.stats) return;
+    var stats: Raw.ServerStats = .{};
+    lockStore();
+    fillServerStats(&stats);
+    unlockStore();
+    if (due.refusals) monitor.summarizeRefusals(@intCast(stats.memory_refusals));
+    if (!due.stats) return;
+    const ledger = memory_ledger.stats();
+    monitor.event(.info, "stats", .{
+        .uptime_s = @divFloor(stats.uptime_us, 1000000), .connections = stats.connections, .max_connections = stats.max_connections,
+        .connections_total = stats.connections_total, .admission_rejections = stats.admission_rejections, .auth_failures = stats.auth_failures,
+        .statements = stats.statements, .xact_commit = stats.xact_commit, .xact_rollback = stats.xact_rollback,
+        .wal_bytes = stats.wal_bytes, .wal_fsyncs = stats.wal_fsyncs, .wal_fsync_avg_us = stats.wal_fsync_avg_us, .wal_fsync_max_us = stats.wal_fsync_max_us,
+        .checkpoints = stats.checkpoints, .checkpoints_abandoned = stats.checkpoints_abandoned,
+        .checkpoint_last_duration_us = stats.checkpoint_last_duration_us, .checkpoint_last_stall_us = stats.checkpoint_last_stall_us,
+        .memory_refusals = stats.memory_refusals, .memory_used_bytes = ledger.used, .memory_budget_bytes = ledger.limit,
+    });
+}
+
+/// Connection admission refusals (53300 / 53200 at startup, or a closed
+/// socket for a saturated TLS, MySQL or TDS listener). One line per
+/// second at most; the rest are counted into the next line's `suppressed`.
+var admission_logged_at: i64 = std.math.minInt(i64);
+var admission_suppressed: u64 = 0;
+
+fn admissionRejected(reason: []const u8, protocol: Protocol) void {
+    monitor.count(&monitor.counters.admission_rejections);
+    if (!monitor.wants(.warning)) return;
+    const now = monotonicClock();
+    if (now -| admission_logged_at < std.time.ns_per_s) {
+        admission_suppressed += 1;
+        return;
+    }
+    monitor.event(.warning, "connection_rejected", .{ .reason = reason, .protocol = protocol, .max_connections = clients.len, .suppressed = admission_suppressed });
+    admission_logged_at = now;
+    admission_suppressed = 0;
+}
+
+/// A login's outcome, once per connection: role, database, client address
+/// and method; never a password, proof or key.
+fn observeLogin(client: *Client) void {
+    switch (client.session) {
+        .postgres => |*session| {
+            if (session.authentication) |*auth| {
+                switch (auth.state) {
+                    .complete => loginOutcome(client, true, "scram-sha-256", session.loginUser(), session.loginDatabase()),
+                    .failed => loginOutcome(client, false, "scram-sha-256", session.loginUser(), session.loginDatabase()),
+                    else => {},
+                }
+            } else if (session.startup) loginOutcome(client, true, "trust", session.loginUser(), session.loginDatabase());
+        },
+        .mysql => |*session| {
+            const method = if (password_source != null) "caching_sha2_password" else "trust";
+            if (session.authenticated) {
+                loginOutcome(client, true, method, session.user[0..session.user_len], null);
+            } else if (client.closing and session.user_len != 0) loginOutcome(client, false, method, session.user[0..session.user_len], null);
+        },
+        .mssql => |*session| {
+            const method = if (password_source != null) "sql_login" else "trust";
+            if (session.state == .ready) {
+                loginOutcome(client, true, method, null, null);
+            } else if (client.closing and session.state == .login) loginOutcome(client, false, method, null, null);
+        },
+    }
+}
+
+fn loginOutcome(client: *Client, success: bool, method: []const u8, role: ?[]const u8, database: ?[]const u8) void {
+    client.login_logged = true;
+    const address = client.peer_address[0..client.peer_address_len];
+    const fields = .{ .role = role, .database = database, .client_addr = address, .client_port = client.peer_port, .method = method, .protocol = client.protocol };
+    if (success) {
+        monitor.count(&monitor.counters.auth_successes);
+        // Trusted local logins (--insecure-local) are routine: debug only.
+        monitor.event(if (std.mem.eql(u8, method, "trust")) .debug else .info, "auth_success", fields);
+    } else {
+        monitor.count(&monitor.counters.auth_failures);
+        monitor.event(.warning, "auth_failure", fields);
+    }
+}
+
+/// A connection closed because serving it failed. InvalidReply is a
+/// broken protocol-session invariant (fatal for that connection only).
+fn dispatchFailed(client: *Client, err: anyerror) void {
+    if (!client.login_logged) {
+        client.closing = true;
+        observeLogin(client);
+    }
+    const address = client.peer_address[0..client.peer_address_len];
+    if (err == error.InvalidReply) {
+        monitor.event(.err, "invariant_breach", .{ .reason = @errorName(err), .protocol = client.protocol, .client_addr = address, .action = "connection_closed" });
+    } else monitor.event(.debug, "connection_error", .{ .reason = @errorName(err), .protocol = client.protocol, .client_addr = address });
+}
+
+/// startup (version, listeners, memory plan) and ready: the listeners are
+/// bound and accept connections.
+fn logStartup(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) void {
+    var text: [listening.max_listeners * (tcp.Endpoint.max_text + 10)]u8 = undefined;
+    var used: usize = 0;
+    for (listeners, protocols, 0..) |listener, protocol, index| {
+        var endpoint_text: [tcp.Endpoint.max_text]u8 = undefined;
+        const endpoint = if (tcp.localEndpoint(listener)) |bound| bound.format(&endpoint_text) catch "?" else |_| "?";
+        const part = std.fmt.bufPrint(text[used..], "{s}{s}:{s}", .{ if (index != 0) "," else "", @tagName(protocol), endpoint }) catch break;
+        used += part.len;
+    }
+    const ledger = memory_ledger.stats();
+    const storage: []const u8 = if (options.database_cluster) "cluster" else if (options.memory) "memory" else if (options.checkpoint_stem != null) "checkpoint" else "wal";
+    monitor.event(.info, "startup", .{
+        .version = @import("ramsql").version, .listeners = text[0..used], .storage = storage, .workers = options.workers,
+        .max_connections = options.max_clients, .tls = options.tls_certificate_file != null,
+        .memory_budget_bytes = ledger.limit, .memory_granted_bytes = ledger.used,
+        .log_level = monitor.level, .stats_interval_s = @divFloor(monitor.stats_interval_ns, std.time.ns_per_s),
+    });
+    monitor.event(.info, "ready", .{ .listeners = text[0..used] });
+    monitor_serving = true;
+}
+
+/// Set by logStartup: the server was ready.
+var monitor_serving = false;
+
+/// run's end: shutdown after ready, else a refused startup.
+fn logStopped(outcome: ?anyerror) void {
+    const uptime_s = @divFloor(@max(monotonicClock() - monitor.start_monotonic_ns, 0), std.time.ns_per_s);
+    if (monitor_serving) {
+        // A graceful shutdown (lifecycle) names its request: SIGTERM, CTRL_BREAK_EVENT, ...
+        const reason = if (outcome) |err| @errorName(err) else if (lifecycle.requested()) lifecycle.requestName() else "stopped";
+        monitor.event(if (outcome != null) .err else .info, "shutdown", .{ .reason = reason, .uptime_s = uptime_s });
+    } else if (outcome) |err| monitor.event(.err, "startup_failed", .{ .reason = @errorName(err) });
 }
 
 /// PostgreSQL's reply to pg_terminate_backend (ProcessInterrupts): FATAL
@@ -469,40 +808,18 @@ fn adminTerminateError(output: []u8) error{BufferTooSmall}!usize {
     return total;
 }
 
-/// The connected peer's IPv4 address and port (pg_stat_activity
-/// client_addr / client_port). Listeners are IPv4; on failure both stay
-/// unknown (NULL).
-const WinPeer = struct {
-    extern "ws2_32" fn getpeername(socket: tcp.Socket, name: *anyopaque, length: *c_int) callconv(.winapi) c_int;
-};
+/// The connected peer's address and port (pg_stat_activity client_addr /
+/// client_port); IPv4-mapped peers of a dual-stack listener show as IPv4.
+/// On failure both stay unknown (NULL).
 fn notePeer(client: *Client) void {
-    const target = @import("builtin");
     client.peer_address_len = 0;
     client.peer_port = null;
-    var octets: [4]u8 = undefined;
-    var port_be: u16 = 0;
-    if (target.os.tag == .windows) {
-        var address: std.os.windows.ws2_32.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: c_int = @sizeOf(@TypeOf(address));
-        if (WinPeer.getpeername(client.socket, @ptrCast(&address), &length) != 0 or address.family != std.os.windows.ws2_32.AF.INET) return;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else if (target.os.tag == .linux) {
-        var address: std.os.linux.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: std.os.linux.socklen_t = @sizeOf(@TypeOf(address));
-        if (std.os.linux.errno(std.os.linux.getpeername(client.socket, @ptrCast(&address), &length)) != .SUCCESS or address.family != std.os.linux.AF.INET) return;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else if (target.os.tag == .macos) {
-        var address: std.c.sockaddr.in = .{ .port = 0, .addr = 0 };
-        var length: std.c.socklen_t = @sizeOf(@TypeOf(address));
-        if (std.c.getpeername(client.socket, @ptrCast(&address), &length) != 0 or address.family != std.c.AF.INET) return;
-        octets = @bitCast(address.addr);
-        port_be = address.port;
-    } else return;
-    const text = std.fmt.bufPrint(&client.peer_address, "{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] }) catch return;
+    const peer = tcp.peerEndpoint(client.socket) catch return;
+    var address = peer.address;
+    if (address.ipv4Mapped()) |octets| address = .ipv4(octets);
+    const text = address.format(&client.peer_address) catch return;
     client.peer_address_len = @intCast(text.len);
-    client.peer_port = std.mem.bigToNative(u16, port_be);
+    client.peer_port = peer.port;
 }
 const PG = pg.SessionWithAdmission(DB, true);
 const LocalProjection = pg.local_key.CanonicalProjection(Raw.ReadContext.PackedPrimaryKeyLayout);
@@ -517,7 +834,7 @@ const capacity = profile.client_ceiling;
 const input_capacity = 65536;
 const output_capacity = @max(PG.responseCapacity(), @max(MySQL.responseCapacity(), TDS.responseCapacity())) + 32768;
 const Session = union(Protocol) { postgres: PG, mysql: MySQL, mssql: TDS };
-const Reply = struct { consumed: usize, written: usize, close: bool, blocked: bool, cancel: ?pg.Cancel = null };
+const Reply = struct { consumed: usize, written: usize, close: bool, blocked: bool, cancel: ?pg.Cancel = null, start_tls: bool = false };
 // One execution context per reactor, reused only by its owning native thread.
 // Results remain client-owned; the complete codec call ends before reuse.
 const Reader=struct {
@@ -610,7 +927,9 @@ const Client = struct {
     /// (0: none), so a request never spills into a reused slot.
     terminate_request: std.atomic.Value(u64) = .init(0),
     socket: tcp.Socket = tcp.invalid_socket,
-    connection: DB = .{ .store = store, .id = 0 },
+    // Client slots are zeroed page_region memory; acceptClient binds the
+    // store (connection.initInPlace), so no default store is ever read.
+    connection: DB = .{ .store = undefined, .id = 0 },
     /// The active member of `session`. Tag tests read this field: comparing
     /// the union by value (`session == .postgres`) copies the whole
     /// ~1.1 MiB session into the frame in Debug builds, which overflowed
@@ -625,7 +944,13 @@ const Client = struct {
     output_region: owned_pages.Region = .{},
     startup_region: owned_pages.Region = .{},
     transport: ?*postgres_tls.Transport = null,
+    /// A MySQL/TDS switch to TLS waiting for plaintext output to drain.
+    upgrade: ?postgres_tls.Framing = null,
     database_binding: ?ClusterRegistry.Binding = null,
+    /// Cluster role login: the OID of the database whose catalog supplied
+    /// the SCRAM verifier (0: none, the configured credentials only). The
+    /// admission must route to that same database.
+    credential_database: u32 = 0,
     reader:?*Reader=null,
     read_deadline:?i64=null,
     /// What ended the read request's statement, while read_deadline is
@@ -651,6 +976,8 @@ const Client = struct {
     output_sent: usize = 0,
     closing: bool = false,
     touched: i64 = 0,
+    /// When this connection took its slot (the authentication deadline).
+    admitted_at: i64 = 0,
     /// A statement of this client is parked on a lock.
     blocked: bool = false,
     cancel_secret: u32 = 0,
@@ -662,9 +989,11 @@ const Client = struct {
     /// Result value bytes high-water mark (out-of-line values, PERF-16).
     result_values_high: usize = 0,
     /// pg_stat_activity: peer address text, port and connection start.
-    peer_address: [15]u8 = undefined,
+    peer_address: [tcp.Address.max_text]u8 = undefined,
     peer_address_len: u8 = 0,
     peer_port: ?i32 = null,
+    /// The login's outcome was logged (monitor: authentication events).
+    login_logged: bool = false,
     ordinary_bytes: u64 = 0,
     local_admission: u64 = 0,
     local_direct_seen: u64 = 0,
@@ -690,6 +1019,8 @@ const Client = struct {
 
     fn close(self: *Client) void {
         if (mapped_local_plans.len != 0) self.localPlan().clear();
+        // A connection closed during COPY FROM returns its row buffers.
+        if (self.protocol == .postgres) self.session.postgres.releaseCopyLines();
         self.surplus.drop();
         const active = self.state.load(.acquire) == 2;
         if (active) lockStore();
@@ -786,6 +1117,21 @@ const Client = struct {
         self.output_len += written;
     }
 
+    /// The authentication deadline passed before the login completed.
+    fn loginExpired(self: *const Client, now: i64) bool {
+        if (now - self.admitted_at < authentication_timeout_ns) return false;
+        return switch (self.protocol) {
+            .postgres => blk: {
+                const session = &self.session.postgres;
+                if (!session.startup) break :blk true;
+                if (session.authentication) |*auth| break :blk auth.state != .complete;
+                break :blk false;
+            },
+            .mysql => !self.session.mysql.authenticated,
+            .mssql => self.session.mssql.state != .ready and self.session.mssql.state != .closed,
+        };
+    }
+
     fn terminateRequested(self: *const Client) bool {
         const requested = self.terminate_request.load(.acquire);
         return requested != 0 and requested == self.cancel_key.load(.acquire);
@@ -826,6 +1172,16 @@ const Client = struct {
 
     fn dispatch(self: *Client) !void {
         if (self.blocked or self.output_sent != 0 or self.closing or (self.input_len == 0 and !self.connection.copyBlocked() and !self.queuedSimpleQuery())) return;
+        if (self.upgrade != null) return;
+        if (self.protocol == .mssql and self.transport == null and tls_slots.len != 0 and
+            self.session.mssql.awaitingPrelogin() and self.input[self.input_start] == 0x16)
+        {
+            // TDS 8 strict: a TLS ClientHello (ALPN tds/8.0) comes first.
+            try self.session.mssql.enterStrict();
+            self.upgrade = .direct;
+            try self.attachUpgrade();
+            return;
+        }
         // Cancellation is control traffic and must not queue behind SQL held
         // by another reactor. An established session cannot send startup frames.
         if (parallel and self.transport == null and self.protocol == .postgres and !self.session.postgres.startup) {
@@ -833,18 +1189,25 @@ const Client = struct {
                 cancelBackend(key); self.consume(16); self.closing = true; return;
             }
         }
-        if (!self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
-        if (!self.queuedSimpleQuery() and try self.dispatchRead(false)) return;
+        // While this serve turn holds the exclusive lane, its next frames
+        // stay on it: the shared gate cannot be taken under the lane.
+        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
+        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchRead(false)) {
+            monitor.count(&monitor.counters.detached_statements);
+            return;
+        }
         const flushes = lazy_flushes;
-        lockStore();
+        if (lane_held) lane_held = false else lockStore();
         reactor_stats.exclusive += 1;
         // A writer entering the lane gave other sessions' lazy blocks their
         // transaction slots (flushLazyBlocks), installing their sessions.
         if (lazy_flushes != flushes) self.connection.installSession();
         var locked = true;
+        // The lane is kept for the turn's next frame (releaseLane): the
+        // Bind, Describe, Execute and Sync of one pipelined statement drain
+        // the readers once, not once per protocol message.
         defer if (locked) {
-            maybeCheckpoint();
-            unlockStore();
+            lane_held = true;
         };
         if (parallel) {
             store.interrupt_context = self;
@@ -875,11 +1238,11 @@ const Client = struct {
             },
             .mysql => |*session| blk: {
                 const r = try session.handle(&self.connection, input, output);
-                break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked };
+                break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .start_tls = r.start_tls };
             },
             .mssql => |*session| blk: {
                 const r = try session.handle(&self.connection, input, output);
-                break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked };
+                break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .start_tls = r.start_tls };
             },
         };
         notification_sequence.store(store.database.notificationSequence(), .release);
@@ -909,6 +1272,29 @@ const Client = struct {
         } else if (reply.written == 0 and self.input_len == self.input.len) return error.RequestTooLarge;
         self.output_len += reply.written;
         self.closing = reply.close;
+        if (reply.start_tls and !reply.close) {
+            if (tls_slots.len == 0 or self.transport != null) return error.InvalidReply;
+            // MySQL SSLRequest: TLS records follow directly. TDS PRELOGIN:
+            // the response leaves in plaintext, then the handshake is
+            // carried in PRELOGIN packets.
+            self.upgrade = if (self.protocol == .mssql) .tds_prelogin else .direct;
+            if (self.output_len == 0) try self.attachUpgrade();
+        }
+    }
+
+    /// Switch this MySQL/TDS connection to TLS once its plaintext output
+    /// has drained. Input that already arrived is the client's handshake.
+    fn attachUpgrade(self: *Client) !void {
+        const framing = self.upgrade orelse return;
+        self.upgrade = null;
+        const slot = (@intFromPtr(self) - @intFromPtr(clients.ptr)) / @sizeOf(Client);
+        const transport = try tls_slots[slot].openFramed(&tls_credentials, framing, self.protocol == .mssql);
+        self.transport = transport;
+        try transport.inject(self.input[self.input_start..][0..self.input_len]);
+        std.crypto.secureZero(u8, self.input[self.input_start..][0..self.input_len]);
+        self.input_start = 0;
+        self.input_len = 0;
+        try self.pullTls(transport);
     }
 
     /// Called without the gate after this client's commit was staged. A
@@ -924,9 +1310,10 @@ const Client = struct {
             owner.publishStagedThrough(persistence.durable.load(.acquire));
             notification_sequence.store(owner.database.notificationSequence(), .release);
             maybeCheckpoint();
-        } else |_| {
+        } else |err| {
             persistence.file.poison();
             owner.failStaged();
+            monitor.event(.err, "wal_poisoned", .{ .reason = @errorName(err), .step = "group_commit_flush", .writes_disabled = true });
         }
         if (self.connection.stagedCommitFailed() or self.connection.stagedSequence() != 0) {
             // Settle synchronously if the flush raced a publication order
@@ -1024,6 +1411,7 @@ const Client = struct {
         self.consume(reply.consumed);
         self.output_len += reply.written;
         reactor_stats.lazy += 1;
+        monitor.count(&monitor.counters.detached_statements);
         // The block's idle-in-transaction timer, as after any request.
         self.idle_transaction_deadline = null;
         self.idle_transaction_after_flush_ms = session.idleTransactionTimeout(&self.connection);
@@ -1126,13 +1514,13 @@ const Client = struct {
             };
         }
         var prepared=true;
-        if (!prepared_primary_key) if(source) |text| self.connection.prepareDetachedRead(context, text, snapshot, session.result.rows.len) catch |err| switch (err) {
+        if (!prepared_primary_key) if(source) |text| self.connection.prepareDetachedRead(context, text, snapshot, session.result.boundRows()) catch |err| switch (err) {
             error.QueryCanceled,error.QueryWorkLimit=>{prepared=false;},
             else=>return false,
         };
         // Responses spanning socket drains need a transaction-owned snapshot.
         // Detached contexts are borrowed only for the current codec call.
-        if (prepared and context.requiresResultStreaming(session.result.rows.len)) return false;
+        if (prepared and context.requiresResultStreaming(session.result.cells.len)) return false;
         // Dynamic named-zone resolution retains the existing serialized cache
         // ownership. Typed temporal values use the immutable session zone.
         if(source!=null and prepared and !prepared_primary_key and context.needsZoneResolver()) return false;
@@ -1326,6 +1714,7 @@ const Client = struct {
             self.close();
             return;
         }
+        if (self.upgrade != null) return self.attachUpgrade();
         // ReadyForQuery enters the idle read phase only once output drains.
         self.armIdleTimeoutAfterFlush();
         self.admitLocalProjection();
@@ -1350,7 +1739,7 @@ const Client = struct {
         }
         const established = transport.established();
         self.input_len += try transport.pull(self.input[self.input_len..]);
-        if (!established and transport.established()) {
+        if (!established and transport.established() and self.protocol == .postgres) {
             // The same leaf was sent by this completed TLS exchange. The
             // PostgreSQL codec must see the binding before any startup bytes.
             try self.session.postgres.configureChannelBinding(tls_credentials.endpoint(), false);
@@ -1363,7 +1752,7 @@ const Client = struct {
     fn settled(self: *const Client) bool {
         if (self.protocol == .postgres and self.session.postgres.continuingResponse()) return false;
         return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and
-            self.output_len == 0 and !self.blocked and !self.closing and self.transport == null;
+            self.output_len == 0 and !self.blocked and !self.closing and (if (self.transport) |transport| transport.quiescent() else true);
     }
 
     fn wantsRead(self: *const Client) bool {
@@ -1419,6 +1808,7 @@ const Client = struct {
         if (owner) |reader| execution_activity.leave(reader.slot);
         if (try dispatched) {
             reactor_stats.fast += 1;
+            monitor.count(&monitor.counters.detached_statements);
             if (!self.closing and self.terminateRequested()) self.applyTerminate(0);
             try self.flush();
         }
@@ -1438,7 +1828,13 @@ const Client = struct {
         reactor_stats.turns += 1;
         var frames: usize = 0;
         while (frames < 32) : (frames += 1) {
-            if (self.sessionDeadline() != null) self.expireSessionTimeout(monotonicClock());
+            // Readers queued behind the lane get it back at least as often
+            // as a statement's own execution checkpoints yield it (RB-12).
+            if (lane_held and monotonicClock() >= next_reader_yield) releaseLane();
+            if (self.sessionDeadline() != null) {
+                releaseLane();
+                self.expireSessionTimeout(monotonicClock());
+            }
             if (self.socket == tcp.invalid_socket) return false;
             const before = self.input_len;
             const previous_output = self.output_len;
@@ -1448,17 +1844,23 @@ const Client = struct {
             if (owner) |reader| execution_activity.enter(reader.slot);
             const dispatched = self.dispatch();
             if (owner) |reader| execution_activity.leave(reader.slot);
-            dispatched catch {
+            dispatched catch |err| {
+                releaseLane();
+                dispatchFailed(self, err);
                 self.close();
                 return false;
             };
+            if (!self.login_logged) observeLogin(self);
             if (!self.closing and self.terminateRequested()) {
+                releaseLane();
                 self.applyTerminate(previous_output);
                 break;
             }
             self.noteUsage();
             if (self.blocked or (before == self.input_len and previous_output == self.output_len) or self.closing) break;
         }
+        // The lane a frame kept is released before anything else locks.
+        releaseLane();
         if (self.transport) |transport| {
             if (transport.peer_closed) {
                 if (self.blocked) { self.close(); return false; }
@@ -1487,11 +1889,14 @@ const Client = struct {
 
     fn noteUsage(self: *Client) void {
         self.output_high = @max(self.output_high, self.output_len);
-        const rows = switch (self.session) {
-            .postgres => |*session| session.result.row_count,
-            .mysql => |*session| session.result.row_count,
-            .mssql => |*session| session.result.row_count,
+        // Rows are counted at the default result width: a wide row takes
+        // its cells' worth of default-width rows (ZPM sizes rows by width).
+        const cells = switch (self.session) {
+            .postgres => |*session| session.result.row_count * session.result.row_width,
+            .mysql => |*session| session.result.row_count * session.result.row_width,
+            .mssql => |*session| session.result.row_count * session.result.row_width,
         };
+        const rows = std.math.divCeil(usize, cells, Raw.Result.default_width) catch unreachable;
         self.result_rows_high = @max(self.result_rows_high, rows);
         const values = switch (self.session) {
             .postgres => |*session| session.result.values.used,
@@ -1529,10 +1934,10 @@ const Client = struct {
             self.output_high = 0;
         }
         if (result_over) {
-            const keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
+            const keep = client_result_charge_rows * Raw.Result.default_row_bytes;
             if (self.result_region.memory.bytes.len > keep) {
                 self.result_region.memory.discard(keep, self.result_region.memory.bytes.len - keep) catch {};
-                noteReleased(self.result_rows_high * @sizeOf(Raw.Result.ResultRow) -| keep + self.result_values_high);
+                noteReleased(self.result_rows_high * Raw.Result.default_row_bytes -| keep + self.result_values_high);
             }
             self.result_rows_high = 0;
             self.result_values_high = 0;
@@ -1542,8 +1947,8 @@ const Client = struct {
 
     /// Bytes of result and response pages resident beyond their charges.
     fn residentSurplus(self: *const Client) u64 {
-        const result_keep = client_result_charge_rows * @sizeOf(Raw.Result.ResultRow);
-        const rows = self.result_rows_high * @sizeOf(Raw.Result.ResultRow) + self.result_values_high;
+        const result_keep = client_result_charge_rows * Raw.Result.default_row_bytes;
+        const rows = self.result_rows_high * Raw.Result.default_row_bytes + self.result_values_high;
         return (rows -| result_keep) + (self.output_high -| client_output_charge);
     }
 };
@@ -1553,17 +1958,39 @@ const Client = struct {
 // `.{}` would embed each type's default image in the executable
 // (test_reviewer_runtime), and a zero fill would make all of the store
 // resident at once.
-var store_memory: [@sizeOf(Store)]u8 align(@alignOf(Store)) = @splat(0);
-var persistence_memory: [@sizeOf(Persistence)]u8 align(@alignOf(Persistence)) = @splat(0);
-var overflow_memory: [@sizeOf([capacity + 4]OverflowCancel)]u8 align(@alignOf(OverflowCancel)) = @splat(0);
-const store: *Store = @ptrCast(&store_memory);
-const persistence: *Persistence = @ptrCast(&persistence_memory);
+//
+// Native SB0 caps an image (code, data and .bss) at 124 MiB and the store
+// alone is larger at the hosted profile, so there the three live in one
+// page_region reservation (the kernel's memory objects, zero-filled like
+// .bss) taken by the first resetGlobals; the pointers are set then.
+const globals_in_region = @import("builtin").os.tag == .sb0;
+const store_bytes = if (globals_in_region) 0 else @sizeOf(Store);
+const persistence_bytes = if (globals_in_region) 0 else @sizeOf(Persistence);
+const overflow_bytes = if (globals_in_region) 0 else @sizeOf([capacity + 4]OverflowCancel);
+var store_memory: [store_bytes]u8 align(@alignOf(Store)) = @splat(0);
+var persistence_memory: [persistence_bytes]u8 align(@alignOf(Persistence)) = @splat(0);
+var overflow_memory: [overflow_bytes]u8 align(@alignOf(OverflowCancel)) = @splat(0);
+var store: *Store = if (globals_in_region) undefined else @ptrCast(&store_memory);
+var persistence: *Persistence = if (globals_in_region) undefined else @ptrCast(&persistence_memory);
 var globals_fresh = true;
+var globals_region: pages.Region = .{};
+
+/// SB0: the store, persistence and overflow queue in one reservation.
+fn reserveGlobals() !void {
+    const persistence_at = std.mem.alignForward(usize, @sizeOf(Store), @alignOf(Persistence));
+    const overflow_at = std.mem.alignForward(usize, persistence_at + @sizeOf(Persistence), @alignOf(OverflowCancel));
+    globals_region = try pages.reserve(overflow_at + @sizeOf([capacity + 4]OverflowCancel));
+    const base = globals_region.bytes.ptr;
+    store = @ptrCast(@alignCast(base));
+    persistence = @ptrCast(@alignCast(base + persistence_at));
+    overflow_cancels = @ptrCast(@alignCast(base + overflow_at));
+}
 
 /// Defaults of the large globals, without a default image. The first call
 /// of the process finds them still all zero (.bss) and writes only their
 /// non-zero defaults (initFresh); a later one resets them in place.
-fn resetGlobals() void {
+fn resetGlobals() !void {
+    if (globals_in_region and globals_fresh) try reserveGlobals();
     if (globals_fresh) {
         store.initFresh();
         Store.mem_init.initFresh(Persistence, persistence);
@@ -1576,6 +2003,10 @@ fn resetGlobals() void {
     globals_fresh = false;
 }
 var checkpoint_every: u64 = 0;
+var checkpoint_keep: usize = 2;
+pub const max_checkpoint_keep = @import("persistence.sig").max_keep;
+pub const default_checkpoint_inline_rows: u64 = 4096;
+var checkpoint_inline_rows: u64 = default_checkpoint_inline_rows;
 var last_checkpoint_attempt: u64 = 0;
 
 /// Group commit (PERF-03/04). Commits staged under the gate wait here,
@@ -1620,13 +2051,51 @@ var group_commit: GroupCommit = .{};
 /// the old WAL authoritative. An uncertain manifest switch closes writes.
 /// `--checkpoint-every N` rotates as soon as N records were appended, also
 /// while commits are staged for group commit: they are settled here.
+/// A privileged CHECKPOINT statement publishes a generation at once when
+/// anything was logged since the selected one. An image of more than
+/// `--checkpoint-inline-rows` row slots is handed to the checkpoint worker
+/// (backgroundRotation); while it runs, triggers wait for it and a
+/// CHECKPOINT request stays pending until the next writer turn after it.
 fn maybeCheckpoint() void {
-    if (checkpoint_every == 0 or store.storage_failed) return;
+    if (rotation_worker.busy.load(.acquire)) return;
+    const requested = store.database.checkpoint_requested;
+    store.database.checkpoint_requested = false;
+    if ((checkpoint_every == 0 and !requested) or store.storage_failed) return;
     const base = persistence.checkpointBaseSequence() orelse return;
     const sequence = persistence.sequence;
-    if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
-    // The WAL handle must not change under a flusher. A flush in flight
-    // needs no gate, so it finishes; holding `mutex` keeps new ones out.
+    if (requested) {
+        if (sequence <= base and store.stagedCount() == 0) return;
+    } else if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
+    last_checkpoint_attempt = sequence;
+    if (rotation_worker.started and imageRowSlots() > checkpoint_inline_rows) {
+        rotation_worker.busy.store(true, .release);
+        rotation_worker.wanted.store(true, .release);
+        rotation_worker.signal.notify();
+        return;
+    }
+    if (!quiesceFlushes()) return;
+    defer group_commit.mutex.unlock();
+    monitor.checkpointBegin(.inline_rotation, sequence, imageRowSlots());
+    const rotation_started = monotonicClock();
+    persistence.rotateCheckpoint(recovery_buffer, null) catch |err| {
+        monitor.checkpointStall(monotonicClock() - rotation_started);
+        rotationNotice(err);
+        return;
+    };
+    // Inline: writers wait for the whole rotation.
+    monitor.checkpointStall(monotonicClock() - rotation_started);
+    if (persistence.checkpoint_selection) |selection| monitor.checkpointPublished(selection.generation);
+    retireCheckpoints();
+}
+
+/// Writer gate held. The WAL handle must not change under a flusher: a
+/// flush in flight needs no gate, so it finishes; holding
+/// `group_commit.mutex` keeps new ones out. The image and the new WAL must
+/// hold every logged commit: the staged ones are flushed and published now.
+/// Their owners find them published (or failed, never acknowledged) when
+/// they take the gate again in settleCommit. True with the mutex held (the
+/// caller unlocks it); false, mutex released, when that flush failed.
+fn quiesceFlushes() bool {
     while (true) {
         const epoch = group_commit.signal.epoch.load(.acquire);
         group_commit.mutex.lock();
@@ -1634,23 +2103,251 @@ fn maybeCheckpoint() void {
         group_commit.mutex.unlock();
         group_commit.signal.wait(epoch, 50);
     }
-    defer group_commit.mutex.unlock();
-    // The image must include every logged commit: flush and publish the
-    // staged ones now. Their owners find them published (or failed, never
-    // acknowledged) when they take the gate again in settleCommit.
     if (store.stagedCount() != 0) {
         store.settleStaged() catch |err| {
             persistence.file.poison();
             dataNotice(@errorName(err), " (group commit flush failed; writes disabled)\n");
-            return;
+            monitor.event(.err, "wal_poisoned", .{ .reason = @errorName(err), .step = "checkpoint_settle", .writes_disabled = true });
+            group_commit.mutex.unlock();
+            return false;
         };
         notification_sequence.store(store.database.notificationSequence(), .release);
     }
-    last_checkpoint_attempt = sequence;
-    persistence.rotateCheckpoint(recovery_buffer, null) catch |err| {
-        const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";
-        dataNotice(@errorName(err), line);
+    return true;
+}
+
+fn rotationNotice(err: anyerror) void {
+    const line = if (store.storage_failed) " (checkpoint selector uncertain; writes disabled)\n" else " (checkpoint deferred; prior WAL remains active)\n";
+    dataNotice(@errorName(err), line);
+    monitor.checkpointAbandoned(@errorName(err), store.storage_failed);
+}
+
+/// Row slots the next image reads (bounded: one sum per table slot).
+fn imageRowSlots() u64 {
+    var total: u64 = 0;
+    for (store.database.tables[0..]) |*table| {
+        if (table.live) total += table.row_high;
+    }
+    return total;
+}
+
+/// After a durable selection: remove superseded generations. A file that
+/// stays (still open elsewhere, e.g. by an online backup) is retried at
+/// the next rotation or startup; nothing here affects writes.
+fn retireCheckpoints() void {
+    const retired = persistence.retireCheckpoints(checkpoint_keep, null) catch |err| {
+        dataNotice(@errorName(err), " (checkpoint retirement deferred)\n");
+        return;
     };
+    if (retired.failed != 0) dataNotice("FileRemoveFailed", " (some superseded checkpoint files stay until the next retirement)\n");
+}
+
+/// Bounded write stalls (0.5.0 backup_restore gate). One thread per
+/// checkpoint database rotates large images while writers keep committing:
+///   1. cut, writer gate: settle staged commits, pin the MVCC snapshot,
+///      record the old WAL position (no row is read);
+///   2. image, store mutex only (readers go on): rows at the pinned
+///      snapshot, yielding to every waiting writer between rows
+///      (yieldImage); DDL meanwhile ends it (checkpoint deferred);
+///   3. publish the image and the new WAL's anchor, no lock;
+///   4. copy the old WAL's records since the cut into the new WAL, no lock,
+///      until at most `final_tail_records` remain;
+///   5. writer gate: copy those, sync, select, hand off (bounded records
+///      and three syncs, independent of the database size);
+///   6. retire superseded generations, no lock.
+/// Every phase before the selection leaves the old generation selected and
+/// complete; crash recovery is the same as for an inline rotation.
+const RotationWorker = struct {
+    thread: threads.Thread = .{},
+    signal: threads.Signal = .{},
+    started: bool = false,
+    /// A rotation was handed over and has not ended.
+    busy: std.atomic.Value(bool) = .init(false),
+    wanted: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+    stack: ?resource_budget.Token = null,
+    scratch_region: owned_pages.Region = .{},
+    /// The worker's image and record scratch: the store encodes commits
+    /// into recovery_buffer meanwhile. Holds any record (transaction_bytes).
+    scratch: []u8 = &.{},
+    /// Image bytes waiting for their file write (image_staging_bytes).
+    staging: []u8 = &.{},
+};
+var rotation_worker: RotationWorker = .{};
+/// Writers take store_mutex in every mode while the worker exists (it reads
+/// the store between their turns); `store_waiters` counts writers waiting.
+var store_locking = false;
+var store_waiters: std.atomic.Value(u32) = .init(0);
+/// Records the final, gated phase copies at most (else another catch-up).
+const final_tail_records: u64 = 256;
+const max_catch_up_rounds = 64;
+const max_finish_attempts = 8;
+
+fn startRotationWorker(transaction_bytes: usize) !void {
+    if (!threads.available) return error.UnsupportedPlatform;
+    const worker = &rotation_worker;
+    worker.stack = try memory_ledger.acquire(worker_budget_each);
+    errdefer {
+        memory_ledger.release(worker.stack.?) catch @panic("lost checkpoint worker grant");
+        worker.stack = null;
+    }
+    try worker.scratch_region.reserve(&memory_ledger, transaction_bytes + image_staging_bytes);
+    errdefer worker.scratch_region.close() catch @panic("lost checkpoint worker scratch");
+    worker.scratch = worker.scratch_region.memory.bytes[0..transaction_bytes];
+    worker.staging = worker.scratch_region.memory.bytes[transaction_bytes..][0..image_staging_bytes];
+    worker.busy.store(false, .release);
+    worker.wanted.store(false, .release);
+    worker.stop.store(false, .release);
+    store_locking = true;
+    errdefer store_locking = false;
+    try worker.thread.start(&rotationWorkerEntry, null);
+    worker.started = true;
+}
+
+/// After every reactor and client is gone: end the worker, abandoning a
+/// rotation it has not selected (the old generation stays complete).
+fn stopRotationWorker() void {
+    const worker = &rotation_worker;
+    if (!worker.started) return;
+    worker.stop.store(true, .release);
+    worker.signal.notify();
+    worker.thread.join() catch @panic("cannot release the checkpoint worker");
+    worker.started = false;
+    persistence.abandonRotation();
+    store_locking = false;
+    worker.scratch = &.{};
+    worker.staging = &.{};
+    worker.scratch_region.close() catch @panic("lost checkpoint worker scratch");
+    if (worker.stack) |token| memory_ledger.release(token) catch @panic("lost checkpoint worker grant");
+    worker.stack = null;
+}
+
+fn rotationWorkerEntry(_: ?*anyopaque) void {
+    const worker = &rotation_worker;
+    while (!worker.stop.load(.acquire)) {
+        const epoch = worker.signal.epoch.load(.acquire);
+        if (worker.wanted.swap(false, .acq_rel)) {
+            monitor.checkpointBegin(.background, persistence.appended.load(.acquire), null);
+            backgroundRotation(worker.scratch);
+            // Paths that end without a notice (a failed group-commit flush
+            // reported itself): still close the rotation's record.
+            monitor.checkpointAbandoned("RotationEnded", false);
+            worker.busy.store(false, .release);
+            continue;
+        }
+        worker.signal.wait(epoch, 1000);
+    }
+}
+
+/// The image's pause between rows (store mutex held): when a writer waits
+/// for the store and the image has held it for image_quantum_ns, let the
+/// writers in, then take the store back. The quantum keeps the image
+/// moving under a saturating writer (a writer's stall grows by at most it).
+fn yieldImage(_: ?*anyopaque) bool {
+    if (rotation_worker.stop.load(.acquire)) {
+        // Ends the image at once (SnapshotInterrupted) on shutdown.
+        store.database.catalog_epoch +%= 1;
+        return true;
+    }
+    const flush = persistence.rotationStaged() >= image_flush_bytes;
+    const waiting = store_waiters.load(.acquire) != 0 and sig.os.clockMonotonicNs() - image_held_since >= image_quantum_ns;
+    if (!flush and !waiting) return false;
+    store_mutex.unlock();
+    // The staged image bytes are copies: writing them needs no store.
+    const flushed = if (flush) persistence.flushRotationImage() else {};
+    var spins: usize = 0;
+    while (waiting and store_waiters.load(.acquire) != 0 and spins < 1024) : (spins += 1) threads.yieldProcessor();
+    store_mutex.lock();
+    image_held_since = sig.os.clockMonotonicNs();
+    flushed catch |err| {
+        // Ends the image (SnapshotInterrupted); the rotation is abandoned.
+        image_flush_error = err;
+        store.database.catalog_epoch +%= 1;
+    };
+    return true;
+}
+/// Staged image bytes are written at the next pause once this many collect.
+const image_flush_bytes: usize = 256 * 1024;
+/// Image bytes staged before their file write (RotationWorker.staging).
+const image_staging_bytes: usize = 1024 * 1024;
+var image_flush_error: ?anyerror = null;
+/// Store time the image takes before letting waiting writers in.
+const image_quantum_ns: i64 = 500 * 1000;
+var image_held_since: i64 = 0;
+
+fn abandonBackground(err: anyerror) void {
+    lockStore();
+    persistence.abandonRotation();
+    rotationNotice(err);
+    unlockStore();
+}
+
+fn backgroundRotation(scratch: []u8) void {
+    lockStore();
+    const cut_started = monotonicClock();
+    if (!quiesceFlushes()) {
+        unlockStore();
+        return;
+    }
+    const began = persistence.beginRotation(null);
+    group_commit.mutex.unlock();
+    began catch |err| {
+        rotationNotice(err);
+        unlockStore();
+        return;
+    };
+    monitor.checkpointStall(monotonicClock() - cut_started);
+    unlockStore();
+
+    store_mutex.lock();
+    image_held_since = sig.os.clockMonotonicNs();
+    image_flush_error = null;
+    const written = persistence.writeRotationImage(scratch, rotation_worker.staging, .{ .context = null, .run = &yieldImage });
+    store_mutex.unlock();
+    written catch |err| return abandonBackground(image_flush_error orelse err);
+    persistence.publishRotationImage(null) catch |err| return abandonBackground(err);
+    var round: usize = 0;
+    while (round < max_catch_up_rounds) : (round += 1) {
+        const behind = persistence.catchUpRotation(scratch) catch |err| return abandonBackground(err);
+        if (behind <= final_tail_records) break;
+    }
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        if (rotation_worker.stop.load(.acquire)) return abandonBackground(error.ServerStopping);
+        lockStore();
+        const finish_started = monotonicClock();
+        if (!quiesceFlushes()) {
+            persistence.abandonRotation();
+            unlockStore();
+            return;
+        }
+        // Writers outpacing the copy: after max_finish_attempts the rest is
+        // copied here, a stall bounded by their rate, not the database size.
+        const limit = if (attempt + 1 >= max_finish_attempts) std.math.maxInt(u64) else final_tail_records;
+        const finished = persistence.finishRotation(scratch, limit, null);
+        group_commit.mutex.unlock();
+        finished catch |err| {
+            if (err == error.CheckpointBehind) {
+                unlockStore();
+                _ = persistence.catchUpRotation(scratch) catch |copy_err| return abandonBackground(copy_err);
+                continue;
+            }
+            persistence.abandonRotation();
+            rotationNotice(err);
+            unlockStore();
+            return;
+        };
+        const selected = persistence.checkpoint_selection.?.generation;
+        monitor.checkpointStall(monotonicClock() - finish_started);
+        monitor.checkpointPublished(selected);
+        unlockStore();
+        const retired = persistence.retireSelected(selected, checkpoint_keep, null) catch |err| {
+            dataNotice(@errorName(err), " (checkpoint retirement deferred)\n");
+            return;
+        };
+        if (retired.failed != 0) dataNotice("FileRemoveFailed", " (some superseded checkpoint files stay until the next retirement)\n");
+        return;
+    }
 }
 const cluster_capacity = 4;
 const cluster_entries_capacity = cluster_capacity + 1;
@@ -1701,6 +2398,15 @@ var verifier: ?scram.Verifier = null;
 var catalog_verifiers: [config.catalog_objects]scram.Verifier = undefined;
 var catalog_credentials: ?scram.Credentials = null;
 var bind_catalog_role = false;
+/// Role logins also use SQL-set role passwords (pg_authid.rolpassword):
+/// on with role binding. In a database cluster every database has its own
+/// role catalog: a login uses the catalog of the database it names.
+var catalog_passwords = false;
+/// Verifiers for MySQL and TDS password logins (the PostgreSQL credentials).
+var password_source: ?scram.Source = null;
+/// caching_sha2_password fast authentication: one entry per catalog role.
+var fast_auth_entries: [config.catalog_objects]mysql.FastAuthEntry = undefined;
+var fast_auth: mysql.FastAuthCache = .{ .entries = &.{} };
 // Keep large caller-owned buffers out of the executable data image.
 // run initializes free-slot metadata; accept initializes every live field.
 var clients: []Client = &.{};
@@ -1737,10 +2443,12 @@ var data_gate:threads.ReaderSlotGate(max_reactors)=.{};
 var mapped_table_epoch: ?*owned_pages.ReadPublication = null;
 
 fn lockStore() void {
-    if (parallel) {
+    if (store_locking) {
+        _ = store_waiters.fetchAdd(1, .seq_cst);
         store_mutex.lock();
-        data_gate.lockWrite();
-    }
+        _ = store_waiters.fetchSub(1, .seq_cst);
+    } else if (parallel) store_mutex.lock();
+    if (parallel) data_gate.lockWrite();
     if (mapped_table_epoch) |epoch| epoch.beginWrite();
     if (parallel) {
         writer_active.store(true, .release);
@@ -1754,8 +2462,20 @@ fn unlockStore() void {
     if (parallel) {
         writer_active.store(false, .release);
         data_gate.unlockWrite();
-        store_mutex.unlock();
     }
+    if (parallel or store_locking) store_mutex.unlock();
+}
+/// The exclusive lane a serve turn kept after a frame (Client.dispatch):
+/// its next frame runs on it without another reader drain. Released by
+/// releaseLane at the end of the turn, before anything else locks, and
+/// once readers have waited reader_yield_interval_ns.
+threadlocal var lane_held: bool = false;
+
+fn releaseLane() void {
+    if (!lane_held) return;
+    lane_held = false;
+    maybeCheckpoint();
+    unlockStore();
 }
 /// The store_mutex holder is between lockStore and unlockStore, including
 /// while it yields the data gate to readers at a checkpoint.
@@ -1799,10 +2519,28 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
 
 var memory_mutex:threads.Mutex=.{};
 var memory_ledger:resource_budget.Ledger=.{};
-var memory_slots:[capacity*3+max_reactors*3+4]resource_budget.Slot=undefined;
+var memory_slots:[capacity*4+max_reactors*3+6+row_arena_capacity+capacity]resource_budget.Slot=undefined;
 var memory_hard:?u64=null;
 var memory_headroom:?u64=null;
 var memory_refresh_at:i64=0;
+/// Cells of one --cursor-rows row: the shared cursor pool holds
+/// --cursor-rows x this many cells (48, the pre-1600-column result width).
+pub const cursor_row_cells: usize = @min(48, config.columns);
+/// Reactor stack (main.sig hands it to ZPM worker_thread), measured with
+/// ZPM 0.5.0 at -Dcolumns=1600 and 128 text bytes (Linux ReleaseSafe, the
+/// resident part of the reactor stack): a plain statement 2.7 MiB, a wide
+/// trigger 4.3 MiB, one PL/pgSQL call 3.7 MiB, and recursion stopped by
+/// routine_depth (16) at 10.7 MiB (PL/pgSQL), 12.8 MiB (triggers) and
+/// 17.7 MiB (a trigger calling a function that fires it). ZPM keeps
+/// statement, DDL and row-shape scratch off the stack; each nesting level
+/// still holds a few stored rows (about 4 rows a trigger-plus-function
+/// level). So: twice ZPM's default (8 MiB optimized, 32 MiB Debug; it also
+/// covers the 3.9 MiB parallel-lane task) plus 5 stored rows per routine
+/// level, 25.6 MiB at the defaults (was 136 MiB). Deeper than that, ZPM's
+/// stack guard ends the statement with 54001. A reservation, committed as
+/// touched, and charged to the memory budget per reactor.
+pub const worker_stack_bytes: usize = threads.default_stack_bytes * 2 +
+    config.routine_depth * 5 * config.columns * (config.text_bytes + 16);
 // Each reactor: its native stack (ZPM worker_thread.stack_bytes, 16 MiB in
 // Debug and 4 MiB optimized) plus the 1 MiB margin the former fixed 5 MiB
 // grant carried above the 4 MiB stack.
@@ -2007,7 +2745,9 @@ fn deadlinePollMs(now: i64, due: i64, ceiling: u32) u32 {
     return @intCast(@min(@divFloor((due -| now) +| 999999, 1000000), ceiling));
 }
 
-var interrupt_listener: tcp.Socket = tcp.invalid_socket;
+/// The primary protocol's PostgreSQL listeners (one per listen address).
+var interrupt_listeners: []const tcp.Socket = &.{};
+var authentication_timeout_ns: i64 = 10 * 1000000000;
 var interrupt_max_clients: usize = 0;
 var next_interrupt_poll: i64 = 0;
 var admission_timeout_ns: i64 = 1000000000;
@@ -2103,7 +2843,9 @@ const OverflowCancel = struct {
                 },
                 .startup => {
                     // A free SQL slot validates the StartupMessage parameters.
-                    const response = switch (self.handOff()) {
+                    const admission = self.handOff();
+                    if (admission != .handled) admissionRejected(@tagName(admission), .postgres);
+                    const response = switch (admission) {
                         .handled => return,
                         .connection_limit => pg.connectionLimitError(&self.output),
                         .memory_limit => pg.memoryLimitError(&self.output),
@@ -2125,7 +2867,7 @@ const OverflowCancel = struct {
     }
 };
 // In overflow_memory; resetGlobals sets the defaults (no 4 MiB image).
-const overflow_cancels: *[capacity + 4]OverflowCancel = @ptrCast(&overflow_memory);
+var overflow_cancels: *[capacity + 4]OverflowCancel = if (globals_in_region) undefined else @ptrCast(&overflow_memory);
 /// A pre-startup socket that has sent nothing for this long may be replaced
 /// by a new connection when the queue is full (RB-22). Clients send their
 /// SSLRequest or StartupMessage immediately, so silent sockets cannot crowd
@@ -2196,9 +2938,18 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
     const now = monotonicClock();
     if (now < next_interrupt_poll) return;
     next_interrupt_poll = now + 1000000;
-    if (running_client) |client| if (client.peerGone()) client.connection.requestCancel();
-    if (interrupt_listener != tcp.invalid_socket)
-        acceptConnections(interrupt_listener, .postgres, interrupt_max_clients, 4, null) catch {};
+    if (running_client) |client| {
+        // Shutting down: end the running statement and then the session
+        // with FATAL 57P01 only (its 57014 reply is dropped), as a
+        // PostgreSQL backend does on SIGTERM.
+        if (lifecycle.requested()) {
+            const key = client.cancel_key.load(.acquire);
+            if (client.protocol == .postgres and key != 0) client.terminate_request.store(key, .release);
+            client.connection.requestCancel();
+        } else if (client.peerGone()) client.connection.requestCancel();
+    }
+    if (!lifecycle.requested()) for (interrupt_listeners) |listener|
+        acceptConnections(listener, .postgres, interrupt_max_clients, 4, null) catch {};
     pollOverflowCancels(now);
     for (clients[0..interrupt_max_clients]) |*client| {
         if (client.socket == tcp.invalid_socket or client.protocol != .postgres or client.session.postgres.startup or client.closing or client.input_start != 0) continue;
@@ -2218,7 +2969,13 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
         }
         if (pg.parseCancel(client.input[0..client.input_len])) |key| {
             cancelBackend(key);
-            client.close();
+            // Over TLS, end with close_notify as PostgreSQL does: libpq fails
+            // a cancel whose TLS stream just stops ("unexpected eof").
+            if (client.transport != null) {
+                client.input_len = 0;
+                client.closing = true;
+                client.flush() catch client.close();
+            } else client.close();
         }
     }
 }
@@ -2250,7 +3007,7 @@ fn freeTlsSlot(pending: *const TlsAdmissions, max_clients: usize) ?usize {
 
 fn waitAcceptor(listener: tcp.Socket, sockets: []const tcp.Socket, read: []bool, write: []bool, timeout_ms: u32) !bool {
     if (sockets.len <= tcp.max_clients) return tcp.waitMasked(listener, sockets, read, write, timeout_ms);
-    var scratch: [overflow_cancels.len + capacity + 4]tcp.WaitDescriptor = undefined;
+    var scratch: [overflow_cancels.len + capacity + listening.max_listeners + 2]tcp.WaitDescriptor = undefined;
     return tcp.waitMaskedWithScratch(listener, sockets, read, write, timeout_ms, &scratch);
 }
 
@@ -2273,12 +3030,35 @@ fn acceptConnections(listener: tcp.Socket, protocol: Protocol, max_clients: usiz
         const slot = free orelse {
             // A saturated TLS listener closes without plaintext PG or TLS
             // negotiation. The plaintext overflow queue must never see it.
-            if (tls_slots.len != 0 or protocol != .postgres or !queueOverflowCancel(socket)) tcp.close(socket);
+            if (tls_slots.len != 0 or protocol != .postgres or !queueOverflowCancel(socket)) {
+                tcp.close(socket);
+                admissionRejected("connection_limit", protocol);
+            }
             continue;
         };
-        configureClient(socket, protocol, slot, &.{}, admissions != null) catch { tcp.close(socket); continue; };
+        configureClient(socket, protocol, slot, &.{}, admissions != null) catch |err| {
+            tcp.close(socket);
+            admissionRejected(@errorName(err), protocol);
+            continue;
+        };
         if (admissions) |pending| pending[slot] = monotonicClock() + admission_timeout_ns;
     }
+}
+
+fn startPostgresSession(client: *Client) void {
+    client.session = .{ .postgres = undefined };
+    client.session.postgres.initInPlace();
+    client.session.postgres.copy_lines = copy_lines;
+}
+
+fn startMysqlSession(client: *Client) void {
+    client.session = .{ .mysql = undefined };
+    client.session.mysql.initInPlace();
+}
+
+fn startMssqlSession(client: *Client) void {
+    client.session = .{ .mssql = undefined };
+    client.session.mssql.initInPlace();
 }
 
 fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial: []const u8, defer_ready: bool) !void {
@@ -2288,13 +3068,16 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.cancel_request.store(0, .release);
     client.terminate_request.store(0, .release);
     client.socket = socket;
+    client.login_logged = false;
     notePeer(client);
     client.backend_start_us = wallClock();
     client.result_region = .{};
     client.output_region = .{};
     client.startup_region = .{};
     client.transport = null;
+    client.upgrade = null;
     client.database_binding = null;
+    client.credential_database = 0;
     client.notify_seen = 0;
     client.result_rows_high = 0;
     client.output_high = 0;
@@ -2313,35 +3096,32 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     if (comptime @hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) client.connection.bindPrimaryKeyPlans(&client.pk_plans);
     next_id +%= 1;
     if (next_id == 0) next_id = 1;
-    // Each branch selects the union member, then initializes it in place:
-    // `.{}` would embed the session's default image, and a switch
-    // expression a full-size temporary per branch in Debug builds.
+    // Each protocol selects its union member and initializes it in place in
+    // its own never-inlined function: Debug builds give every assignment of
+    // the session union a full-size stack temporary, and three of them in
+    // one frame outgrew the 16 MiB Debug stack.
     switch (protocol) {
-        .postgres => {
-            client.session = .{ .postgres = undefined };
-            client.session.postgres.initInPlace();
-        },
-        .mysql => {
-            client.session = .{ .mysql = undefined };
-            client.session.mysql.initInPlace();
-        },
-        .mssql => {
-            client.session = .{ .mssql = undefined };
-            client.session.mssql.initInPlace();
-        },
+        .postgres => @call(.never_inline, startPostgresSession, .{client}),
+        .mysql => @call(.never_inline, startMysqlSession, .{client}),
+        .mssql => @call(.never_inline, startMssqlSession, .{client}),
     }
     client.protocol = protocol;
     // The accept/admission queue retains the socket on setup failure so it can
     // emit a PostgreSQL resource error instead of silently resetting TCP.
     errdefer {client.socket=tcp.invalid_socket;client.close();}
     try provisionClient(client);
-    if (tls_slots.len != 0) client.transport = try tls_slots[slot].open(&tls_credentials);
+    if (tls_slots.len != 0 and protocol == .postgres) client.transport = try tls_slots[slot].open(&tls_credentials);
+    if (protocol == .mysql) try configureMysqlLogin(&client.session.mysql);
+    if (protocol == .mssql) {
+        if (password_source) |source| try client.session.mssql.configureAuthentication(.{ .source = source, .bind_role = bind_catalog_role, .catalog = catalog_passwords });
+        if (tls_slots.len != 0) try client.session.mssql.offerEncryption();
+    }
     if (protocol == .postgres) {
         if (cluster_options.database_cluster) {
             try client.startup_region.reserve(&memory_ledger, pg.routed_startup_capacity);
             try client.session.postgres.configureStartupAdmission(.{
                 .context = @ptrCast(client), .scratch = client.startup_region.memory.bytes,
-                .admit = &clusterAdmit, .utility = &clusterCommand,
+                .admit = &clusterAdmit, .utility = &clusterCommand, .lookup = &clusterCredentials,
             });
         }
         // BackendKeyData: pid = slot + 1, fresh 32-bit secret.
@@ -2366,6 +3146,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
                     try client.session.postgres.configureAuthentication(credential, &nonce);
                 }
             }
+            if (catalog_passwords) try client.session.postgres.configureCatalogPasswords();
         }
     }
     @memcpy(client.input[0..initial.len], initial);
@@ -2378,6 +3159,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.output_sent = 0;
     client.closing = false;
     client.touched = sig.os.clockMonotonicNs();
+    client.admitted_at = client.touched;
     client.output_len = switch (client.session) {
         .postgres => 0,
         .mysql => |*session| try session.begin(client.output),
@@ -2386,9 +3168,22 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     if (!defer_ready) publishClient(client);
 }
 
+/// caching_sha2_password with a fresh 20-byte nonce (no zero bytes) and
+/// CLIENT_SSL when TLS is configured.
+fn configureMysqlLogin(session: *MySQL) !void {
+    if (password_source) |source| {
+        var nonce: [mysql.nonce_bytes]u8 = undefined;
+        try entropy.fill(&nonce);
+        for (&nonce) |*byte| byte.* = 0x21 + byte.* % 94;
+        try session.configureAuthentication(.{ .source = source, .cache = &fast_auth, .bind_role = bind_catalog_role, .catalog = catalog_passwords }, &nonce);
+    }
+    if (tls_slots.len != 0) try session.offerTls();
+}
+
 fn publishClient(client: *Client) void {
     if (client.protocol == .postgres) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
     client.state.store(2, .release);
+    monitor.count(&monitor.counters.connections_total);
     if (parallel or inline_postgres) reactors[client.reactor_owner.load(.acquire)].signal.notify();
 }
 
@@ -2428,12 +3223,77 @@ var notification_sequence: std.atomic.Value(u64) = .init(0);
 var reactor_failed: std.atomic.Value(bool) = .init(false);
 var reactors: [max_reactors]Reactor = @splat(.{});
 
+/// Graceful shutdown (OPERATIONS.md "Service lifecycle"). After SIGTERM,
+/// SIGINT, a Windows console event or a service stop, every loop stops
+/// accepting; each PostgreSQL session ends like pg_terminate_backend (its
+/// transaction rolls back, FATAL 57P01) and other sessions close; a running
+/// statement is canceled at its next checkpoint. Connections still open
+/// after the grace period are closed. Then the reactors and the checkpoint
+/// worker join (an unselected background rotation is abandoned: the old
+/// generation stays complete) and the WAL closes. Commits are durable before
+/// they are acknowledged, so nothing is left to flush.
+const shutdown_grace_ns: i64 = 5 * std.time.ns_per_s;
+/// 0 while serving, then when remaining connections are closed.
+var shutdown_deadline: std.atomic.Value(i64) = .init(0);
+
+/// True once a shutdown was requested; the first caller starts it.
+fn shuttingDown(now: i64) bool {
+    if (!lifecycle.requested()) return false;
+    if (shutdown_deadline.load(.acquire) == 0 and
+        shutdown_deadline.cmpxchgStrong(0, now + shutdown_grace_ns, .acq_rel, .acquire) == null)
+    {
+        const sessions = liveClients();
+        monitor.event(.info, "shutdown_requested", .{ .source = lifecycle.requestName(), .sessions = sessions });
+        lifecycle.stopping(sessions);
+    }
+    return true;
+}
+
+fn liveClients() usize {
+    var live: usize = 0;
+    for (clients) |*client| {
+        const state = client.state.load(.acquire);
+        if (state == 1 or state == 2) live += 1;
+    }
+    return live;
+}
+
+/// The connection's owner loop, while shutting down.
+fn shutdownClient(client: *Client, now: i64) void {
+    if (client.socket == tcp.invalid_socket) return;
+    if (now >= shutdown_deadline.load(.acquire)) return client.close();
+    if (client.closing or client.terminateRequested()) return;
+    const key = client.cancel_key.load(.acquire);
+    if (client.protocol == .postgres and key != 0) {
+        client.terminate_request.store(key, .release);
+    } else client.close();
+}
+
+/// Parallel acceptor: interrupt statements running on reactors (the
+/// pg_terminate_backend path), until every connection has ended.
+fn drainReactors() void {
+    while (!reactor_stop.load(.acquire)) {
+        const now = monotonicClock();
+        _ = shuttingDown(now);
+        for (clients) |*client| {
+            if (client.state.load(.acquire) != 2 or client.protocol != .postgres) continue;
+            const key = client.cancel_key.load(.acquire);
+            if (key == 0 or client.terminate_request.load(.acquire) == key) continue;
+            client.terminate_request.store(key, .release);
+            client.cancel_request.store(key, .release);
+        }
+        for (reactors[0..reactor_count]) |*reactor| reactor.signal.notify();
+        if (liveClients() == 0 or now >= shutdown_deadline.load(.acquire) + std.time.ns_per_s) return;
+        sleepMicroseconds(10000);
+    }
+}
+
 fn validateWorkers(options: Options) !void {
     if (options.workers == 0 or options.workers > max_reactors or options.workers > options.max_clients) return error.InvalidServerOptions;
     if (options.database_cluster and options.workers != 1) return error.InvalidServerOptions;
     if (options.read_cache_bytes != 0 and options.workers < 2) return error.InvalidServerOptions;
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
-    if (options.reactor_cpu_locality and (!locality_available or options.workers < 2 or options.tls_certificate_file != null))
+    if (options.reactor_cpu_locality and (!locality_available or options.workers < 2))
         return error.ReactorLocalityUnsupported;
     if (options.table_map_fd) |fd| {
         if (!owned_pages.bpf_mapping_supported or fd <= 2 or options.database_cluster) return error.InvalidServerOptions;
@@ -2447,7 +3307,8 @@ fn validateWorkers(options: Options) !void {
 
 fn inlinePostgres(options: Options) bool {
     return options.workers == 1 and options.protocol == .postgres and options.mysql_port == null and
-        options.mssql_port == null and options.tls_certificate_file == null and !options.database_cluster;
+        options.mssql_port == null and options.tls_certificate_file == null and !options.database_cluster and
+        options.listen_addresses.len == 1;
 }
 
 fn validateClientLimit(options: Options) !void {
@@ -2553,7 +3414,7 @@ const Reactor = struct {
         self.received = false;
         const start = sig.os.clockMonotonicNs();
         if (local_admission) {
-            const listener = if (overflowRoom(start)) self.inline_listener else tcp.invalid_socket;
+            const listener = if (overflowRoom(start) and !lifecycle.requested()) self.inline_listener else tcp.invalid_socket;
             if (try waitServer(listener, sockets, readable, writable, timeout_ms))
                 self.set_built = start - full_pass_interval_ns;
             return;
@@ -2573,7 +3434,7 @@ const Reactor = struct {
                     const before = sig.os.clockMonotonicNs();
                     if (before >= until) break;
                     reactor_stats.yields += 1;
-                    yieldProcessor();
+                    threads.yieldProcessor();
                     // Nothing else wanted this processor: pace the next
                     // probe with pause hints instead of back-to-back system
                     // calls, leaving a sibling hardware thread its units.
@@ -2640,6 +3501,7 @@ const Reactor = struct {
             var poll_timeout_ms: u32 = 10;
             const now = sig.os.clockMonotonicNs();
             pass_clock = now;
+            if (local_admission) monitorTick(now);
             // Steady state: the last pass answered every request on the
             // fused read path and left each connection settled (no input,
             // output, lock wait, close or TLS state), nothing was admitted,
@@ -2655,7 +3517,8 @@ const Reactor = struct {
                 @memcpy(owners[0..active], self.set_owners[0..active]);
                 poll_timeout_ms = self.set_timeout_ms;
             } else {
-                if (local_admission) {
+                const stopping = shuttingDown(now);
+                if (local_admission and !stopping) {
                     try acceptConnections(self.inline_listener, .postgres, self.inline_clients, capacity, null);
                     pollOverflowCancels(now);
                 }
@@ -2706,12 +3569,16 @@ const Reactor = struct {
                     const client = &clients[slot];
                     if (!self.owns(client)) continue;
                     if (!client.activeAfterService()) continue;
+                    if (stopping) {
+                        shutdownClient(client, now);
+                        if (!client.activeAfterService()) continue;
+                    }
                     client.pollResultStream(now);
                     client.expireSessionTimeout(now);
                     if (!client.activeAfterService()) continue;
                     client.noteLocalActivity(now);
                     if (client.blocked) client.touched = now;
-                    if (now-client.touched >= @as(i64,self.idle_ms)*1000000) {
+                    if (now-client.touched >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now)) {
                         client.close();
                         _ = client.activeAfterService();
                         continue;
@@ -2726,6 +3593,9 @@ const Reactor = struct {
                     owners[active] = slot;
                     active += 1;
                 }
+                // Inline admission owns the listener: done once every
+                // connection has ended (parallel: the acceptor decides).
+                if (stopping and local_admission and active == 0) return;
                 if (active == 0) {
                     self.settled = false;
                     reportReactorStats(self.index, &self.reader);
@@ -2785,6 +3655,7 @@ const Reactor = struct {
 fn runInline(options: Options, listener: tcp.Socket) !void {
     reactor_count = 1;
     reactor_stats_enabled = options.reactor_stats;
+    storage_stats_enabled = options.storage_stats;
     reactor_stop.store(false, .release);
     data_gate = .init(1);
     execution_activity = .init(1);
@@ -2796,6 +3667,7 @@ fn runInline(options: Options, listener: tcp.Socket) !void {
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
     reactor_count = options.workers;
     reactor_stats_enabled = options.reactor_stats;
+    storage_stats_enabled = options.storage_stats;
     reactor_stop.store(false, .release); reactor_failed.store(false, .release);
     data_gate = .init(reactor_count);
     execution_activity = .init(reactor_count);
@@ -2823,16 +3695,24 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         try reactor.thread.start(&Reactor.entry, reactor);
         started += 1;
     }
-    if (tls_slots.len != 0) return runTlsAcceptor(listeners[0], options.max_clients);
+    if (tls_slots.len != 0) return runTlsAcceptor(listeners, protocols, options.max_clients);
     while (!reactor_stop.load(.acquire)) {
+        if (shuttingDown(sig.os.clockMonotonicNs())) {
+            drainReactors();
+            break;
+        }
         for (listeners,protocols) |listener,protocol| try acceptConnections(listener,protocol,options.max_clients,capacity,null);
         const now = sig.os.clockMonotonicNs();
         pollOverflowCancels(now);
-        var sockets: [2 + overflow_cancels.len]tcp.Socket = @splat(tcp.invalid_socket);
+        monitorTick(now);
+        var sockets: [listening.max_listeners + overflow_cancels.len]tcp.Socket = @splat(tcp.invalid_socket);
         var readable: [sockets.len]bool = @splat(false);
         var writable: [sockets.len]bool = @splat(false);
         var count: usize = 0;
-        for (1..listeners.len) |index| { sockets[count]=listeners[index]; readable[count]=true; count += 1; }
+        for (1..listeners.len) |index| {
+            if (!listenerOpen(protocols[index], now)) continue;
+            sockets[count]=listeners[index]; readable[count]=true; count += 1;
+        }
         count += overflowWaitSet(sockets[count..], readable[count..], writable[count..]);
         // A full pre-startup queue holds new connections in the backlog:
         // leave the primary listener out of the wait until a slot frees.
@@ -2842,14 +3722,49 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
     if (reactor_failed.load(.acquire)) return error.ReactorFailed;
 }
 
-fn runTlsAcceptor(listener: tcp.Socket, max_clients: usize) !void {
+fn runTlsAcceptor(listeners: []const tcp.Socket, protocols: []const Protocol, max_clients: usize) !void {
     var pending: TlsAdmissions = @splat(null);
+    // PostgreSQL negotiates TLS here before a reactor sees it; MySQL and TDS
+    // connections go to their reactor at once and switch to TLS in-band.
+    var primary = tcp.invalid_socket;
+    var others: [listening.max_listeners]tcp.Socket = @splat(tcp.invalid_socket);
+    var other_protocols: [listening.max_listeners]Protocol = @splat(.postgres);
+    var other_count: usize = 0;
+    for (listeners, protocols) |listener, protocol| {
+        if (listener == tcp.invalid_socket) continue;
+        if (protocol == .postgres and primary == tcp.invalid_socket) {
+            primary = listener;
+        } else {
+            others[other_count] = listener;
+            other_protocols[other_count] = protocol;
+            other_count += 1;
+        }
+    }
+    if (primary == tcp.invalid_socket) {
+        primary = others[other_count - 1];
+        other_count -= 1;
+    }
+    const primary_protocol = for (listeners, protocols) |listener, protocol| {
+        if (listener == primary) break protocol;
+    } else .postgres;
     while (!reactor_stop.load(.acquire)) {
-        try acceptConnections(listener, .postgres, max_clients, capacity, &pending);
-        var sockets: [capacity]tcp.Socket = @splat(tcp.invalid_socket);
-        var readable: [capacity]bool = @splat(false);
-        var writable: [capacity]bool = @splat(false);
+        if (shuttingDown(monotonicClock())) {
+            // TLS handshakes in progress here have no session yet.
+            for (pending[0..max_clients], 0..) |*deadline, slot| if (deadline.* != null) {
+                clients[slot].close();
+                deadline.* = null;
+            };
+            drainReactors();
+            break;
+        }
+        try acceptConnections(primary, primary_protocol, max_clients, capacity, if (primary_protocol == .postgres) &pending else null);
+        for (others[0..other_count], other_protocols[0..other_count]) |listener, protocol|
+            try acceptConnections(listener, protocol, max_clients, capacity, if (protocol == .postgres) &pending else null);
+        var sockets: [capacity + listening.max_listeners]tcp.Socket = @splat(tcp.invalid_socket);
+        var readable: [sockets.len]bool = @splat(false);
+        var writable: [sockets.len]bool = @splat(false);
         const now = monotonicClock();
+        monitorTick(now);
         var buffered = false;
         for (pending[0..max_clients], 0..) |*deadline, slot| {
             const due = deadline.* orelse continue;
@@ -2871,7 +3786,15 @@ fn runTlsAcceptor(listener: tcp.Socket, max_clients: usize) !void {
             const transport = client.transport.?;
             if (transport.more and !transport.needsWrite()) buffered = true;
         }
-        _ = try waitServer(listener, sockets[0..max_clients], readable[0..max_clients], writable[0..max_clients], if (buffered) 0 else 10);
+        for (others[0..other_count], 0..) |listener, index| {
+            sockets[max_clients + index] = listener;
+            readable[max_clients + index] = true;
+        }
+        const waited = max_clients + other_count;
+        _ = if (other_count <= 3)
+            try waitServer(primary, sockets[0..waited], readable[0..waited], writable[0..waited], if (buffered) 0 else 10)
+        else
+            try waitAcceptor(primary, sockets[0..waited], readable[0..waited], writable[0..waited], if (buffered) 0 else 10);
         for (pending[0..max_clients], 0..) |*deadline, slot| {
             if (deadline.* == null) continue;
             const client = &clients[slot];
@@ -2914,10 +3837,55 @@ fn planReadCache(options: Options, has_large_projection: bool) !ReadCachePlan {
     };
 }
 
+pub const RowStorage = enum { typed, dense };
+
+/// Typed rows unless the options ask for dense rows, fixed integral banks
+/// (--table-integral-words) or a shared table map (dense layout).
+pub fn typedRowStorage(options: Options) !bool {
+    // Table banks keep every table typed: a dense row takes the compiled
+    // column width per version.
+    if (comptime table_banks) {
+        if (options.row_storage == .dense or options.table_integral_words != null or options.table_map_fd != null) return error.InvalidServerOptions;
+        return true;
+    }
+    const available = profile.integral_version_banks and options.table_integral_words == null and options.table_map_fd == null;
+    if (options.row_storage) |choice| {
+        if (choice == .typed and !available) return error.InvalidServerOptions;
+        return choice == .typed;
+    }
+    return available;
+}
+
+/// Row bytes per version that --capacity auto sets aside for every table
+/// slot under typed storage, whose rows are charged at CREATE TABLE. A
+/// schema of about a dozen numeric and short text columns packs into it.
+pub const auto_typed_row_bytes: u64 = 256;
+
+const BankPolicy = if (table_banks) Raw.BankPolicy else void;
+const SchemaBudget = if (table_banks) Raw.SchemaBudget else void;
+
 const StoragePlan = struct {
+    typed_rows: bool = false,
     max_rows: usize,
     versions: usize,
-    budgets: [profile.tables]Raw.TableBudget,
+    /// Per-slot storage (no table banks): every slot's rows and versions.
+    budgets: if (table_banks) void else [profile.tables]Raw.TableBudget,
+    /// Table banks: the storage a new table takes and may grow to, the
+    /// region bindBankMemory binds at the front (query references, then
+    /// table_arena_words of table storage), the schema region after it, and
+    /// the replay overlay's column pool (a base image restores its whole
+    /// schema through it) after the replay overlay.
+    bank_policy: BankPolicy,
+    table_arena_words: usize = 0,
+    schema_budget: SchemaBudget,
+    schema_start: usize = 0,
+    schema_bytes: usize = 0,
+    replay_columns_start: usize = 0,
+    replay_columns: usize = 0,
+    /// Table banks: --table-rows / --table-versions size the first table
+    /// created in each listed slot.
+    first_rows: ?[]const usize = null,
+    first_versions: ?[]const usize = null,
     refs: usize,
     bytes: usize,
     table_bytes: usize,
@@ -2933,6 +3901,7 @@ const StoragePlan = struct {
     replay_start: usize,
     cursor_start: usize,
     cursor_rows: usize,
+    cursor_cells: usize,
     replay_entries: usize,
     write_entries: usize,
     write_base: usize,
@@ -3010,6 +3979,82 @@ fn valuePlan(options: Options) !ValuePlan {
     return .{ .heap = heap, .scratch = scratch, .max_value = max_value, .result = max_value };
 }
 
+const BankSizing = struct { policy: BankPolicy, max_versions: usize, arena_words: usize, schema: SchemaBudget, schema_bytes: usize };
+
+/// Table banks: the storage policy, table-storage arena and schema region
+/// every database binds (CAPACITY.md, Table banks).
+///   - --rows is the most rows one table holds (BankPolicy.max_rows) and
+///     still sizes what follows the largest table (query references, write
+///     sets, the replay overlay); --versions its versions.
+///   - A new table starts with --initial-rows row slots (versions in the
+///     same proportion) and moves to a block twice as large when full.
+///   - --table-memory is the arena all tables share; by default it holds
+///     default_bank_tables tables of --rows rows with every index, the
+///     storage the former default build reserved. --table-rows lists
+///     instead size it as the sum of the listed slots and size the first
+///     table created in each.
+///   - --schema-memory holds the catalog relations and the definitions of
+///     every table; by default every slot with default_schema_columns
+///     columns on average. An explicit size is split by the largest column
+///     budget that fits.
+fn bankPlan(options: Options) !BankSizing {
+    if (comptime !table_banks) unreachable;
+    if (options.table_versions != null and (options.table_rows == null or options.table_rows.?.len != options.table_versions.?.len)) return error.InvalidServerOptions;
+    var max_rows = options.storage_rows;
+    var max_versions = options.storage_versions orelse if (max_rows == profile.rows) profile.versions else max_rows *| 2;
+    if (options.table_rows) |list| for (list, 0..) |rows, index| {
+        const versions = if (options.table_versions) |values| values[index] else rows *| 2;
+        if (rows == 0 or rows > 0x3fffffff or versions <= rows or versions > 0x7fffffff) return error.InvalidServerOptions;
+        max_rows = @max(max_rows, rows);
+        max_versions = @max(max_versions, versions);
+    };
+    if (max_rows == 0 or max_rows > 0x3fffffff or max_versions <= max_rows or max_versions > 0x7fffffff) return error.InvalidServerOptions;
+    const initial = options.initial_rows orelse @min(default_initial_rows, max_rows);
+    if (initial == 0 or initial > max_rows) return error.InvalidServerOptions;
+    const proportional: u128 = (@as(u128, initial) * max_versions + max_rows - 1) / max_rows;
+    const policy: Raw.BankPolicy = .{ .rows = initial, .versions = @intCast(@max(@as(u128, initial) + 1, proportional)), .max_rows = max_rows, .typed_rows = true };
+    if (!policy.valid()) return error.InvalidServerOptions;
+    const indexes = config.external_indexes;
+    const smallest = Raw.tableBankWords(policy, initial, 0, 0) catch return error.InvalidServerOptions;
+    const arena_words = if (options.table_memory) |bytes| bytes / 8 else planned: {
+        var words: usize = 0;
+        if (options.table_rows) |list| {
+            for (list, 0..) |rows, index| {
+                const versions = if (options.table_versions) |values| values[index] else rows * 2;
+                words = try std.math.add(usize, words, Raw.tableBankWords(policy, rows, versions, indexes) catch return error.InvalidServerOptions);
+            }
+        } else {
+            // Room for default_bank_tables tables at --rows, plus every
+            // table slot at its first block.
+            words = try std.math.mul(usize, default_bank_tables, Raw.tableBankWords(policy, max_rows, max_versions, indexes) catch return error.InvalidServerOptions);
+            words = try std.math.add(usize, words, try std.math.mul(usize, config.tables, smallest));
+        }
+        break :planned words;
+    };
+    if (arena_words < smallest or arena_words > (1 << 40) / 8) return error.InvalidServerOptions;
+    var schema: Raw.SchemaBudget = .{ .tables = config.tables, .columns = config.tables * default_schema_columns };
+    schema.view_bytes = schema.columns * 8;
+    var schema_bytes = Raw.schemaBytes(schema) catch return error.InvalidServerOptions;
+    if (options.schema_memory) |bytes| {
+        // The largest column budget whose relations and definition arena fit.
+        const Fit = struct {
+            fn bytesFor(columns: usize) ?usize {
+                return Raw.schemaBytes(.{ .tables = config.tables, .columns = columns, .view_bytes = columns * 8 }) catch null;
+            }
+        };
+        var low: usize = config.columns;
+        var high: usize = 1 << 30;
+        if ((Fit.bytesFor(low) orelse return error.InvalidServerOptions) > bytes or bytes > 1 << 40) return error.InvalidServerOptions;
+        while (low < high) {
+            const middle = low + (high - low + 1) / 2;
+            if ((Fit.bytesFor(middle) orelse std.math.maxInt(usize)) <= bytes) low = middle else high = middle - 1;
+        }
+        schema = .{ .tables = config.tables, .columns = low, .view_bytes = low * 8 };
+        schema_bytes = bytes;
+    }
+    return .{ .policy = policy, .max_versions = max_versions, .arena_words = arena_words, .schema = schema, .schema_bytes = schema_bytes };
+}
+
 fn storagePlan(options: Options) !StoragePlan {
     if ((options.checkpoint_stem == null) != (options.checkpoint_id == null) or
         (options.checkpoint_every != 0 and options.checkpoint_stem == null)) return error.InvalidServerOptions;
@@ -3017,12 +4062,10 @@ fn storagePlan(options: Options) !StoragePlan {
         options.protocol != .postgres or options.mysql_port != null or options.mssql_port != null or
         options.max_prepared_transactions != 0)) return error.InvalidServerOptions;
     if ((options.tls_certificate_file == null) != (options.tls_key_file == null)) return error.InvalidServerOptions;
-    if (options.tls_certificate_file != null and (options.protocol != .postgres or options.database_cluster or
-        options.mysql_port != null or options.mssql_port != null or options.insecure_local or
-        options.read_cache_bytes != 0 or
+    if (options.tls_certificate_file != null and (options.insecure_local or
         (options.auth_verifier_file == null and options.auth_credentials_file == null))) return error.InvalidServerOptions;
     if (options.database_cluster and (options.memory or options.protocol != .postgres or
-        options.mysql_port != null or options.mssql_port != null or options.auth_catalog_role or options.auth_credentials_file != null)) return error.InvalidServerOptions;
+        options.mysql_port != null or options.mssql_port != null)) return error.InvalidServerOptions;
     if (options.max_prepared_transactions >= Store.prepared_capacity or (options.memory and options.max_prepared_transactions != 0)) return error.InvalidServerOptions;
     if (!profile.integral_version_banks and options.table_integral_words != null) return error.InvalidServerOptions;
     if ((options.mixed_version_banks or options.typed_bank_memory_profile or options.packed_hash_load_75) and options.table_integral_words == null)
@@ -3031,40 +4074,69 @@ fn storagePlan(options: Options) !StoragePlan {
         if (!options.typed_bank_memory_profile or refs == 0 or refs > 0x7fffffff) return error.InvalidServerOptions;
     }
     if (options.storage_rows == 0 or options.storage_rows > 0x3fffffff) return error.InvalidServerOptions;
-    var budgets: [profile.tables]Raw.TableBudget = undefined;
+    if ((options.fact_summaries orelse 0) > profile.fact_summaries) return error.InvalidServerOptions;
+    const typed_rows = try typedRowStorage(options);
     var max_rows: usize = 0; var max_versions: usize = 0;
-    var typed_banks = false;
     var has_large_projection = false;
-    for (&budgets,0..) |*budget,index| {
-        const rows = if (options.table_rows) |values| values[index] else options.storage_rows;
-        if (rows == 0 or rows > 0x3fffffff) return error.InvalidServerOptions;
-        const versions = if (options.table_versions) |values| values[index] else options.storage_versions orelse if (rows == profile.rows) profile.versions else rows * 2;
-        if (versions <= rows or versions > 0x7fffffff) return error.InvalidServerOptions;
-        budget.* = .{ .rows=rows, .versions=versions };
-        if (comptime profile.integral_version_banks) {
-            if (options.table_integral_words) |words| budget.integral_row_words = words[index];
-        }
-        if (budget.integral_row_words != 0) {
-            typed_banks = true;
-            budget.mixed_version_rows = options.mixed_version_banks;
-            budget.hash_load = if (options.packed_hash_load_75) .three_quarters else .half;
-            if (options.typed_bank_memory_profile) {
-                budget.omit_compact_scan = true;
-                budget.secondary_hashes = 0;
+    var budgets: if (table_banks) void else [profile.tables]Raw.TableBudget = undefined;
+    var bank_policy: BankPolicy = undefined;
+    var schema_budget: SchemaBudget = undefined;
+    var table_arena_words: usize = 0;
+    var ref_count: usize = 0;
+    var table_bytes: usize = 0;
+    var schema_start: usize = 0;
+    var schema_bytes: usize = 0;
+    _ = .{ &budgets, &bank_policy, &schema_budget };
+    if (comptime table_banks) {
+        const banked = try bankPlan(options);
+        max_rows = banked.policy.max_rows;
+        max_versions = banked.max_versions;
+        bank_policy = banked.policy;
+        schema_budget = banked.schema;
+        table_arena_words = banked.arena_words;
+        schema_bytes = banked.schema_bytes;
+        has_large_projection = max_rows >= projected_cache_min_scan_rows;
+        const workspace_refs = Raw.queryReferenceCount(options.work_rows) catch return error.InvalidServerOptions;
+        ref_count = @max(max_rows * 4, workspace_refs);
+        table_bytes = Raw.bankBytes(ref_count, table_arena_words) catch return error.InvalidServerOptions;
+        schema_start = std.mem.alignForward(usize, table_bytes, 64);
+    } else {
+        var typed_banks = false;
+        for (&budgets,0..) |*budget,index| {
+            const rows = if (options.table_rows) |values| values[index] else options.storage_rows;
+            if (rows == 0 or rows > 0x3fffffff) return error.InvalidServerOptions;
+            const versions = if (options.table_versions) |values| values[index] else options.storage_versions orelse if (rows == profile.rows) profile.versions else rows * 2;
+            if (versions <= rows or versions > 0x7fffffff) return error.InvalidServerOptions;
+            budget.* = .{ .rows=rows, .versions=versions };
+            if (comptime profile.integral_version_banks) {
+                if (options.table_integral_words) |words| budget.integral_row_words = words[index];
+                budget.typed_rows = typed_rows;
             }
+            if (budget.integral_row_words != 0) {
+                typed_banks = true;
+                budget.mixed_version_rows = options.mixed_version_banks;
+                budget.hash_load = if (options.packed_hash_load_75) .three_quarters else .half;
+                if (options.typed_bank_memory_profile) {
+                    budget.omit_compact_scan = true;
+                    budget.secondary_hashes = 0;
+                }
+            }
+            if (!budget.omit_compact_scan and rows >= projected_cache_min_scan_rows) has_large_projection = true;
+            max_rows=@max(max_rows,rows); max_versions=@max(max_versions,versions);
         }
-        if (!budget.omit_compact_scan and rows >= projected_cache_min_scan_rows) has_large_projection = true;
-        max_rows=@max(max_rows,rows); max_versions=@max(max_versions,versions);
+        if ((options.mixed_version_banks or options.typed_bank_memory_profile or options.packed_hash_load_75) and !typed_banks)
+            return error.InvalidServerOptions;
+        const workspace_refs = Raw.queryReferenceCount(options.work_rows) catch return error.InvalidServerOptions;
+        ref_count = if (options.typed_bank_memory_profile) options.query_refs orelse workspace_refs else @max(max_rows * 4, workspace_refs);
+        table_bytes = try Raw.backingBytesFor(budgets, ref_count);
+        schema_start = table_bytes;
     }
-    if ((options.mixed_version_banks or options.typed_bank_memory_profile or options.packed_hash_load_75) and !typed_banks)
-        return error.InvalidServerOptions;
-    const workspace_refs = Raw.queryReferenceCount(options.work_rows) catch return error.InvalidServerOptions;
-    const ref_count = if (options.typed_bank_memory_profile) options.query_refs orelse workspace_refs else @max(max_rows * 4, workspace_refs);
-    const table_bytes = try Raw.backingBytesFor(budgets, ref_count);
+    // The schema region (table banks) follows the table storage.
+    const tables_end = try std.math.add(usize, schema_start, schema_bytes);
     const PageLayout = sql.large_object_pages.Layout;
     const large_object_layout = if (options.large_object_pages == 0) null else try PageLayout.plan(options.large_object_pages);
-    const padding = if (large_object_layout != null) (0 -% table_bytes) & (PageLayout.alignment - 1) else 0;
-    const large_object_start = try std.math.add(usize, table_bytes, padding);
+    const padding = if (large_object_layout != null) (0 -% tables_end) & (PageLayout.alignment - 1) else 0;
+    const large_object_start = try std.math.add(usize, tables_end, padding);
     const large_object_end = try std.math.add(usize, large_object_start, if (large_object_layout) |layout| layout.bytes else 0);
     // Write sets follow the largest table's version arena, up to 1,048,576
     // entries: one transaction can rewrite that table (UPDATE / DELETE /
@@ -3093,21 +4165,33 @@ fn storagePlan(options: Options) !StoragePlan {
     // Both bindings align inside their own slack: no padding that would
     // depend on the table layout.
     const replay_start = write_set_end;
-    const replay_end = try std.math.add(usize, replay_start, Raw.replayScratchBytes(replay_entries) catch return error.InvalidServerOptions);
+    const replay_scratch_end = try std.math.add(usize, replay_start, Raw.replayScratchBytes(replay_entries) catch return error.InvalidServerOptions);
+    // Table banks: the replay overlay's column pool holds the definitions a
+    // record (or a base image, the whole schema) creates or alters.
+    const replay_columns: usize = if (comptime table_banks) schema_budget.columns else 0;
+    const replay_columns_start = if (comptime table_banks) std.mem.alignForward(usize, replay_scratch_end, @alignOf(Raw.Column)) else replay_scratch_end;
+    const replay_end = try std.math.add(usize, replay_columns_start, try std.math.mul(usize, replay_columns, if (comptime table_banks) @sizeOf(Raw.Column) else 0));
     // One cursor or loop query holds at most --result-rows rows; twice that
-    // lets one fill a whole result within its fair share of the pool.
+    // lets one fill a whole result within its fair share of the pool. ZPM's
+    // pool is a cell budget (each cursor's rows take its own width), sized
+    // as --cursor-rows rows of cursor_row_cells cells.
     const cursor_rows = options.cursor_rows orelse @max(profile.cursor_rows, options.result_rows *| 2);
+    const cursor_cells = std.math.mul(usize, cursor_rows, cursor_row_cells) catch return error.InvalidServerOptions;
     const cursor_start = replay_end;
-    const cursor_end = try std.math.add(usize, cursor_start, Raw.cursorBytes(cursor_rows) catch return error.InvalidServerOptions);
+    const cursor_end = try std.math.add(usize, cursor_start, Raw.cursorBytes(cursor_cells) catch return error.InvalidServerOptions);
     // Value heap blocks are 16-byte units: both regions start aligned.
     const value_heap_start = std.mem.alignForward(usize, cursor_end, 16);
     const value_scratch_start = std.mem.alignForward(usize, try std.math.add(usize, value_heap_start, values.heap), 16);
     const bytes = if (values.heap == 0) cursor_end else try std.math.add(usize, value_scratch_start, values.scratch);
-    return .{ .max_rows=max_rows, .versions = max_versions, .budgets=budgets, .refs = ref_count, .bytes = bytes,
+    return .{ .typed_rows = typed_rows, .max_rows=max_rows, .versions = max_versions, .budgets=budgets, .refs = ref_count, .bytes = bytes,
+        .bank_policy = bank_policy, .table_arena_words = table_arena_words, .schema_budget = schema_budget,
+        .schema_start = schema_start, .schema_bytes = schema_bytes,
+        .replay_columns_start = replay_columns_start, .replay_columns = replay_columns,
+        .first_rows = if (table_banks) options.table_rows else null, .first_versions = if (table_banks) options.table_versions else null,
         .values = values, .cursor_end = cursor_end, .value_heap_start = value_heap_start, .value_scratch_start = value_scratch_start,
         .table_bytes = table_bytes, .large_object_layout = large_object_layout, .large_object_start = large_object_start,
         .write_set_start = write_set_start, .replay_start = replay_start, .replay_entries = replay_entries,
-        .cursor_start = cursor_start, .cursor_rows = cursor_rows,
+        .cursor_start = cursor_start, .cursor_rows = cursor_rows, .cursor_cells = cursor_cells,
         .write_entries = write_entries, .write_base = write_base,
         .write_bulk_count = write_bulk_count, .transaction_bytes = transaction_bytes,
         .workspace_bytes = Raw.queryWorkspaceBytes(options.work_rows) catch return error.InvalidServerOptions,
@@ -3122,11 +4206,11 @@ fn storagePlan(options: Options) !StoragePlan {
 fn writeSqlCapacity(out: sig.io.File, plan: *const StoragePlan) !void {
     var buffer: [2048]u8 = undefined;
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
-        ",\"runtime_tx_writes\":{d},\"bulk_write_sets\":{d},\"write_set_bytes\":{d},\"replay_overlay_bytes\":{d},\"runtime_transaction_bytes\":{d},\"schemas\":{d},\"table_indexes\":{d},\"table_constraints\":{d},\"expansion_bytes\":{d},\"routines\":{d},\"triggers\":{d},\"rules\":{d},\"casts\":{d},\"routine_bytes\":{d},\"routine_depth\":{d},\"routine_args\":{d},\"routine_variables\":{d},\"catalog_objects\":{d},\"object_text_bytes\":{d},\"policy_roles\":{d},\"cursors\":{d},\"cursor_rows\":{d},\"listen_channels\":{d},\"notify_queue\":{d},\"notify_payload_bytes\":{d},\"advisory_locks\":{d},\"share_holders\":{d},\"temp_sessions\":{d},\"temp_relations\":{d},\"pool_reserve_divisor\":{d}",
+        ",\"runtime_tx_writes\":{d},\"bulk_write_sets\":{d},\"write_set_bytes\":{d},\"replay_overlay_bytes\":{d},\"runtime_transaction_bytes\":{d},\"schemas\":{d},\"table_indexes\":{d},\"table_constraints\":{d},\"expansion_bytes\":{d},\"routines\":{d},\"triggers\":{d},\"rules\":{d},\"casts\":{d},\"routine_bytes\":{d},\"routine_depth\":{d},\"routine_args\":{d},\"routine_variables\":{d},\"catalog_objects\":{d},\"object_text_bytes\":{d},\"policy_roles\":{d},\"cursors\":{d},\"cursor_rows\":{d},\"cursor_cells\":{d},\"listen_channels\":{d},\"notify_queue\":{d},\"notify_payload_bytes\":{d},\"advisory_locks\":{d},\"share_holders\":{d},\"temp_sessions\":{d},\"temp_relations\":{d},\"pool_reserve_divisor\":{d}",
         .{ plan.write_entries, plan.write_bulk_count, plan.replay_start - plan.write_set_start, plan.cursor_start - plan.replay_start, plan.transaction_bytes, config.schemas, config.table_indexes, config.table_constraints,
             config.expansion_bytes, config.routines, config.triggers, config.rules, config.casts, config.routine_bytes, config.routine_depth,
             config.routine_args, config.routine_variables, config.catalog_objects, config.object_text_bytes, config.policy_roles, config.cursors,
-            plan.cursor_rows, config.listen_channels, config.notify_queue, config.notify_payload_bytes, config.advisory_locks,
+            plan.cursor_rows, plan.cursor_cells, config.listen_channels, config.notify_queue, config.notify_payload_bytes, config.advisory_locks,
             config.share_holders, config.temp_sessions, config.temp_relations, config.pool_reserve_divisor }));
     // Out-of-line values (value heap lane): 0 bytes means values stay
     // within text_bytes.
@@ -3141,6 +4225,68 @@ fn readContextPayload(options: Options, plan: *const StoragePlan) !usize {
     return read_payload[0];
 }
 
+/// Table banks in --capabilities: the regions every database binds and the
+/// storage a new and a full table take. `database_bytes` is the inline
+/// state of one database (both modes).
+fn writeBankDetails(out: sig.io.File, plan: *const StoragePlan) !void {
+    var buffer: [1024]u8 = undefined;
+    if (comptime !table_banks) {
+        try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer, ",\"table_banks\":false,\"database_bytes\":{d}", .{@sizeOf(Raw)}));
+        return;
+    }
+    const policy = plan.bank_policy;
+    const new_table = (Raw.tableBankWords(policy, policy.rows, 0, 0) catch 0) * 8;
+    const full_table = (Raw.tableBankWords(policy, policy.max_rows, plan.versions, config.external_indexes) catch 0) * 8;
+    try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
+        ",\"table_banks\":true,\"database_bytes\":{d},\"table_memory_bytes\":{d},\"table_region_bytes\":{d},\"initial_rows\":{d},\"initial_versions\":{d},\"max_rows_per_table\":{d}," ++
+        "\"new_table_bank_bytes\":{d},\"full_table_bank_bytes\":{d},\"schema_memory_bytes\":{d},\"schema_tables\":{d},\"schema_columns\":{d},\"schema_view_bytes\":{d}," ++
+        "\"replay_column_pool_bytes\":{d},\"key_columns\":{d},\"view_dependencies\":{d}",
+        .{ @sizeOf(Raw), plan.table_arena_words * 8, plan.table_bytes, policy.rows, policy.versions, policy.max_rows,
+            new_table, full_table, plan.schema_bytes, plan.schema_budget.tables, plan.schema_budget.columns, plan.schema_budget.view_bytes,
+            plan.replay_columns * @sizeOf(Raw.Column), profile.key_columns, profile.view_dependencies }));
+}
+
+var storage_stats_enabled = false;
+
+/// --storage-stats: the primary database's table storage and schema
+/// memory in use, typed-row blocks and the memory ledger, read under the
+/// store lock.
+fn reportStorageStats() void {
+    if (!storage_stats_enabled) return;
+    var buffer: [1024]u8 = undefined;
+    lockStore();
+    const database = &store.database;
+    var tables: usize = 0;
+    for (database.tables[0..]) |*table| {
+        if (table.live) tables += 1;
+    }
+    const line = if (comptime table_banks) blk: {
+        const bank = database.bankUsage();
+        const schema = database.schemaUsage();
+        break :blk std.fmt.bufPrint(&buffer,
+            "{{\"storage_stats\":{{\"tables\":{d},\"table_region_bytes\":{d},\"table_arena_bytes\":{d},\"table_used_bytes\":{d},\"table_peak_bytes\":{d},\"table_blocks\":{d},\"table_free_pieces\":{d},\"table_largest_free_bytes\":{d},\"tables_moved\":{d},\"table_refusals\":{d}," ++
+            "\"schema_catalog_bytes\":{d},\"schema_arena_bytes\":{d},\"schema_used_bytes\":{d},\"schema_peak_bytes\":{d},\"schema_blocks\":{d},\"schema_free_pieces\":{d},\"typed_row_blocks\":{d},\"typed_row_bytes\":{d},\"ledger_used_bytes\":{d},\"ledger_limit_bytes\":{d}}}}}\n",
+            .{ tables, bank.region_bytes, bank.arena_words * 8, bank.used_words * 8, bank.peak_words * 8, bank.blocks, bank.free_pieces, bank.largest_free_words * 8, bank.grown, bank.refused,
+                schema.catalog_bytes, schema.arena_words * 8, schema.used_words * 8, schema.peak_words * 8, schema.blocks, schema.free_pieces,
+                typedRowBlocks().count, typedRowBlocks().bytes, memory_ledger.stats().used, memory_ledger.stats().limit }) catch null;
+    } else std.fmt.bufPrint(&buffer, "{{\"storage_stats\":{{\"tables\":{d},\"typed_row_blocks\":{d},\"typed_row_bytes\":{d},\"ledger_used_bytes\":{d},\"ledger_limit_bytes\":{d}}}}}\n",
+        .{ tables, typedRowBlocks().count, typedRowBlocks().bytes, memory_ledger.stats().used, memory_ledger.stats().limit }) catch null;
+    unlockStore();
+    if (line) |text| sig.io.File.stderr().writeStreamingAll(.{}, text) catch {};
+}
+
+fn typedRowBlocks() struct { count: usize, bytes: usize } {
+    lockMemory();
+    defer unlockMemory();
+    var count: usize = 0;
+    var bytes: usize = 0;
+    for (&row_arena_slots) |*slot| if (slot.region) |region| {
+        count += 1;
+        bytes += region.bytes.len;
+    };
+    return .{ .count = count, .bytes = bytes };
+}
+
 fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StoragePlan, read_payload: usize) !void {
     var buffer: [512]u8 = undefined;
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
@@ -3148,6 +4294,10 @@ fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StorageP
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"large_object_pages\":{d},\"large_object_version_slots\":{d},\"large_object_backing_bytes\":{d}",
         .{ options.large_object_pages, if (plan.large_object_layout) |layout| layout.versions else 0, if (plan.large_object_layout) |layout| layout.bytes else 0 }));
+    try out.writeStreamingAll(.{}, if (plan.typed_rows)
+        ",\"row_storage\":\"typed\""
+    else
+        ",\"row_storage\":\"dense\"");
     try out.writeStreamingAll(.{}, if (options.mixed_version_banks)
         ",\"mixed_version_banks\":true"
     else
@@ -3155,15 +4305,17 @@ fn writeStorageDetails(out: sig.io.File, options: Options, plan: *const StorageP
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
         ",\"typed_bank_memory_profile\":{s},\"query_refs\":{d},\"query_reference_bytes\":{d},\"read_context_payload_bytes_per_worker\":{d},\"max_prepared_transactions\":{d},\"prepared_transactions_ceiling\":{d},\"database_cluster\":{s},\"cluster_database_ceiling\":{d},\"compact_version_stamps\":{s},\"storage_version_bytes\":{d},\"packed_hash_load_percent\":{d},\"table_storage\":[",
         .{ if (options.typed_bank_memory_profile) "true" else "false", plan.refs, plan.refs * @sizeOf(u32), read_payload, options.max_prepared_transactions, Store.prepared_capacity - 1, if (options.database_cluster) "true" else "false", cluster_capacity, if (profile.compact_version_stamps) "true" else "false", @sizeOf(Raw.StorageVersion), @as(u8, if (options.packed_hash_load_75) 75 else 50) }));
-    for (plan.budgets, 0..) |budget, index| {
+    if (comptime !table_banks) for (plan.budgets, 0..) |budget, index| {
         if (index != 0) try out.writeStreamingAll(.{}, ",");
-        const scan = config.compact_integral_scans and config.columns <= 64 and !budget.omit_compact_scan;
+        const scan = config.compact_integral_scans and !budget.omit_compact_scan;
         try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
             "{{\"rows\":{d},\"versions\":{d},\"integral_row_words\":{d},\"committed_scan_projection\":{s},\"secondary_hashes\":{d}}}",
             .{ budget.rows, budget.versions, budget.integral_row_words, if (scan) "true" else "false", budget.secondary_hashes orelse config.external_indexes }));
-    }
+    };
+    try out.writeStreamingAll(.{}, "]");
+    try writeBankDetails(out, plan);
     try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&buffer,
-        "],\"read_cache_bytes\":{d},\"read_cache_region_bytes\":{d},\"read_cache_entries\":{d},\"read_cache_rows_per_entry\":{d}," ++
+        ",\"read_cache_bytes\":{d},\"read_cache_region_bytes\":{d},\"read_cache_entries\":{d},\"read_cache_rows_per_entry\":{d}," ++
         "\"read_cache_projected_bytes\":{d},\"read_cache_projected_entries\":{d},\"read_cache_projected_rows_per_entry\":{d}}}\n",
         .{ plan.read_cache.bytes, plan.read_cache.region_bytes, plan.read_cache.entries, plan.read_cache.rows,
             plan.read_cache.projected_bytes, plan.read_cache.projected_entries, plan.read_cache.projected_rows }));
@@ -3205,7 +4357,7 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
 
 fn chooseWorkers(options: Options, plan: *const StoragePlan, observed: machine_capacity.Sample) !usize {
     if (options.workers != 0) return options.workers;
-    if (!threads.available or options.protocol != .postgres or options.database_cluster or options.tls_certificate_file != null) return 1;
+    if (!threads.available or options.protocol != .postgres or options.database_cluster) return 1;
     const max_cpu = @min(options.max_clients, max_reactors, @as(usize, observed.plan.cpu_workers));
     if (max_cpu <= 1) return 1;
     const fixed = try storageCharges(options, plan, 0);
@@ -3220,16 +4372,22 @@ pub fn describe(requested: Options) !void {
     var options = requested;
     try validateClientLimit(options);
     if (options.idle_ms == 0) return error.InvalidServerOptions;
+    try validateListen(options);
+    var bind_buffer: [tcp.Address.max_text]u8 = undefined;
+    const bind_text = try options.listen_addresses.entries[0].address.format(&bind_buffer);
+    var listen_buffer: [listening.max_addresses * (tcp.Address.max_text + 3) + 2]u8 = undefined;
+    const listen_json = try listening.writeJson(&options.listen_addresses, &listen_buffer);
     const plan = try storagePlan(options);
     if (options.workers == 0) options.workers = if (!threads.available or options.protocol != .postgres or options.max_clients == 1) 1
         else try chooseWorkers(options, &plan, try machine_capacity.sample(options.memory_budget, options.os_headroom, 0));
     try validateWorkers(options);
     const read_payload = try readContextPayload(options, &plan);
     const admission_charge = (try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0)).rounded;
-    var buffer: [4096]u8 = undefined;
+    var buffer: [4608]u8 = undefined;
     const message = try sig.fmt.bufPrint(&buffer,
-        "{{\"schema\":1,\"version\":\"{s}\",\"release_stage\":\"beta\",\"production_ready\":false,\"default_protocol\":\"postgres\",\"bind\":\"127.0.0.1\",\"tls\":{s},\"roles\":false,\"isolation\":\"read_committed\",\"workers\":{d},\"sql_execution_workers\":{d},\"exclusive_sql_workers\":1,\"parallel_simple_reads\":{s},\"native_workers_available\":{s},\"libc_linked\":{s},\"cpu_model\":\"{s}\",\"build_mode\":\"{s}\",\"rows_per_table\":{d},\"versions_per_table\":{d},\"tables\":{d},\"columns\":{d},\"projection_columns\":{d},\"result_rows\":{d},\"work_rows\":{d},\"text_bytes\":{d},\"name_bytes\":{d},\"clients\":{d},\"compiled_clients\":{d},\"transaction_bytes\":{d},\"tx_writes\":{d},\"row_locks\":{d},\"predicates\":{d},\"expr_nodes\":{d},\"expr_depth\":{d},\"relations\":{d},\"subqueries\":{d},\"ctes\":{d},\"savepoints\":{d},\"sequences\":{d},\"numeric_digits\":{d},\"json_depth\":{d},\"copy_line_bytes\":{d},\"pg_packet_bytes\":{d},\"pg_prepared_sql_bytes\":{d},\"pg_statements\":{d},\"pg_portals\":{d},\"pg_parameters\":{d},\"input_bytes\":{d},\"output_bytes_per_client\":{d},\"backing_bytes\":{d},\"query_workspace_bytes\":{d},\"result_bytes_per_client\":{d},\"client_metadata_bytes\":{d},\"summary_groups\":{d},\"compact_integral_scans\":{s},\"wal_checkpointing\":false,\"mysql_tds_authentication\":false,\"group_commit\":{s},\"admission_bytes_per_client\":{d}}}\n",
-        .{ @import("ramsql").version, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, plan.transaction_bytes, plan.write_entries, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans and config.columns <= 64) "true" else "false",
+        "{{\"schema\":1,\"version\":\"{s}\",\"release_stage\":\"release\",\"production_ready\":false,\"default_protocol\":\"postgres\",\"bind\":\"{s}\",\"listen_addresses\":{s},\"authentication_timeout_ms\":{d},\"tls\":{s},\"roles\":false,\"isolation\":\"read_committed\",\"workers\":{d},\"sql_execution_workers\":{d},\"exclusive_sql_workers\":1,\"parallel_simple_reads\":{s},\"native_workers_available\":{s},\"libc_linked\":{s},\"cpu_model\":\"{s}\",\"build_mode\":\"{s}\",\"rows_per_table\":{d},\"versions_per_table\":{d},\"tables\":{d},\"columns\":{d},\"projection_columns\":{d},\"result_rows\":{d},\"work_rows\":{d},\"text_bytes\":{d},\"name_bytes\":{d},\"clients\":{d},\"compiled_clients\":{d},\"transaction_bytes\":{d},\"tx_writes\":{d},\"row_locks\":{d},\"predicates\":{d},\"expr_nodes\":{d},\"expr_depth\":{d},\"relations\":{d},\"subqueries\":{d},\"ctes\":{d},\"savepoints\":{d},\"sequences\":{d},\"numeric_digits\":{d},\"json_depth\":{d},\"copy_line_bytes\":{d},\"pg_packet_bytes\":{d},\"pg_prepared_sql_bytes\":{d},\"pg_statements\":{d},\"pg_portals\":{d},\"pg_parameters\":{d},\"input_bytes\":{d},\"output_bytes_per_client\":{d},\"backing_bytes\":{d},\"query_workspace_bytes\":{d},\"result_bytes_per_client\":{d},\"client_metadata_bytes\":{d},\"summary_groups\":{d},\"compact_integral_scans\":{s},\"wal_checkpointing\":false,\"mysql_tds_authentication\":{s},\"group_commit\":{s},\"admission_bytes_per_client\":{d}}}\n",
+        .{ @import("ramsql").version, bind_text, listen_json, options.authentication_timeout_ms, if (options.tls_certificate_file == null) "false" else "true", options.workers, options.workers, if(options.workers>1) "true" else "false", if (threads.available) "true" else "false", if (@import("builtin").link_libc) "true" else "false", @import("builtin").cpu.model.name, @tagName(@import("builtin").mode), plan.max_rows, plan.versions, config.tables, config.columns, config.projection_columns, options.result_rows, options.work_rows, config.text_bytes, config.name_bytes, options.max_clients, capacity, plan.transaction_bytes, plan.write_entries, config.row_locks, config.predicates, config.expr_nodes, config.expr_depth, config.relations, config.subqueries, config.ctes, config.savepoints, config.sequences, config.numeric_digits, config.json_depth, config.copy_line_bytes, pg.max_packet, pg.sql_capacity, pg.statement_capacity, pg.portal_capacity, pg.parameter_capacity, input_capacity, plan.response_bytes, plan.bytes, plan.workspace_bytes, plan.result_bytes, options.max_clients * @sizeOf(Client), config.summary_groups, if(config.compact_integral_scans) "true" else "false",
+            if (passwordProtocols(options) and options.tls_certificate_file != null and (options.auth_verifier_file != null or options.auth_credentials_file != null)) "true" else "false",
             if (options.workers > 1 and !options.memory and !options.database_cluster) "true" else "false", admission_charge });
     const out = sig.io.File.stdout();
     try out.writeStreamingAll(.{}, message[0..message.len-2]);
@@ -3246,27 +4404,411 @@ pub fn describe(requested: Options) !void {
     try out.writeStreamingAll(.{}, ",\"postgres_scram_catalog_roles\":true,\"postgres_scram_credential_limit\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{config.catalog_objects}));
     try writeSqlCapacity(out, &plan);
+    // Per-slot budgets; with table banks the --table-rows / --table-versions
+    // sizes of the first table in each listed slot (none by default).
     try out.writeStreamingAll(.{}, ",\"table_rows\":[");
-    for (plan.budgets,0..) |budget,index| {
+    if (comptime table_banks) {
+        if (plan.first_rows) |list| for (list, 0..) |rows, index| {
+            if (index!=0) try out.writeStreamingAll(.{},",");
+            try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{rows}));
+        };
+    } else for (plan.budgets,0..) |budget,index| {
         if (index!=0) try out.writeStreamingAll(.{},",");
         try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{budget.rows}));
     }
     try out.writeStreamingAll(.{},"],\"table_versions\":[");
-    for (plan.budgets,0..) |budget,index| {
+    if (comptime table_banks) {
+        if (plan.first_versions) |list| for (list, 0..) |versions, index| {
+            if (index!=0) try out.writeStreamingAll(.{},",");
+            try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{versions}));
+        };
+    } else for (plan.budgets,0..) |budget,index| {
         if (index!=0) try out.writeStreamingAll(.{},",");
         try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{budget.versions}));
     }
     try out.writeStreamingAll(.{},"],\"table_integral_words\":[");
-    for (0..profile.tables) |index| {
+    if (comptime !table_banks) for (0..profile.tables) |index| {
         if (index!=0) try out.writeStreamingAll(.{},",");
         const words = if (options.table_integral_words) |values| values[index] else 0;
         try out.writeStreamingAll(.{},try sig.fmt.bufPrint(&number,"{d}",.{words}));
-    }
+    };
     var policy_buffer:[384]u8=undefined;
     try out.writeStreamingAll(.{},try std.fmt.bufPrint(&policy_buffer,
         "],\"integral_version_banks\":{s},\"server_region_budgeting\":true,\"memory_budget_bytes\":{?d},\"os_headroom_bytes\":{?d},\"parallel_extended_reads\":{s}",
         .{if (profile.integral_version_banks) "true" else "false",options.memory_budget,options.os_headroom,if(options.workers>1) "true" else "false"}));
+    // Operations: monitoring (--log-level/--log-format/--stats-interval) and
+    // the service lifecycle (graceful shutdown, --pid-file, --health, --service).
+    var operations_buffer: [512]u8 = undefined;
+    const os_tag = @import("builtin").os.tag;
+    try out.writeStreamingAll(.{}, try std.fmt.bufPrint(&operations_buffer,
+        ",\"log_level\":\"{s}\",\"log_format\":\"{s}\",\"stats_interval_s\":{d},\"monitor_views\":[\"ramsql_stat_server\",\"ramsql_stat_memory\"]" ++
+            ",\"graceful_shutdown\":true,\"pid_file\":true,\"health_probe\":true,\"windows_service\":{s},\"systemd_notify\":{s}",
+        .{ if (monitor.level == .err) "error" else @tagName(monitor.level), @tagName(monitor.format), @divFloor(monitor.stats_interval_ns, std.time.ns_per_s),
+            if (os_tag == .windows) "true" else "false", if (os_tag == .linux) "true" else "false" }));
     try writeStorageDetails(out, options, &plan, read_payload);
+}
+
+/// The default OS headroom (a sixteenth of memory, at most a quarter) is a
+/// policy, not a measurement. When only that default keeps a configuration
+/// from starting, the server keeps the minimum headroom instead and says so;
+/// an explicit --os-headroom is never lowered. When the plan still does not
+/// fit, startup fails before any region is mapped, naming the bytes it needs
+/// and the bytes this machine grants.
+const minimum_headroom: u64 = 256 * 1024 * 1024;
+/// Fact summaries live in one uncharged, lazily touched mapping sized for
+/// the configured pairs; each pair is charged to the memory ledger the first
+/// time a reader builds it (ZPM Config.external_fact_summaries). A refused
+/// charge leaves the query on its ordinary scan.
+fn bindFactSummaries(options: Options) !?pages.Region {
+    const count = options.fact_summaries orelse profile.fact_summaries;
+    const bytes = Raw.factSummaryBytes(count);
+    if (bytes == 0) return null;
+    var region = try pages.reserve(bytes);
+    errdefer region.close();
+    _ = store.database.bindFactSummaryMemory(region.bytes, &admitFactSummaries);
+    return region;
+}
+var fact_summary_grant: Surplus = .{};
+
+/// Typed table rows (ZPM TableBudget.typed_rows): CREATE TABLE and the ALTER
+/// rewrite take versions x packed row words of the definition as their own
+/// pages, charged to the memory ledger; DROP returns them once no snapshot
+/// reads the table. A refused charge fails the statement with 53200.
+/// Each database slot can hold a table and an ALTER copy at once.
+const row_arena_capacity = profile.tables * 2 * 4;
+const RowArena = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
+var row_arena_slots: [row_arena_capacity]RowArena = @splat(.{});
+var row_arenas: Raw.RowArenas = .{ .context = @ptrCast(&row_arena_slots), .acquire = acquireRowArena, .release = releaseRowArena };
+
+/// COPY FROM rows longer than the session's inline line buffers
+/// (-Dcopy-line-bytes): the session borrows pages for the row and its
+/// decoded fields, charged to the memory ledger, and returns them when
+/// the COPY ends. A refused charge fails the COPY with 53200. At most one
+/// block per client.
+const CopyLineBlock = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
+var copy_line_slots: [capacity]CopyLineBlock = @splat(.{});
+const copy_lines: pg.CopyLines = .{ .context = @ptrCast(&copy_line_slots), .acquire = acquireCopyLines, .release = releaseCopyLines };
+pub var copy_line_refusals: u64 = 0;
+
+fn acquireCopyLines(_: *anyopaque, bytes: usize) ?[]u8 {
+    lockMemory();
+    defer unlockMemory();
+    const entry = for (&copy_line_slots) |*slot| {
+        if (slot.region == null) break slot;
+    } else {
+        copy_line_refusals += 1;
+        return null;
+    };
+    const token = memory_ledger.acquire(bytes) catch {
+        copy_line_refusals += 1;
+        return null;
+    };
+    var region = pages.reserve(bytes) catch {
+        memory_ledger.release(token) catch @panic("lost COPY line grant");
+        copy_line_refusals += 1;
+        return null;
+    };
+    const view = region.view(u8, 0, bytes) catch {
+        region.close();
+        memory_ledger.release(token) catch @panic("lost COPY line grant");
+        return null;
+    };
+    entry.* = .{ .region = region, .token = token };
+    return view;
+}
+
+fn releaseCopyLines(_: *anyopaque, bytes: []u8) void {
+    lockMemory();
+    defer unlockMemory();
+    for (&copy_line_slots) |*slot| {
+        const region = &(slot.region orelse continue);
+        if (@intFromPtr(region.bytes.ptr) != @intFromPtr(bytes.ptr)) continue;
+        region.close();
+        memory_ledger.release(slot.token) catch @panic("lost COPY line grant");
+        slot.* = .{};
+        return;
+    }
+    @panic("released COPY line memory the server never mapped");
+}
+/// Streamed ORDER BY results (ZPM ResultOrderMemory): a statement whose
+/// ordered rows exceed --work-rows collects its matching row slots (4 bytes
+/// each) in pages charged to the memory ledger, sorts them and streams the
+/// rows in result batches; the pages return when the scan ends. A refused
+/// charge leaves the statement on its bounded path (work_rows). One scan
+/// per connection, so one block per client.
+const ResultOrderBlock = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
+var result_order_slots: [capacity]ResultOrderBlock = @splat(.{});
+const result_order_memory: Raw.ResultOrderMemory = .{ .context = @ptrCast(&result_order_slots), .acquire = acquireResultOrder, .release = releaseResultOrder };
+pub var result_order_refusals: u64 = 0;
+
+fn acquireResultOrder(_: ?*anyopaque, count: usize) ?[]u32 {
+    const bytes = std.math.mul(usize, count, @sizeOf(u32)) catch return null;
+    lockMemory();
+    defer unlockMemory();
+    const entry = for (&result_order_slots) |*slot| {
+        if (slot.region == null) break slot;
+    } else {
+        result_order_refusals += 1;
+        return null;
+    };
+    const token = memory_ledger.acquire(bytes) catch {
+        result_order_refusals += 1;
+        return null;
+    };
+    var region = pages.reserve(bytes) catch {
+        memory_ledger.release(token) catch @panic("lost result order grant");
+        result_order_refusals += 1;
+        return null;
+    };
+    const view = region.view(u32, 0, count) catch {
+        region.close();
+        memory_ledger.release(token) catch @panic("lost result order grant");
+        return null;
+    };
+    entry.* = .{ .region = region, .token = token };
+    return view;
+}
+
+fn releaseResultOrder(_: ?*anyopaque, entries: []u32) void {
+    lockMemory();
+    defer unlockMemory();
+    for (&result_order_slots) |*slot| {
+        const region = &(slot.region orelse continue);
+        if (@intFromPtr(region.bytes.ptr) != @intFromPtr(entries.ptr)) continue;
+        region.close();
+        memory_ledger.release(slot.token) catch @panic("lost result order grant");
+        slot.* = .{};
+        return;
+    }
+    @panic("released result order memory the server never mapped");
+}
+pub var row_arena_refusals: u64 = 0;
+
+fn acquireRowArena(_: *anyopaque, words: usize) ?[]u64 {
+    const bytes = std.math.mul(usize, words, @sizeOf(u64)) catch return null;
+    lockMemory();
+    defer unlockMemory();
+    const entry = for (&row_arena_slots) |*slot| {
+        if (slot.region == null) break slot;
+    } else {
+        row_arena_refusals += 1;
+        return null;
+    };
+    const token = memory_ledger.acquire(bytes) catch {
+        row_arena_refusals += 1;
+        return null;
+    };
+    var region = pages.reserve(bytes) catch {
+        memory_ledger.release(token) catch @panic("lost row arena grant");
+        row_arena_refusals += 1;
+        return null;
+    };
+    const view = region.view(u64, 0, words) catch {
+        region.close();
+        memory_ledger.release(token) catch @panic("lost row arena grant");
+        return null;
+    };
+    entry.* = .{ .region = region, .token = token };
+    return view;
+}
+
+fn releaseRowArena(_: *anyopaque, words: []u64) void {
+    lockMemory();
+    defer unlockMemory();
+    for (&row_arena_slots) |*slot| {
+        const region = &(slot.region orelse continue);
+        if (@intFromPtr(region.bytes.ptr) != @intFromPtr(words.ptr)) continue;
+        region.close();
+        memory_ledger.release(slot.token) catch @panic("lost row arena grant");
+        slot.* = .{};
+        return;
+    }
+    @panic("released row memory the server never mapped");
+}
+fn admitFactSummaries(total_bytes: u64) bool {
+    return fact_summary_grant.cover(total_bytes);
+}
+
+fn ensureStartupFits(options: Options, plan: *const StoragePlan, observed: machine_capacity.Sample) !void {
+    const startup = (try storageCharges(options, plan, threadBytes(options.workers))).rounded;
+    var sample = observed;
+    if (startup > sample.new_region_bytes and options.os_headroom == null) {
+        const floor = @max(minimum_headroom, observed.observation.machine.physical_total / 64);
+        if (floor < observed.plan.headroom_bytes) {
+            const relaxed = try machine_capacity.sample(options.memory_budget, floor, 0);
+            if (startup <= relaxed.new_region_bytes) {
+                lockMemory();
+                defer unlockMemory();
+                memory_headroom = floor;
+                try memory_ledger.resize(relaxed.new_region_bytes);
+                var buffer: [512]u8 = undefined;
+                const line = sig.fmt.bufPrint(&buffer,
+                    "ramsql: warning: startup needs {d}.{d:0>2} GiB; with the default OS headroom of {d}.{d:0>2} GiB this machine grants {d}.{d:0>2} GiB " ++
+                    "({d}.{d:0>2} GiB available). Keeping the minimum headroom of {d}.{d:0>2} GiB instead; set --os-headroom to choose it.\n",
+                    .{ gib(startup) / 100, gib(startup) % 100, gib(observed.plan.headroom_bytes) / 100, gib(observed.plan.headroom_bytes) % 100, gib(observed.new_region_bytes) / 100, gib(observed.new_region_bytes) % 100,
+                        gib(observed.observation.machine.available_physical) / 100, gib(observed.observation.machine.available_physical) % 100, gib(floor) / 100, gib(floor) % 100 }) catch return;
+                sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
+                return;
+            }
+            sample = relaxed;
+        }
+    }
+    if (startup <= sample.new_region_bytes) return;
+    var buffer: [768]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer,
+        "ramsql: startup needs {d}.{d:0>2} GiB ({d} bytes) of memory, but this machine grants {d}.{d:0>2} GiB: {d}.{d:0>2} GiB available, " ++
+        "{d}.{d:0>2} GiB kept for the OS{s}.\n  Lower --table-rows, --work-rows, --result-rows or --max-clients, start with --capacity auto " ++
+        "to size every budget from this machine, or free memory. --machine-capacity prints the plan.\n",
+        .{ gib(startup) / 100, gib(startup) % 100, startup, gib(sample.new_region_bytes) / 100, gib(sample.new_region_bytes) % 100, gib(sample.observation.machine.available_physical) / 100, gib(sample.observation.machine.available_physical) % 100,
+            gib(sample.plan.headroom_bytes) / 100, gib(sample.plan.headroom_bytes) % 100, if (options.memory_budget != null) ", within --memory-budget" else "" }) catch return error.BudgetExceeded;
+    sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
+    return error.BudgetExceeded;
+}
+/// Hundredths of a GiB, for "{d}.{d:0>2} GiB" (no float formatting).
+pub fn gib(bytes: u64) u64 {
+    return @intCast(@as(u128, bytes) * 100 / (1024 * 1024 * 1024));
+}
+
+/// Budgets the operator set explicitly; --capacity auto sizes the rest.
+pub const AutoExplicit = struct { rows: bool = false, work_rows: bool = false, max_clients: bool = false };
+/// The smallest workspace --capacity auto aims to give each reader.
+const useful_work_rows: usize = 32768;
+pub const AutoReport = struct { grant: u64, clients: usize, workers: usize, work_rows: usize, rows: usize, value_heap: usize = 0, charge: u64 };
+
+/// --capacity auto: size every budget the operator did not set from this
+/// machine's memory plan (memory, cgroup v2 / job limits, CPU affinity). The
+/// grant is the plan's new-region bytes; nine tenths of it may be charged at
+/// the expanded peak (every client admitted, every worker provisioned), the
+/// rest stays for large results, value scratch and surplus grants.
+///   1. Clients: up to the client ceiling, at most 15% of the grant.
+///   2. Execution: the largest --work-rows whose shared and per-worker query
+///      workspaces fit a quarter of the grant with one reader per usable CPU
+///      (fewer readers when even 4,096 work rows do not fit).
+///   3. Values: an eighth of the grant (at least the 64 MiB default) for
+///      the heap of stored values longer than -Dtext-bytes.
+///   4. Storage: the largest uniform --rows (versions 2x) that keeps the
+///      whole charge within nine tenths of the grant.
+/// Every slot gets the same rows, since the schema is not known at startup;
+/// pass --table-rows to weight slots and auto sizes everything else.
+pub fn applyAutoCapacity(options: *Options, explicit: AutoExplicit) !AutoReport {
+    if (options.table_rows != null and !explicit.rows) return error.InvalidServerOptions;
+    const observed = try machine_capacity.sample(options.memory_budget, options.os_headroom, 0);
+    const grant = observed.new_region_bytes;
+    const target = grant / 10 * 9;
+    if (!explicit.max_clients) {
+        const per_client = (try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0)).rounded + @sizeOf(Client);
+        const fit: usize = @intCast(@min(@as(u64, autoClientCeiling(options.*)), grant * 15 / 100 / per_client));
+        options.max_clients = @max(@min(4, autoClientCeiling(options.*)), fit);
+    }
+    const workers_explicit = options.workers != 0;
+    var workers: usize = if (workers_explicit) options.workers else blk: {
+        if (!threads.available or options.protocol != .postgres or options.database_cluster) break :blk 1;
+        break :blk @max(1, @min(@as(usize, observed.plan.cpu_workers), @min(options.max_clients, max_reactors)));
+    };
+    const small_rows = if (explicit.rows) options.storage_rows else profile.rows;
+    if (!explicit.work_rows) {
+        // Readers each hold a workspace copy: halve them (unless set) until
+        // a quarter of the grant above the smallest plan gives every one at
+        // least useful_work_rows; on a very small grant keep the best found.
+        var chosen_workers = workers;
+        var chosen_rows: usize = 0;
+        var trial = workers;
+        while (true) {
+            const base = autoPeakFor(options.*, small_rows, profile.work_rows, trial) orelse 0;
+            const best = if (base == 0 or base > target) 0 else
+                largestFitting(options.*, small_rows, trial, explicit, .work_rows, profile.work_rows, default_ceiling, @min(base + target / 4, target));
+            if (best > chosen_rows) {
+                chosen_rows = best;
+                chosen_workers = trial;
+            }
+            if (best >= useful_work_rows or workers_explicit or trial == 1) break;
+            trial = @max(1, trial / 2);
+        }
+        workers = chosen_workers;
+        options.work_rows = if (chosen_rows == 0) profile.work_rows else chosen_rows;
+    }
+    if (options.value_heap_bytes == null and config.text_bytes >= @sizeOf(usize)) {
+        const share: usize = @intCast(@min(target / 8, 1 << 40));
+        options.value_heap_bytes = @max(default_value_heap_bytes, std.mem.alignBackward(usize, share, 1 << 20));
+    }
+    if (!explicit.rows) {
+        const best = largestFitting(options.*, 0, workers, explicit, .rows, 4096, 0x3fffffff, target);
+        options.storage_rows = if (best == 0) profile.rows else best;
+        options.storage_versions = null;
+        if (!explicit.work_rows) options.work_rows = @min(options.work_rows, @max(options.storage_rows, profile.work_rows));
+    }
+    if (!workers_explicit) options.workers = workers;
+    const plan = try storagePlan(options.*);
+    const startup = try storageCharges(options.*, &plan, threadBytes(options.workers));
+    return .{ .grant = grant, .clients = options.max_clients, .workers = options.workers, .work_rows = options.work_rows,
+        .rows = plan.max_rows, .value_heap = plan.values.heap, .charge = try autoPeak(options.*, &plan, startup) };
+}
+
+fn autoClientCeiling(options: Options) usize {
+    const os = @import("builtin").os.tag;
+    const expanded = (os == .linux or os == .windows or os == .macos) and options.protocol == .postgres and
+        options.mysql_port == null and options.mssql_port == null and !options.database_cluster and options.max_prepared_transactions == 0;
+    return if (expanded) capacity else @min(capacity, standard_capacity);
+}
+
+/// The expanded peak (expandedClientCharge) for any client count.
+fn autoPeak(options: Options, plan: *const StoragePlan, startup: machine_capacity.StartupCharges) !u64 {
+    const peak = try expandedClientCharge(options, plan, startup);
+    if (!plan.typed_rows) return peak;
+    // Typed rows are charged at CREATE TABLE: keep room for every slot
+    // (table banks: for the tables the default --table-memory holds).
+    var rows_bytes: u64 = 0;
+    if (comptime table_banks) {
+        rows_bytes = try std.math.mul(u64, try std.math.mul(u64, default_bank_tables, plan.versions), auto_typed_row_bytes);
+    } else for (plan.budgets) |budget| rows_bytes = try std.math.add(u64, rows_bytes, try std.math.mul(u64, budget.versions, auto_typed_row_bytes));
+    return std.math.add(u64, peak, rows_bytes);
+}
+
+fn autoPeakFor(base: Options, rows: usize, work_rows: usize, workers: usize) ?u64 {
+    var candidate = base;
+    candidate.workers = workers;
+    candidate.storage_rows = rows;
+    candidate.storage_versions = null;
+    candidate.work_rows = work_rows;
+    const plan = storagePlan(candidate) catch return null;
+    const startup = storageCharges(candidate, &plan, threadBytes(workers)) catch return null;
+    return autoPeak(candidate, &plan, startup) catch null;
+}
+
+/// Largest value in [low, high], rounded down to 1,024, whose expanded peak
+/// fits `limit`; 0 when even `low` does not. The peak grows with rows and
+/// work rows, so a binary search finds it.
+fn largestFitting(base: Options, rows: usize, workers: usize, explicit: AutoExplicit, which: enum { rows, work_rows }, low: usize, high: usize, limit: u64) usize {
+    const Probe = struct {
+        fn fits(o: Options, value: usize, r: usize, w: usize, e: AutoExplicit, k: @TypeOf(which), l: u64) bool {
+            var candidate = o;
+            candidate.workers = w;
+            switch (k) {
+                .work_rows => {
+                    candidate.work_rows = value;
+                    candidate.storage_rows = r;
+                    candidate.storage_versions = null;
+                },
+                .rows => {
+                    candidate.storage_rows = value;
+                    candidate.storage_versions = null;
+                    if (!e.work_rows) candidate.work_rows = @min(candidate.work_rows, @max(value, profile.work_rows));
+                },
+            }
+            const plan = storagePlan(candidate) catch return false;
+            const startup = storageCharges(candidate, &plan, threadBytes(w)) catch return false;
+            const peak = autoPeak(candidate, &plan, startup) catch return false;
+            return peak <= l;
+        }
+    };
+    if (!Probe.fits(base, low, rows, workers, explicit, which, limit)) return 0;
+    var lo = low;
+    var hi = high;
+    while (lo < hi) {
+        const mid = lo + (hi - lo + 1) / 2;
+        if (Probe.fits(base, mid, rows, workers, explicit, which, limit)) lo = mid else hi = mid - 1;
+    }
+    return if (lo >= 1024) lo / 1024 * 1024 else lo;
 }
 
 pub fn describeMachine(requested:Options) !void {
@@ -3296,28 +4838,7 @@ pub fn describeMachine(requested:Options) !void {
     }
     try writeStorageDetails(out, options, &plan, read_payload);
 }
-/// Absolute spelling of a data path for operator messages; the file need not
-/// exist. Falls back to `path` itself when it cannot be resolved into `out`.
-fn absolutePath(path: []const u8, out: *[4096]u8) []const u8 {
-    const target = @import("builtin");
-    if (target.os.tag == .windows) {
-        var wide: [4096]u16 = undefined;
-        var full: [4096]u16 = undefined;
-        if (path.len >= wide.len) return path;
-        const len = std.unicode.utf8ToUtf16Le(&wide, path) catch return path;
-        wide[len] = 0;
-        const bytes = std.os.windows.ntdll.RtlGetFullPathName_U(wide[0..len :0].ptr, full.len * 2, &full, null);
-        if (bytes == 0 or bytes >= full.len * 2) return path;
-        return out[0 .. sig.os.wideToUtf8(full[0 .. bytes / 2], out) orelse return path];
-    }
-    if (path.len != 0 and path[0] == '/') return path;
-    var cwd: [4096]u8 = undefined;
-    const cwd_len = if (target.os.tag == .linux and !target.link_libc) blk: {
-        if (std.os.linux.errno(std.os.linux.getcwd(&cwd, cwd.len)) != .SUCCESS) return path;
-        break :blk std.mem.indexOfScalar(u8, &cwd, 0) orelse return path;
-    } else (sig.process.getCwd(&cwd) catch return path).len;
-    return sig.fs.joinPath(out, &.{ cwd[0..cwd_len], path }) catch path;
-}
+const absolutePath = host.absolutePath;
 
 fn dataNotice(path: []const u8, state: []const u8) void {
     const stderr = sig.io.File.stderr();
@@ -3339,8 +4860,11 @@ fn openData(options: Options) !void {
     if (options.checkpoint_stem) |stem| {
         _ = try persistence.initCheckpoint(stem, checkpointIdentity(options), store, recovery_buffer);
         checkpoint_every = options.checkpoint_every;
+        checkpoint_keep = options.checkpoint_keep;
+        checkpoint_inline_rows = options.checkpoint_inline_rows;
         last_checkpoint_attempt = persistence.sequence;
         dataNotice(stem, " (checkpoint generation opened)\n");
+        retireCheckpoints();
         return;
     }
     var path_buffer: [4096]u8 = undefined;
@@ -3399,14 +4923,29 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
     // Start the private part on the original page boundary so every
     // existing subregion keeps the alignment used by the storage planner.
     const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
-    try database.bindMemoryFor(shared_tables orelse bytes[0..plan.table_bytes], plan.budgets, plan.refs);
+    if (comptime table_banks) {
+        // No table holds storage or a definition until it is created.
+        try database.bindBankMemory(bytes[0..plan.table_bytes], plan.bank_policy, plan.refs);
+        try database.bindSchemaMemory(bytes[plan.schema_start..][0..plan.schema_bytes], plan.schema_budget);
+        // --table-rows: the first table created in each listed slot starts
+        // at its size (bindBankMemory cleared every slot's plan).
+        if (plan.first_rows) |list| for (list, 0..) |rows, slot| {
+            database.tables[slot].bank_plan = .{ .rows = rows, .versions = if (plan.first_versions) |versions| versions[slot] else 0 };
+        };
+    } else try database.bindMemoryFor(shared_tables orelse bytes[0..plan.table_bytes], plan.budgets, plan.refs);
+    if (plan.typed_rows) database.bindRowArenas(&row_arenas);
+    if (comptime @hasDecl(Raw, "bindResultOrderMemory")) database.bindResultOrderMemory(&result_order_memory);
     if (plan.large_object_layout) |layout| {
         try database.bindLargeObjectPages(try layout.backing(bytes[plan.large_object_start - skip..][0..layout.bytes]));
     }
     try database.bindWriteSets(bytes[plan.write_set_start - skip..plan.replay_start - skip], .{ .entries = plan.write_base,
         .bulk_entries = if (plan.write_bulk_count != 0) plan.write_entries else 0, .bulk_count = plan.write_bulk_count });
-    try Raw.bindReplayScratch(replay, bytes[plan.replay_start - skip..plan.cursor_start - skip], plan.replay_entries);
-    try database.bindCursorMemory(bytes[plan.cursor_start - skip..plan.cursor_end - skip], plan.cursor_rows);
+    try Raw.bindReplayScratch(replay, bytes[plan.replay_start - skip..plan.replay_columns_start - skip], plan.replay_entries);
+    if (comptime table_banks) {
+        const pool: [*]Raw.Column = @ptrCast(@alignCast(bytes.ptr + plan.replay_columns_start));
+        replay.bindColumns(pool[0..plan.replay_columns]);
+    }
+    try database.bindCursorMemory(bytes[plan.cursor_start - skip..plan.cursor_end - skip], plan.cursor_cells);
     // Before recovery: replay stores the WAL's out-of-line values (tag 51)
     // in this heap.
     if (plan.values.heap != 0) try database.bindValueMemory(bytes[plan.value_heap_start - skip..][0..plan.values.heap],
@@ -3579,10 +5118,51 @@ fn standaloneDatabaseCatalogRow(_: ?*const anyopaque, index: usize) ?sql.Databas
     return .{ .oid = store.database_oid, .owner = cluster_owner, .name = primary_database };
 }
 
+/// The store a cluster database name routes to, with its OID; null for an
+/// unknown name and for a database that is not open (template1 before its
+/// first use: its catalog is the engine's bootstrap catalog, whose only
+/// login role is the bootstrap superuser without a SQL-set password).
+fn clusterDatabaseStore(name: []const u8) ?struct { store: *Store, oid: u32 } {
+    const entry = cluster_registry.lookup(name) orelse return null;
+    const selected = if (std.mem.eql(u8, entry.name, primary_database)) store else
+        &(cluster_slots[entry.id.index].database orelse return null).store;
+    return .{ .store = selected, .oid = entry.oid };
+}
+
+/// Cluster role logins (pg.AdmissionHook.lookup): roles are per database
+/// (each database's store has its own pg_authid), so the startup user's
+/// verifier comes from the database the client names. A role with a
+/// SQL-set SCRAM password uses it; a role without one uses the configured
+/// credentials. A user that is not a role of that database gets the
+/// configured stand-in with `found` false: the proof fails as 28P01 after
+/// the same work as a wrong password. The admission later requires the
+/// same database (OID), so a database dropped and recreated in between
+/// cannot admit a login checked against another catalog.
+fn clusterCredentials(context: *anyopaque, _: *DB, request: pg.StartupAdmission, fallback: scram.Source, out: *scram.Lookup) void {
+    const client: *Client = @ptrCast(@alignCast(context));
+    client.credential_database = 0;
+    const target = clusterDatabaseStore(request.database) orelse {
+        // A database that does not exist reports 3D000 only to a client
+        // holding configured credentials, after authentication (as
+        // PostgreSQL authenticates before it checks the database).
+        fallback.lookup(request.user, out);
+        if (isWritableTemplate(request.database)) client.credential_database = writable_template.oid;
+        return;
+    };
+    client.credential_database = target.oid;
+    if (!target.store.roleExists(request.user)) {
+        fallback.lookup(request.user, out);
+        out.found = false;
+        return;
+    }
+    scram.lookupCatalog(target.store, fallback, request.user, out);
+}
+
 fn clusterAdmit(context: *anyopaque, connection: *DB, request: pg.StartupAdmission) anyerror!void {
     const client: *Client = @ptrCast(@alignCast(context));
     if (cluster_catalog.failed) return error.WriterPoisoned;
-    if (!std.mem.eql(u8, request.user, cluster_options.auth_user orelse "postgres")) return error.AdmissionDenied;
+    if (request.bind_role != bind_catalog_role) return error.AdmissionDenied;
+    if (!request.bind_role and !std.mem.eql(u8, request.user, cluster_options.auth_user orelse "postgres")) return error.AdmissionDenied;
     if (request.method == .trusted and !cluster_options.insecure_local) return error.AdmissionDenied;
     if (std.mem.eql(u8, request.database, pristine_template.name) and pristineTemplateAvailable())
         return error.DatabaseConnectionsDisabled;
@@ -3592,6 +5172,14 @@ fn clusterAdmit(context: *anyopaque, connection: *DB, request: pg.StartupAdmissi
     const former = connection.store;
     connection.store = binding.store;
     errdefer connection.store = former;
+    if (request.bind_role) {
+        // The verifier came from this database's catalog: the login runs
+        // as that role here (NOLOGIN, CONNECTION LIMIT and CONNECT checked
+        // by the store) before any startup option applies.
+        const routed = cluster_registry.metadataAt(binding.database.index) orelse return error.AuthenticationFailed;
+        if (client.credential_database == 0 or routed.oid != client.credential_database) return error.AuthenticationFailed;
+        try connection.bindAuthenticatedRole(request.user);
+    }
     var parameters = request.parameters();
     while (try parameters.next()) |param| {
         if (!std.mem.eql(u8, param.key, "database")) try connection.startupParameter(param.key, param.value);
@@ -3624,6 +5212,10 @@ fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anye
     const client: *Client = @ptrCast(@alignCast(context));
     const binding = client.database_binding orelse return error.AdmissionDenied;
     if (connection.engine_session.values.role != 0) return error.AdmissionDenied;
+    // The cluster's databases all belong to the bootstrap superuser: only
+    // its sessions create, drop or re-own them (a login of another role,
+    // superuser or not, is refused).
+    if (connection.engine_session.sessionUser() != cluster_owner) return error.InsufficientPrivilege;
     if (connection.transactionStatus() != 'I') return error.ActiveSqlTransaction;
     if (cluster_catalog.failed) return error.WriterPoisoned;
     switch (command) {
@@ -3677,6 +5269,7 @@ fn configureStore(target: *Store, options: Options) void {
     target.zone_provider = .{ .context = @ptrCast(&zones), .lookup = &Zones.lookup };
     target.entropy = &entropySource;
     target.sleep = &sleepMicroseconds;
+    target.role_sessions = &roleSessions;
     target.database.setLargeObjectFiles(sql.LargeObjectFiles.native(disk.StreamFile));
     if (options.database_cluster) {
         target.prepared_check = &checkClusterPrepared;
@@ -3689,15 +5282,30 @@ fn configureStore(target: *Store, options: Options) void {
 }
 
 fn readCredentialFile(path: []const u8, buffer: []u8) ![]u8 {
-    const file = try sig.io.Dir.cwd().openFile(.{}, path, .{});
-    defer file.close(.{});
-    var reader = file.reader(.{}, &.{});
-    const used = try reader.interface.readSliceShort(buffer);
+    const used = try host.readSmallFile(path, buffer);
     if (used == 0 or used == buffer.len) return error.InvalidVerifier;
     return buffer[0..used];
 }
 
+/// Store.role_sessions: published clients authenticated as `role`
+/// (PostgreSQL's CountUserBackends), for CONNECTION LIMIT. Runs under the
+/// store lock, which every role binding also holds.
+fn roleSessions(target: *const Store, role: u32) usize {
+    var count: usize = 0;
+    for (clients) |*client| {
+        if (client.state.load(.acquire) != 2) continue;
+        // Role OIDs are per store (each cluster database has its own catalog).
+        if (client.connection.store != target) continue;
+        if (client.connection.engine_session.session_role == role) count += 1;
+    }
+    return count;
+}
+
 fn clearAuthentication() void {
+    catalog_passwords = false;
+    fast_auth.clear();
+    fast_auth = .{ .entries = &.{} };
+    password_source = null;
     std.crypto.secureZero(u8, std.mem.asBytes(&catalog_verifiers));
     std.crypto.secureZero(u8, std.mem.asBytes(&catalog_credentials));
     std.crypto.secureZero(u8, std.mem.asBytes(&verifier));
@@ -3731,30 +5339,124 @@ fn loadAuthentication(options: Options) !void {
         return;
     }
     if (options.auth_credentials_file == null and options.auth_verifier_file == null) return error.AuthenticationRequired;
-    if (options.protocol != .postgres or options.mysql_port != null or options.mssql_port != null) return error.AuthenticationUnsupportedForProtocol;
-    if (options.auth_credentials_file) |path| return loadCatalogCredentials(path);
-    var source_buffer: [513]u8 = undefined;
-    defer std.crypto.secureZero(u8, &source_buffer);
-    const source = try readCredentialFile(options.auth_verifier_file.?, &source_buffer);
-    verifier = try scram.Verifier.parse(options.auth_user orelse "postgres", std.mem.trimEnd(u8, source, "\r\n"));
+    // MySQL and TDS passwords arrive in cleartext (MySQL full
+    // authentication, TDS LOGIN7): they are accepted only over TLS.
+    if (passwordProtocols(options) and options.tls_certificate_file == null) return error.AuthenticationRequiresTls;
+    if (options.auth_credentials_file) |path| {
+        try loadCatalogCredentials(path);
+        password_source = scram.Source.fromCredentials(&catalog_credentials.?);
+    } else {
+        var source_buffer: [513]u8 = undefined;
+        defer std.crypto.secureZero(u8, &source_buffer);
+        const source = try readCredentialFile(options.auth_verifier_file.?, &source_buffer);
+        verifier = try scram.Verifier.parse(options.auth_user orelse "postgres", std.mem.trimEnd(u8, source, "\r\n"));
+        password_source = scram.Source.fromVerifier(&verifier.?);
+    }
+    fast_auth = mysql.FastAuthCache.init(&fast_auth_entries);
+}
+
+fn passwordProtocols(options: Options) bool {
+    return options.protocol != .postgres or options.mysql_port != null or options.mssql_port != null;
+}
+
+/// Non-loopback listeners admit remote clients: --insecure-local (trust
+/// without a password) stays loopback only, and authentication (checked by
+/// loadAuthentication) is required.
+fn validateListen(options: Options) !void {
+    if (options.authentication_timeout_ms == 0 or options.listen_addresses.len == 0) return error.InvalidServerOptions;
+    if (options.insecure_local and !options.listen_addresses.loopbackOnly()) return error.InsecureListenAddresses;
+}
+
+/// Whether a listener of this protocol may accept now: a full PostgreSQL
+/// pre-startup queue leaves plaintext PostgreSQL connections in the backlog.
+fn listenerOpen(protocol: Protocol, now: i64) bool {
+    return protocol != .postgres or tls_slots.len != 0 or overflowRoom(now);
+}
+
+/// One listener per --listen-addresses entry and protocol, the primary
+/// protocol first (listeners[0] is its first address). With port 0 the
+/// first address picks an ephemeral port that the protocol's other
+/// addresses share. `count` covers every opened socket, also on failure.
+fn openListeners(options: Options, listeners: *[listening.max_listeners]tcp.Socket, protocols: *[listening.max_listeners]Protocol, count: *usize) !void {
+    const default_port: u16 = switch (options.protocol) {
+        .postgres => 5432,
+        .mysql => 3306,
+        .mssql => 1433,
+    };
+    const ports = [3]?u16{ options.port orelse default_port, options.mysql_port, options.mssql_port };
+    const kinds = [3]Protocol{ options.protocol, .mysql, .mssql };
+    for (ports, kinds) |requested, protocol| {
+        var port = requested orelse continue;
+        for (options.listen_addresses.slice()) |entry| {
+            const socket = tcp.listenOn(entry.address, port, .{ .ipv6_only = entry.ipv6_only }) catch |err| {
+                // The IPv6 half of localhost or * on a host without IPv6.
+                if (err == error.AddressUnavailable and entry.optional) {
+                    listenNotice(entry.address, " is not available on this host; not listening there\n");
+                    continue;
+                }
+                return err;
+            };
+            listeners[count.*] = socket;
+            protocols[count.*] = protocol;
+            count.* += 1;
+            if (port == 0) port = try tcp.localPort(socket);
+        }
+    }
+}
+
+/// One stdout line per listener with its actual bound address, and a
+/// warning when remote clients would send SQL without TLS.
+fn announceListeners(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
+    for (listeners, protocols) |listener, protocol| {
+        var text: [tcp.Endpoint.max_text]u8 = undefined;
+        const endpoint = try (try tcp.localEndpoint(listener)).format(&text);
+        var buffer: [128]u8 = undefined;
+        const line = try sig.fmt.bufPrint(&buffer, "RAMSQL {s} {s}\n", .{ @tagName(protocol), endpoint });
+        try sig.io.File.stdout().writeStreamingAll(.{}, line);
+    }
+    if (!options.listen_addresses.loopbackOnly() and options.tls_certificate_file == null)
+        sig.io.File.stderr().writeStreamingAll(.{}, "ramsql: warning: listening on non-loopback addresses without TLS " ++
+            "(--tls-cert-der/--tls-key-raw); SCRAM protects passwords, but queries and results cross the network in cleartext\n") catch {};
+}
+
+fn listenNotice(address: tcp.Address, state: []const u8) void {
+    var text: [tcp.Address.max_text]u8 = undefined;
+    const stderr = sig.io.File.stderr();
+    stderr.writeStreamingAll(.{}, "ramsql: listen address ") catch {};
+    stderr.writeStreamingAll(.{}, address.format(&text) catch "?") catch {};
+    stderr.writeStreamingAll(.{}, state) catch {};
 }
 
 pub fn run(requested: Options) !void {
+    monitorStart();
+    runServer(requested) catch |err| {
+        logStopped(err);
+        return err;
+    };
+    logStopped(null);
+}
+
+fn runServer(requested: Options) !void {
     pages.transparent_huge_pages = requested.huge_pages;
-    resetGlobals();
+    try resetGlobals();
     selected_postgres_compat = requested.postgres_compat;
     var options = requested;
     if (options.auth_credentials_file != null and (options.auth_user != null or options.auth_verifier_file != null)) return error.InvalidServerOptions;
     bind_catalog_role = options.auth_catalog_role or options.auth_credentials_file != null;
+    catalog_passwords = bind_catalog_role;
     if (bind_catalog_role and (options.insecure_local or options.memory or options.create_data or
         (options.auth_verifier_file == null and options.auth_credentials_file == null))) return error.InvalidServerOptions;
     try validateClientLimit(options);
     if (options.idle_ms == 0) return error.InvalidServerOptions;
+    try validateListen(options);
     if (options.workers != 0) try validateWorkers(options);
     const plan = try storagePlan(options);
+    monitor_plan = .{ .workspace_bytes = plan.workspace_bytes, .result_bytes = plan.result_bytes, .response_bytes = plan.response_bytes,
+        .cursor_cells = plan.cursor_cells, .transaction_bytes = plan.transaction_bytes };
     const observed = try initializeMemory(options);
     options.workers = try chooseWorkers(options, &plan, observed);
     try validateWorkers(options);
+    try ensureStartupFits(options, &plan, observed);
     if (options.max_clients > standard_capacity) {
         const worker_bytes = threadBytes(options.workers);
         const startup = try storageCharges(options, &plan, worker_bytes);
@@ -3779,6 +5481,7 @@ pub fn run(requested: Options) !void {
         client.reactor_owner = .init(0);
     }
     admission_timeout_ns = @as(i64,@min(options.idle_ms,1000)) * 1000000;
+    authentication_timeout_ns = @as(i64, options.authentication_timeout_ms) * 1000000;
     var backing:owned_pages.Region=.{};
     var shared_tables: owned_pages.Region = .{};
     try openStorageWithTables(options, &backing, &shared_tables);
@@ -3798,6 +5501,12 @@ pub fn run(requested: Options) !void {
     try workspace.reserve(&memory_ledger,plan.workspace_bytes);
     defer workspace.close() catch @panic("lost query workspace ownership");
     try store.database.bindWorkspaceMemory(workspace.memory.bytes, options.work_rows);
+    var fact_memory: ?pages.Region = try bindFactSummaries(options);
+    defer if (fact_memory) |*region| {
+        store.database.unbindFactSummaries();
+        fact_summary_grant.drop();
+        region.close();
+    };
     _ = try Raw.Result.rowBytes(options.result_rows);
     _ = try responseBytes(options.result_rows);
     selected_result_rows = options.result_rows;
@@ -3830,10 +5539,19 @@ pub fn run(requested: Options) !void {
         cluster_catalog.close();
     };
     if (options.database_cluster) try openCluster() else if (!options.memory) try openData(options);
+    // Large checkpoint images are written beside the writers (bounded
+    // write stalls); without a worker every rotation runs inline.
+    if (options.checkpoint_stem != null and !options.database_cluster) startRotationWorker(plan.transaction_bytes) catch |err| {
+        dataNotice(@errorName(err), " (no checkpoint worker; rotations stall writers for the whole image)\n");
+    };
+    defer stopRotationWorker();
     // Writers share one gate only with several reactors: there, durable
     // commits flush outside it in batches (group commit).
     if (options.workers > 1 and !options.database_cluster and !options.memory) persistence.enableGroupCommit();
-    if (catalog_credentials) |*credentials| {
+    // A single database checks every configured login role at startup. In a
+    // cluster each database has its own roles: a credential whose role a
+    // database lacks fails there at login, like an unknown user.
+    if (options.database_cluster) {} else if (catalog_credentials) |*credentials| {
         for (credentials.verifiers) |*entry| {
             if (store.database.authenticatedRole(entry.identity()) == null) return error.AuthenticationFailed;
         }
@@ -3866,34 +5584,19 @@ pub fn run(requested: Options) !void {
     };
     try tcp.init();
     defer tcp.deinit();
-    var listeners: [3]tcp.Socket = @splat(tcp.invalid_socket);
-    var protocols: [3]Protocol = @splat(options.protocol);
-    var count: usize = 1;
-    const default_port: u16 = switch (options.protocol) {
-        .postgres => 5432,
-        .mysql => 3306,
-        .mssql => 1433,
-    };
-    listeners[0] = try tcp.listen(.{ 127, 0, 0, 1 }, options.port orelse default_port);
+    var listeners: [listening.max_listeners]tcp.Socket = @splat(tcp.invalid_socket);
+    var protocols: [listening.max_listeners]Protocol = @splat(options.protocol);
+    var count: usize = 0;
     defer for (listeners[0..count]) |listener| tcp.close(listener);
-    if (options.mysql_port) |port| {
-        protocols[count] = .mysql;
-        listeners[count] = try tcp.listen(.{ 127, 0, 0, 1 }, port);
-        count += 1;
-    }
-    if (options.mssql_port) |port| {
-        protocols[count] = .mssql;
-        listeners[count] = try tcp.listen(.{ 127, 0, 0, 1 }, port);
-        count += 1;
-    }
-    interrupt_listener = if (options.protocol == .postgres) listeners[0] else tcp.invalid_socket;
-    defer interrupt_listener = tcp.invalid_socket;
+    try openListeners(options, &listeners, &protocols, &count);
+    var primary_count: usize = 0;
+    while (primary_count < count and protocols[primary_count] == options.protocol) primary_count += 1;
+    interrupt_listeners = if (options.protocol == .postgres) listeners[0..primary_count] else &.{};
+    defer interrupt_listeners = &.{};
     defer for (overflow_cancels) |*pending| pending.close();
-    for (listeners[0..count], protocols[0..count]) |listener, protocol| {
-        var buffer: [128]u8 = undefined;
-        const line = try sig.fmt.bufPrint(&buffer, "RAMSQL {s} 127.0.0.1:{d}\n", .{ @tagName(protocol), try tcp.localPort(listener) });
-        try sig.io.File.stdout().writeStreamingAll(.{}, line);
-    }
+    try announceListeners(options, listeners[0..count], protocols[0..count]);
+    logStartup(options, listeners[0..count], protocols[0..count]);
+    lifecycle.ready();
     defer for (clients) |*client| if (client.socket != tcp.invalid_socket) {
         client.close();
     };
@@ -3902,14 +5605,16 @@ pub fn run(requested: Options) !void {
     // Probe once at startup, then accept only after readiness. Queues that
     // exceed the bounded accept batch stay readable on the next poll. The
     // separate execution hook still accepts CancelRequests during long SQL.
-    var listener_ready: [3]bool = @splat(true);
+    var listener_ready: [listening.max_listeners]bool = @splat(true);
     while (true) {
+        const stopping = shuttingDown(sig.os.clockMonotonicNs());
         // Bound accept work so connection churn cannot monopolize the reactor.
         for (listeners[0..count], protocols[0..count], listener_ready[0..count]) |listener, protocol, ready| {
-            if (ready) try acceptConnections(listener, protocol, options.max_clients, capacity, null);
+            if (ready and !stopping) try acceptConnections(listener, protocol, options.max_clients, capacity, null);
         }
         pollOverflowCancels(sig.os.clockMonotonicNs());
-        var sockets: [capacity + 2 + overflow_cancels.len]tcp.Socket = @splat(tcp.invalid_socket);
+        monitorTick(sig.os.clockMonotonicNs());
+        var sockets: [capacity + listening.max_listeners + overflow_cancels.len]tcp.Socket = @splat(tcp.invalid_socket);
         var readable: [sockets.len]bool = @splat(false);
         var writable: [sockets.len]bool = @splat(false);
         const now = sig.os.clockMonotonicNs();
@@ -3936,13 +5641,17 @@ pub fn run(requested: Options) !void {
         }
         for (clients[0..options.max_clients], 0..) |*client, index| {
             if (client.socket == tcp.invalid_socket) continue;
+            if (stopping) {
+                shutdownClient(client, now);
+                if (client.socket == tcp.invalid_socket) continue;
+            }
             client.pollResultStream(now);
             client.expireSessionTimeout(now);
             if (client.socket == tcp.invalid_socket) continue;
             client.noteLocalActivity(now);
             // The idle timeout does not apply while a statement waits.
             if (client.blocked) client.touched = now;
-            if (now - client.touched >= @as(i64, options.idle_ms) * 1000000) {
+            if (now - client.touched >= @as(i64, options.idle_ms) * 1000000 or client.loginExpired(now)) {
                 client.close();
                 continue;
             }
@@ -3952,8 +5661,20 @@ pub fn run(requested: Options) !void {
             readable[index] = client.wantsRead();
             writable[index] = client.wantsWrite();
         }
+        // Shutting down: done once no connection is left to wait on (a
+        // wait without listeners and sockets is invalid).
+        if (stopping) {
+            const waiting = for (sockets[0..options.max_clients]) |socket| {
+                if (socket != tcp.invalid_socket) break true;
+            } else false;
+            if (!waiting) break;
+        }
         const listener_offset = if (comptime capacity <= standard_capacity) capacity else options.max_clients;
         for (1..count) |index| {
+            if (stopping) continue;
+            // A full PostgreSQL pre-startup queue keeps every PostgreSQL
+            // listener out of the wait (backlog backpressure, RB-22).
+            if (!listenerOpen(protocols[index], now)) continue;
             sockets[listener_offset + index - 1] = listeners[index];
             readable[listener_offset + index - 1] = true;
         }
@@ -3974,16 +5695,16 @@ pub fn run(requested: Options) !void {
             const due = client.connection.nextDeadline() orelse continue;
             timeout = deadlinePollMs(poll_now, due, timeout);
         }
-        const base_count = if (comptime capacity <= standard_capacity) capacity + 2 else listener_offset + count - 1;
+        const base_count = listener_offset + @max(count - 1, if (comptime capacity <= standard_capacity) 2 else 0);
         // Pre-startup sockets join the wait (PERF-07); a full queue keeps
         // the PostgreSQL listener out of it (backlog backpressure, RB-22).
         const poll_count = base_count + overflowWaitSet(sockets[base_count..], readable[base_count..], writable[base_count..]);
-        const primary = if (options.protocol != .postgres or tls_slots.len != 0 or overflowRoom(poll_now)) listeners[0] else tcp.invalid_socket;
-        listener_ready[0] = if (poll_count == base_count)
+        const primary = if (stopping) tcp.invalid_socket else if (options.protocol != .postgres or tls_slots.len != 0 or overflowRoom(poll_now)) listeners[0] else tcp.invalid_socket;
+        listener_ready[0] = if (poll_count == base_count and count <= 3)
             try waitServer(primary, sockets[0..poll_count], readable[0..poll_count], writable[0..poll_count], if (buffered) 0 else timeout)
         else
             try waitAcceptor(primary, sockets[0..poll_count], readable[0..poll_count], writable[0..poll_count], if (buffered) 0 else timeout);
-        for (1..count) |index| listener_ready[index] = readable[listener_offset + index - 1];
+        for (1..count) |index| listener_ready[index] = !stopping and readable[listener_offset + index - 1];
         for (clients[0..options.max_clients], 0..) |*client, index| {
             if (client.socket == tcp.invalid_socket) continue;
             if (writable[index]) {
@@ -4000,7 +5721,7 @@ pub fn run(requested: Options) !void {
 
 /// Offline backup validates/replays the existing source before publishing a copy.
 pub fn bootstrapCheckpoint(options: Options) !void {
-    resetGlobals();
+    try resetGlobals();
     if (options.checkpoint_stem == null or options.checkpoint_id == null or options.checkpoint_every != 0 or
         options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
     const plan = try storagePlan(options);
@@ -4017,8 +5738,23 @@ pub fn bootstrapCheckpoint(options: Options) !void {
     try persistence.bootstrapCheckpoint(options.checkpoint_stem.?, checkpointIdentity(options), recovery_buffer);
 }
 
+/// Online backup of a checkpoint database (persistence.copyCheckpoint): the
+/// server may keep running. Needs only the transaction buffer, never the
+/// table storage, so the host does not hold a second copy of the database.
+pub fn backupCheckpoint(options: Options, target: []const u8) !@import("persistence.sig").BackupPoint {
+    try resetGlobals();
+    const stem = options.checkpoint_stem orelse return error.InvalidServerOptions;
+    if (options.checkpoint_id == null or options.checkpoint_every != 0 or options.memory or options.create_data or
+        options.database_cluster or options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
+    const plan = try storagePlan(options);
+    _ = try initializeMemory(options);
+    try recovery_region.reserve(&memory_ledger, plan.transaction_bytes);
+    defer recovery_region.close() catch @panic("lost backup workspace ownership");
+    return @import("persistence.sig").copyCheckpoint(stem, target, checkpointIdentity(options), recovery_region.memory.bytes[0..plan.transaction_bytes]);
+}
+
 pub fn backup(options: Options, target: []const u8) !void {
-    resetGlobals();
+    try resetGlobals();
     if (options.checkpoint_stem != null) return error.InvalidServerOptions;
     if (options.memory or options.database_cluster or options.tls_certificate_file != null or options.tls_key_file != null) return error.InvalidServerOptions;
     _ = try initializeMemory(options);

@@ -4,11 +4,34 @@ The destination is an allocator-free RAM database with PostgreSQL as the default
 interface, broad SQL dialect support and strong measured performance. Completion
 requires executable evidence, not a version label. No dates are promised here.
 
-The current scale target is **100M rows per table across multiple tables**, with
+## Releases
+
+**0.5.0: shipped.** A full release (not a prerelease), built with Sig 0.6.12.
+Seven of the nine [release gates](compatibility/release-gates.json) passed:
+implemented-subset durability, authentication, transport security,
+capacity and concurrency, backup and restore, operations (including native SB0
+hosted-feature parity: the full server ships as the SB0X Galaxy app) and
+storage power failure. [Downloads](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0).
+
+**0.5.1: next.** The two gates deferred from 0.5.0:
+
+- `postgres_compatibility` (partial): complete the PostgreSQL feature inventory
+  (the 755-record upstream inventory), upstream and application regressions and
+  stock tooling round trips. Until then RamSQL is not a complete PostgreSQL
+  drop-in.
+- `matched_performance` (unproven): qualify published artifacts across the
+  original full dbMeter suite and production-like workloads, including
+  multi-table reads and durable concurrent writes. No general performance win
+  is claimed before then.
+
+## Stages
+
+The scale target is **100M rows per table across multiple tables**, with
 machine-derived memory/core planning, compact storage and complex join/aggregate
 workloads. The [capacity and execution plan](compatibility/MACHINE_CAPACITY_AND_100M_PLAN.md)
-defines ownership, layers, tests and measurable acceptance. This target is not
-achieved by the current inline-row beta.
+defines ownership, layers, tests and measurable acceptance. The 0.5.0
+capacity gate qualified two 100M-row packed tables with COPY, joins, aggregates
+and crash replay in dbMeter.
 
 | Stage | Work and owner | Exit evidence |
 | --- | --- | --- |
@@ -21,30 +44,24 @@ achieved by the current inline-row beta.
 | SQL Server dialect | ZPM: broader T-SQL/types/RPC/prepared/bulk/TDS behavior and cancellation; RAMSQL: deployment policy | Independent SQL Server clients, true type/error metadata, cancellation and transaction differential tests |
 | Additional common dialects | Define explicit targets (SQLite SQL, Oracle SQL, others), semantics and interfaces before implementation; shared grammar/type features stay in ZPM | Each advertised dialect has an exact feature/client/test matrix; no generic 'all SQL supported' badge |
 | Multi-core and efficiency | ZPM: allocator-free partition/index/vector/aggregate/join primitives with ownership rules; RAMSQL: scheduling/admission/backpressure | Equivalent-semantics, durability and concurrency measurements; raw data, tails, memory/import/write costs, failures and reference tuning retained |
-| Native SB0 hosted-feature parity | Sig/platform ABI primitives, then ZPM TCP/files/entropy/barriers, then RAMSQL integration | Actual SB0S system integration, TCP, authenticated sessions, durable recovery and faults on the real target; memory-channel QEMU tests alone are insufficient |
+| Native SB0 hosted-feature parity | Sig/platform ABI primitives, then ZPM TCP/files/entropy/barriers, then RAMSQL integration | Done in 0.5.0: the SB0X Galaxy app runs the full server (TCP, SCRAM, TLS, durable WAL, CHECKPOINT, backup) and passes `tools/test_sb0_server.py` on Galaxy, including hard kill and reboot. CI cannot boot Galaxy, so that evidence is a local run |
 
-## Current verified development
+## Shipped in 0.5.0
 
-The PostgreSQL TLS worker candidate passed stock-client verification on Linux
-x86-64 and ARM64 with two and four workers, including SCRAM-PLUS, encrypted
-cancellation of an active query and reciprocal TLS key updates. Windows TLS
-and all-hosted release integration remain qualification work.
-[Native client evidence](https://github.com/SB0LTD/ramsql/actions/runs/44295501326)
-
-Durable single-database PostgreSQL mode supports live checkpoint publication
-and WAL rotation for the supported base-image state. The release matrix
-requires process-kill recovery before and after manifest selection and WAL
-handoff. Checkpointing holds the write gate during image creation and retains
-retired generations. Full catalog snapshots, online backup, automated
-retirement and power-loss qualification remain open.
-[Checkpoint setup and recovery](OPERATIONS.md#live-checkpoint-generations)
+PostgreSQL TLS 1.3 with channel binding, encrypted cancellation and key
+updates is qualified with stock clients on every hosted OS
+([transport security](compatibility/release-gates.json)). Durable mode has
+full catalog images, online backup, automatic retirement of old generations,
+bounded checkpoint write stalls and power-cut replay on ext4 and xfs
+([checkpoints and backup](OPERATIONS.md#live-checkpoint-generations)).
 
 ## Production graduation gates
 
-Beta testing is not production acceptance. Before a stable production release:
+Before RamSQL can be called a production PostgreSQL drop-in:
 
-1. Close the machine-checked `compatibility/release-gates.json` requirements with
-   linked evidence. Keep `tools/release_gate.py` fail-closed until then.
+1. Close the remaining machine-checked `compatibility/release-gates.json`
+   requirements (`postgres_compatibility`, `matched_performance`) with linked
+   evidence.
 2. Publish an exact SQL/dialect/client/version compatibility matrix, migration
    policy and tested operational envelope. Meet real application requirements.
 3. Remove production-blocking fixed-profile behavior through bounded streaming,

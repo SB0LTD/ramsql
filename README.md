@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SB0LTD/ramsql/releases"><img alt="Release 0.4.9 prerelease" src="https://img.shields.io/badge/release-0.4.9%20prerelease-7b5cff?style=flat-square"></a>
-  <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof: 4.18x IRDB" src="https://img.shields.io/badge/cache--proof-4.18%C3%97%20IRDB-3dffa8?style=flat-square"></a>
+  <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0"><img alt="Release 0.5.0" src="https://img.shields.io/badge/release-0.5.0-7b5cff?style=flat-square"></a>
+  <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof, measured on 0.4.9: 4.18x IRDB" src="https://img.shields.io/badge/cache--proof%20(0.4.9)-4.18%C3%97%20IRDB-3dffa8?style=flat-square"></a>
   <img alt="Heap allocators: 0" src="https://img.shields.io/badge/heap%20allocators-0-38e8ff?style=flat-square">
   <img alt="Written in Sig" src="https://img.shields.io/badge/written%20in-Sig-ff4ecd?style=flat-square">
   <a href="LICENSE"><img alt="License: source-available" src="https://img.shields.io/badge/license-source--available-8b93a7?style=flat-square"></a>
@@ -28,7 +28,8 @@ memory you grant it. Clients connect over the PostgreSQL wire protocol.
 
 Every number below comes from public CI in [dbMeter](https://github.com/benor1470/dbMeter),
 the reviewers' own benchmark harness. Each engine runs on the same GitHub Actions runner,
-every answer is checked, and one wrong answer voids the run.
+every answer is checked, and one wrong answer voids the run. Each table names the
+binary it measured: these runs used the 0.4.9 and 0.4.8 releases.
 
 **Cache-proof BI suite: RamSQL 0.4.9** ([CI run](https://github.com/benor1470/dbMeter/actions/runs/47993573496) ·
 [full results](https://ramsql.com/benchmarks)). Fourteen BI query templates are drawn
@@ -54,8 +55,6 @@ These are the reviewers' original queries with 8 clients. IRDB has its result ca
 | Primary-key lookup, 1M rows | **880,195 q/s** | 169,229 (PostgreSQL) | **5.2×** |
 | Top-N sort, 1M rows | **4,707 q/s** | 38 (IRDB) | **124×** |
 
-**Where we are still behind:** concurrent durable writes. Beside eight readers,
-PostgreSQL completed 3,838 updates/s to RamSQL's 74 in the same 0.4.9 run.
 Benchmarks are finite measurements on recorded hardware and versions; read the
 evidence for the release you evaluate.
 
@@ -70,7 +69,9 @@ evidence for the release you evaluate.
 - **Exact totals, kept current.** Commits maintain exact per-group summaries, so
   eligible aggregates read totals instead of rows, at each statement's snapshot.
 - **Every core, on budget.** Large reads split across idle helper workers under a
-  fixed CPU budget. MVCC snapshots mean readers never block writers.
+  fixed CPU budget. Every statement reads one consistent MVCC snapshot. Reads run
+  in parallel with each other; writes run one at a time, and a long write lets
+  waiting reads through at least every millisecond.
 
 ## Capacity planning: know your footprint before the first row
 
@@ -107,7 +108,10 @@ See [CAPACITY.md](CAPACITY.md) for every limit and option.
 
 ## Quick start
 
-Download your platform's archive from [Releases](https://github.com/SB0LTD/ramsql/releases),
+Download your platform's archive from the
+[0.5.0 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0)
+(`ramsql-0.5.0-x86_64-linux.tar.gz`, `-aarch64-linux.tar.gz`, `-x86_64-macos.tar.gz`,
+`-aarch64-macos.tar.gz`, `-x86_64-windows.zip` or `-aarch64-windows.zip`),
 check it against `SHA256SUMS.txt` and extract it. The server needs no runtime: no
 Python, .NET or libc on Windows and Linux. On Windows use `.\ramsql.exe`.
 
@@ -128,19 +132,27 @@ SELECT * FROM readings ORDER BY value DESC LIMIT 10;
 ```
 
 Production-style startup requires SCRAM credentials and a durable write-ahead log.
-The [user guide](docs/GUIDE.md#authenticated-persistent-beta) covers credentials, TLS,
+Listeners bind 127.0.0.1 unless `--listen-addresses` (a literal IPv4/IPv6 list,
+`localhost` or `*`) opens them to the network; non-loopback listeners refuse
+`--insecure-local` ([network listeners](OPERATIONS.md#network-listeners)).
+The [user guide](docs/GUIDE.md#authenticated-persistent-server) covers credentials, TLS,
 roles, clusters, checkpoints and backups.
 
 ## What works today
 
-RamSQL prereleases are for controlled testing, benchmarking and review.
+RamSQL 0.5.0 is a full release, built with Sig 0.6.12. Its
+[release gates](compatibility/release-gates.json) for durability, authentication,
+transport security, capacity and concurrency, backup and restore, operations and
+storage power failure passed. The PostgreSQL compatibility and matched
+performance gates are scheduled for 0.5.1.
 PostgreSQL is the reference protocol and semantics.
 
 | Interface | Tested with | Scope |
 | --- | --- | --- |
-| PostgreSQL v3 (default) | psycopg 3, libpq, JDBC | SCRAM, TLS 1.3 preview, simple/extended queries, prepared statements, portals, COPY subset, cancellation |
-| MySQL protocol 10 | PyMySQL | Local trust, text queries, experimental |
-| SQL Server TDS 7.2–7.4 | python-tds | Local trust, SQL batches, bounded RPC, experimental |
+| PostgreSQL v3 (default) | psycopg 3, libpq, JDBC | SCRAM, TLS 1.3, simple/extended queries, prepared statements, portals, COPY subset, cancellation |
+| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust or caching_sha2_password over TLS 1.3, text queries, experimental |
+| SQL Server TDS 7.2–7.4 | python-tds | Local trust or encrypted SQL logins (TDS 7 or TDS 8 strict), SQL batches, bounded RPC, experimental |
+| SB0X app on Galaxy | psycopg | The full server (TCP, SCRAM, optional TLS, durable WAL, `CHECKPOINT`, backup) in a smaller memory profile; see [native SB0](docs/GUIDE.md#native-sb0) |
 | Embedded Sig | `Database(Config)` | Caller-owned storage and results |
 
 The SQL subset covers typed CRUD with RETURNING, primary keys, defaults and generated
@@ -153,7 +165,7 @@ and [roadmap](ROADMAP.md).
 
 ## Build from source
 
-Use the [Sig 0.6.7 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.7-zig0.17.0.659265f).
+Use the [Sig 0.6.12 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.12-zig0.17.0.0d06e29).
 ZPM, which holds the shared SQL engine, storage and wire codecs, resolves through its
 pinned archive and SHA-256.
 

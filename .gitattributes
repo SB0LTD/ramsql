@@ -3,6 +3,11 @@ benchmarks/ci-reporting-41024725859/validator/** -text
 toolchains/sig-0.6.5-release-manifest.json -text
 toolchains/sig-0.6.6-release-manifest.json -text
 toolchains/sig-0.6.7-release-manifest.json -text
+toolchains/sig-0.6.9-release-manifest.json -text
+toolchains/sig-0.6.10-release-manifest.json -text
+toolchains/sig-0.6.11-release-manifest.json -text
+toolchains/sig-0.6.12-release-manifest.json -text
 benchmarks/dbmeter-wave8-20261130/ci-*/** -text
 benchmarks/dbmeter-wave8-20261130/qualified-report-index.json -text
 tools/fixtures/postgres18-legacy-attver.* -text
+tests/fixtures/upgrade-0.4.9/* -text

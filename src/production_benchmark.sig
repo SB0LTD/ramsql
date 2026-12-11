@@ -38,7 +38,7 @@ fn execute(request:Request) !void {
     }
     if(result.row_count!=request.rows or result.column_count!=request.columns) return error.WrongShape;
     var h=mix(result.row_count,result.column_count);
-    for(result.rows[0..result.row_count]) |*row| for(row.cells[0..result.column_count]) |*cell| {
+    for(0..result.row_count) |row| for(result.row(row)[0..result.column_count]) |*cell| {
         switch(cell.*) {
             .null_value=>h=mix(h,0),
             .integer=>|value| h=mix(mix(h,1),@bitCast(value)),

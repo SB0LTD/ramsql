@@ -10,6 +10,8 @@
 | Status | beta |
 | Formatting (`sig fmt --check`) | `scram.sig` clean (measured at `2f060c2`, 2026-10-30; REPO-21) |
 
+> **Catalog passwords (RamSQL 0.5.0).** `lookupCatalog` selects a role's SQL-set SCRAM secret (store `roleLoginSecret`) before the configured credentials, for PostgreSQL (`Server.selectLookup`), MySQL and TDS; md5 secrets and expired `VALID UNTIL` fail. See [role passwords set in SQL](../../MYSQL_TDS_AUTHENTICATION.md#role-passwords-set-in-sql).
+
 ## 1. Purpose and scope
 
 `scram.sig` is a bounded SCRAM-SHA-256 server (RFC 5802 and RFC 7677). It:

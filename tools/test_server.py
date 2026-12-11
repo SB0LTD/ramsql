@@ -335,10 +335,12 @@ def test_read_error_reports(server):
         for _ in range(3):
             found(pg)
 
-        # More GROUP BY entries than any build's columns limit (at most 255).
+        # More GROUP BY entries than the columns limit of fixed-slot builds
+        # (at most 255) and the list_keys limit (64) of every build.
         wide = "SELECT count(*) FROM report_rows GROUP BY " + ", ".join(f"id + {n}" for n in range(300))
         refused = errors(pg.query(wide))
-        check(len(refused) == 1 and refused[0]["C"] == "54000" and "columns limit" in refused[0]["M"],
+        check(len(refused) == 1 and refused[0]["C"] == "54000" and
+              ("columns limit" in refused[0]["M"] or "list_keys limit" in refused[0]["M"]),
               f"statement over the columns limit: {refused!r}")
         pg.sock.sendall(lookup(b"7", result_formats=(0,) * 257))
         messages = pg.ready()
@@ -1272,7 +1274,11 @@ def main():
     if args.workers > 1:
         test_read_cache(binary)
         cases += 1
-    if args.integral_version_banks:
+    banked = json.loads(subprocess.run([str(binary), "--capabilities"], check=True, capture_output=True,
+                                       timeout=15).stdout).get("table_banks", False)
+    # Table banks refuse the fixed-slot --table-integral-words layouts these
+    # cases exercise; tools/test_wide_schema.py covers banked storage.
+    if args.integral_version_banks and not banked:
         test_integral_version_banks(binary)
         test_mixed_version_banks(binary)
         cases += 1

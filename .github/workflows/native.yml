@@ -75,6 +75,9 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # The free plan runs 5 macOS jobs at once across the organization:
+      # one per matrix here leaves room for Sig releases and other repos.
+      max-parallel: ${{ startsWith(inputs.os, 'macos') && 1 || 16 }}
       matrix:
         shard: [1, 2, 3, 4]
     defaults:
@@ -107,6 +110,9 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
+      # The free plan runs 5 macOS jobs at once across the organization:
+      # one per matrix here leaves room for Sig releases and other repos.
+      max-parallel: ${{ startsWith(inputs.os, 'macos') && 1 || 16 }}
       matrix:
         profile: [debug, fast, replay, wide]
     defaults:
@@ -166,8 +172,12 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
+      # The free plan runs 5 macOS jobs at once across the organization:
+      # one per matrix here leaves room for Sig releases and other repos.
+      max-parallel: ${{ startsWith(inputs.os, 'macos') && 1 || 16 }}
       matrix:
-        lane: ${{ fromJSON(inputs.full && '["clients","reads","durability"]' || '["clients"]') }}
+        # power: block-device fault qualification, Linux runners only (sudo, device mapper).
+        lane: ${{ fromJSON(inputs.full && (startsWith(inputs.os, 'ubuntu') && '["clients","reads","durability","power"]' || '["clients","reads","durability"]') || '["clients"]') }}
     defaults:
       run:
         shell: pwsh
@@ -221,6 +231,41 @@ jobs:
       - name: Test SCRAM authentication with independent clients
         if: matrix.lane == 'clients'
         run: python tools/test_auth.py
+      - name: Test structured logging, statistics views and --stats-interval
+        if: matrix.lane == 'clients'
+        run: python tools/test_monitoring.py
+      - name: Install Microsoft ODBC Driver 18 for SQL Server (Linux)
+        if: matrix.lane == 'clients' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! odbcinst -q -d 2>/dev/null | grep -qx '\[ODBC Driver 18 for SQL Server\]'; then
+            if ! grep -rqs 'packages.microsoft.com/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d/; then
+              . /etc/os-release
+              curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg
+              echo "deb [signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/${VERSION_ID}/prod ${VERSION_CODENAME} main"                 | sudo tee /etc/apt/sources.list.d/microsoft-prod.list
+            fi
+            sudo apt-get update
+            sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc
+          fi
+          odbcinst -q -d
+      - name: Install Microsoft ODBC Driver 18 for SQL Server (Windows)
+        if: matrix.lane == 'clients' && runner.os == 'Windows'
+        run: |
+          if (-not (Get-OdbcDriver -Name 'ODBC Driver 18 for SQL Server' -Platform '64-bit' -ErrorAction SilentlyContinue)) {
+            choco install sqlserver-odbcdriver -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-OdbcDriver -Name 'ODBC Driver 18*' | Format-Table Name, Platform
+      - name: Test MySQL and TDS password logins over TLS
+        if: matrix.lane == 'clients'
+        # Microsoft's ODBC Driver 18 is mandatory where it is installed above.
+        run: |
+          if ($env:RUNNER_OS -eq 'macOS') { python tools/test_auth_mysql_tds.py }
+          else { python tools/test_auth_mysql_tds.py --require-odbc }
+      - name: Test listen addresses (non-loopback IPv4, IPv6), exclusive binds and the login deadline
+        if: matrix.lane == 'clients'
+        run: python tools/test_listen.py --require-remote
       - name: Test shared-store writes and durable restart
         if: matrix.lane == 'clients' && env.QUICK == 'true'
         run: python tools/test_workers.py --smoke
@@ -264,20 +309,42 @@ jobs:
         with:
           name: result-streaming-${{ inputs.os }}
           path: sig-out/result-streaming.json
-      - name: Test PostgreSQL TLS with stock clients and multiple workers
-        if: matrix.lane == 'reads' && runner.os == 'Linux'
-        shell: bash
+      - name: Install stock PostgreSQL and OpenSSL clients for TLS qualification
+        if: matrix.lane == 'reads'
         run: |
-          if ! command -v psql >/dev/null; then
+          if ($env:RUNNER_OS -eq 'Windows') {
+            if ($env:PGBIN -and (Test-Path (Join-Path $env:PGBIN 'psql.exe'))) {
+              "$env:PGBIN" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            } else {
+              # Windows on Arm runners carry no PostgreSQL: the x64 client runs emulated.
+              $zip = Join-Path $env:RUNNER_TEMP 'pgsql.zip'
+              Invoke-WebRequest 'https://get.enterprisedb.com/postgresql/postgresql-18.1-1-windows-x64-binaries.zip' -OutFile $zip
+              Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'pg') -Force
+              (Join-Path $env:RUNNER_TEMP 'pg/pgsql/bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            }
+          } elseif ($env:RUNNER_OS -eq 'macOS') {
+            brew install libpq openssl@3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "$(brew --prefix libpq)/bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            "$(brew --prefix openssl@3)/bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          } elseif (-not (Get-Command psql -ErrorAction SilentlyContinue)) {
             sudo apt-get update
             sudo apt-get install -y postgresql-client
-          fi
-          for workers in 2 4; do
-            python tools/test_postgres_tls.py --binary sig-out/bin/ramsql --workers "$workers" \
-              --scratch "$RUNNER_TEMP/ramsql-tls-$workers" --report "$RUNNER_TEMP/ramsql-tls-$workers.json"
-          done
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test PostgreSQL TLS (SSLRequest and direct) with stock clients and multiple workers
+        if: matrix.lane == 'reads'
+        run: |
+          psql --version
+          openssl version
+          $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
+          foreach ($workers in 2, 4) {
+            python tools/test_postgres_tls.py --binary $binary --workers $workers --require-direct --require-key-update `
+              --scratch "$env:RUNNER_TEMP/ramsql-tls-$workers" --report "$env:RUNNER_TEMP/ramsql-tls-$workers.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Upload PostgreSQL TLS qualification reports
-        if: ${{ matrix.lane == 'reads' && !cancelled() && runner.os == 'Linux' }}
+        if: ${{ matrix.lane == 'reads' && !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: postgres-tls-${{ inputs.os }}
@@ -291,10 +358,27 @@ jobs:
       - name: Require native worker shared-store and protocol safety
         if: matrix.lane == 'durability'
         run: python tools/test_workers.py
+      - name: Require consistent snapshots under mixed durable reads and writes
+        if: matrix.lane == 'durability'
+        run: |
+          python tools/test_mixed_concurrency.py --seconds 20
+          python tools/test_mixed_concurrency.py --seconds 20 --writers 8 --readers 24 --read-cache-bytes ''
+      - name: Require thousands of tables and 1600-column tables in table and schema memory
+        if: matrix.lane == 'durability'
+        run: python tools/test_wide_schema.py
 
       - name: Test durable commits, process crashes, corruption and offline restore
         if: matrix.lane == 'durability'
         run: python tools/test_persistence.py
+      - name: Stop gracefully on SIGTERM and Ctrl-Break, pid file, health probe and Windows service
+        if: matrix.lane == 'durability'
+        # GitHub's Windows runners are elevated: --service installs, starts
+        # and stops a temporary service with sc.exe.
+        run: |
+          $arguments = @('--report', 'sig-out/lifecycle.json')
+          if ($env:RUNNER_OS -eq 'Windows') { $arguments += '--service' }
+          python tools/test_lifecycle.py @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Kill RAMSQL at checkpoint publication and WAL handoff boundaries
         if: matrix.lane == 'durability'
         run: |
@@ -302,9 +386,45 @@ jobs:
           $arguments = @('--fixture', "sig-out/bin/contract-checkpoint-startup$suffix", '--concurrent')
           python tools/test_checkpoint_runtime.py @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Bound writer stalls while checkpoint generations are written
+        if: matrix.lane == 'durability'
+        run: python tools/test_checkpoint_stall.py --sizes 10000,100000
+      - name: Back up running checkpoint databases, retire superseded generations and kill retirement at every file
+        if: matrix.lane == 'durability'
+        run: |
+          $suffix = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
+          python tools/test_checkpoint_backup.py --fixture "sig-out/bin/contract-checkpoint-startup$suffix"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Open WAL, backup and checkpoint files written by the published 0.4.9 binary
+        if: matrix.lane == 'durability'
+        run: python tools/test_upgrade.py
       - name: Test durable PostgreSQL database routing, isolation and restart
         if: matrix.lane == 'durability'
         run: python tools/test_database_cluster.py
       - name: Require larger runtime storage, durable reopen and restore
         if: matrix.lane == 'durability'
         run: python tools/test_capacity.py
+      - name: Install device-mapper fault targets, strace and xfsprogs
+        if: matrix.lane == 'power'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q strace xfsprogs
+          if ! sudo modprobe dm-log-writes || ! sudo modprobe dm-flakey; then
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe dm-log-writes
+            sudo modprobe dm-flakey
+          fi
+          sudo dmsetup targets
+      - name: Replay power cuts at flush points, fail directory syncs and storage devices under live writers
+        if: matrix.lane == 'power'
+        shell: bash
+        run: |
+          sudo python3 tools/test_power_failure.py --binary sig-out/bin/ramsql --require-log-writes --require-strace --report "$RUNNER_TEMP/power-failure.json"
+      - name: Upload power-failure qualification report
+        if: ${{ matrix.lane == 'power' && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: power-failure-${{ inputs.os }}
+          path: ${{ runner.temp }}/power-failure.json
