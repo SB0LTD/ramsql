@@ -44,10 +44,10 @@ def cancel_during_work(binary):
             pg.close()
 
 
-def lock_release_wakes_other_reactor(binary,rounds=80):
+def lock_release_wakes_other_reactor(binary,rounds=80,extra=()):
     """A statement parked on a row lock resumes when another reactor's COMMIT releases it, not at its reactor's next
     timed pass (that wait used to be up to 10 ms: dbMeter transactions p99 21 ms at 8 clients)."""
-    with Server(binary,max_clients=16,extra_arguments=('--workers','4')) as server:
+    with Server(binary,max_clients=16,extra_arguments=('--workers','4',*extra)) as server:
         # Slots 0 and 1 belong to different reactors (slot % reactors) and nothing migrates them without locality.
         holder,waiter=PG(server.raw()),PG(server.raw())
         try:
@@ -336,6 +336,9 @@ def main():
         return
     cancel_during_work(binary)
     lock_wakeup=lock_release_wakes_other_reactor(binary)
+    if sys.platform.startswith('linux'):
+        # --reactor-idle-priority: the same hand-offs with SCHED_IDLE reactors.
+        lock_wakeup['idle_priority']=lock_release_wakes_other_reactor(binary,extra=('--reactor-idle-priority',))
     parallel_read_and_writer_gate(binary)
     parallel_read_and_writer_gate(binary,extended=True)
     concurrent_prepared_reads(binary)

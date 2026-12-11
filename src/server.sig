@@ -110,6 +110,14 @@ pub const Options = struct {
     storage_stats: bool = false,
     /// Linux placement within an existing one-CPU-per-worker mask.
     reactor_cpu_locality: bool = false,
+    /// Linux: reactor threads run SCHED_IDLE (ZPM worker_affinity
+    /// idlePriorityCurrent). Their CPU then counts as idle when the kernel
+    /// places a woken thread, so a local client a reactor answers is woken
+    /// on that CPU rather than on another idle one (on a 4-vCPU cloud VM a
+    /// 1-client pk round trip goes ~25 -> ~14 us). Any normal-priority work
+    /// on the CPU runs first, and the reactors cannot return to normal
+    /// priority without CAP_SYS_NICE: opt-in, for dedicated hosts.
+    reactor_idle_priority: bool = false,
     /// Linux: back large fully charged regions (the store) with transparent
     /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
     huge_pages: bool = true,
@@ -3563,6 +3571,8 @@ fn validateWorkers(options: Options) !void {
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
     if (options.reactor_cpu_locality and (!locality_available or options.workers < 2))
         return error.ReactorLocalityUnsupported;
+    if (options.reactor_idle_priority and (!locality_available or options.workers < 2))
+        return error.ReactorIdlePriorityUnsupported;
     if (options.table_map_fd) |fd| {
         if (!owned_pages.bpf_mapping_supported or fd <= 2 or options.database_cluster) return error.InvalidServerOptions;
     }
@@ -3635,6 +3645,7 @@ const Reactor = struct {
     index: usize = 0,
     idle_ms: u32 = 30000,
     locality_enabled: bool = false,
+    idle_priority: bool = false,
     locality_sample_at: i64 = 0,
     /// Spin-before-sleep: the configured bound, the adaptive window and
     /// the last socket progress. `received` reports a receive the spin
@@ -3773,6 +3784,7 @@ const Reactor = struct {
         defer current_reactor = null;
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
+        if (comptime locality_available) if (self.idle_priority) try threads.affinity.idlePriorityCurrent();
         const first_slot = if (self.locality_enabled) 0 else self.index;
         const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
@@ -3978,6 +3990,7 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         reactor.* = .{
             .index = index, .reader = .{ .slot = index }, .idle_ms = options.idle_ms,
             .locality_enabled = options.reactor_cpu_locality,
+            .idle_priority = options.reactor_idle_priority,
             .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000,
             .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000,
         };
