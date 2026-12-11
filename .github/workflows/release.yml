@@ -388,7 +388,8 @@ jobs:
     # Hosted artifacts still get tested when an independent native image fails.
     if: always() && needs.metadata.result == 'success' && !cancelled()
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    # Homebrew has no Intel macOS bottles: the TLS clients build from source there (~30 minutes).
+    timeout-minutes: ${{ matrix.slug == 'x86_64-macos' && 70 || 25 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.metadata.outputs.hosted_matrix) }}
@@ -447,6 +448,9 @@ jobs:
               (Join-Path $env:RUNNER_TEMP 'pg/pgsql/bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
             }
           } elseif ($env:RUNNER_OS -eq 'macOS') {
+            # Leave installed dependencies as they are: on Intel macOS every upgrade is a source build.
+            $env:HOMEBREW_NO_INSTALL_UPGRADE = '1'
+            $env:HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK = '1'
             brew install libpq openssl@3
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             "$(brew --prefix libpq)/bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
