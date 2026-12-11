@@ -126,6 +126,11 @@ pub const Options = struct {
     /// Caller-selected budget for shared PostgreSQL read results.
     read_cache_bytes: usize = 0,
     table_map_fd: ?i32 = null,
+    /// Table banks with a shared table map: bytes of the map's row section,
+    /// where typed rows live so the kernel reader can see them (default:
+    /// three times the banks: typed rows outweigh the row directory and
+    /// version headers, and a growing table holds its old and new block).
+    table_map_row_bytes: ?usize = null,
     flow_map_fd: ?i32 = null,
     /// Zero disables PostgreSQL prepared transactions. A positive limit
     /// reserves at least one ordinary transaction slot for other work.
@@ -4154,7 +4159,9 @@ pub fn typedRowStorage(options: Options) !bool {
     // Table banks keep every table typed: a dense row takes the compiled
     // column width per version.
     if (comptime table_banks) {
-        if (options.row_storage == .dense or options.table_integral_words != null or options.table_map_fd != null) return error.InvalidServerOptions;
+        // A shared table map (--experimental-table-map-fd) holds the banks
+        // themselves: typed rows are what the kernel reader understands.
+        if (options.row_storage == .dense or options.table_integral_words != null) return error.InvalidServerOptions;
         return true;
     }
     const available = profile.integral_version_banks and options.table_integral_words == null and options.table_map_fd == null;
@@ -4707,7 +4714,7 @@ pub fn describe(requested: Options) !void {
     try out.writeStreamingAll(.{}, ",\"table_backing_bytes\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{plan.table_bytes}));
     if (owned_pages.bpf_mapping_supported) {
-        const mapped_bytes = try std.math.add(usize, plan.table_bytes, mappedTableHeader(options));
+        const mapped_bytes = try mappedTableBytes(options, &plan);
         try out.writeStreamingAll(.{}, ",\"experimental_table_map_bytes\":");
         try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{mapped_bytes}));
     }
@@ -4790,6 +4797,10 @@ var fact_summary_grant: Surplus = .{};
 const row_arena_capacity = profile.tables * 2 * 4;
 const RowArena = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
 var row_arena_slots: [row_arena_capacity]RowArena = @splat(.{});
+/// Typed rows inside a shared table map's row section (table banks with
+/// --experimental-table-map-fd): the kernel reader sees every row value.
+/// The map's pages are charged once, when it is mapped.
+var mapped_rows: sql.WordArena = .{};
 var row_arenas: Raw.RowArenas = .{ .context = @ptrCast(&row_arena_slots), .acquire = acquireRowArena, .release = releaseRowArena };
 
 /// COPY FROM rows longer than the session's inline line buffers
@@ -4900,6 +4911,10 @@ fn acquireRowArena(_: *anyopaque, words: usize) ?[]u64 {
     const bytes = std.math.mul(usize, words, @sizeOf(u64)) catch return null;
     lockMemory();
     defer unlockMemory();
+    if (mapped_rows.capacity() != 0) return mapped_rows.acquire(words) orelse {
+        row_arena_refusals += 1;
+        return null;
+    };
     const entry = for (&row_arena_slots) |*slot| {
         if (slot.region == null) break slot;
     } else {
@@ -4927,6 +4942,7 @@ fn acquireRowArena(_: *anyopaque, words: usize) ?[]u64 {
 fn releaseRowArena(_: *anyopaque, words: []u64) void {
     lockMemory();
     defer unlockMemory();
+    if (mapped_rows.capacity() != 0) return mapped_rows.release(words);
     for (&row_arena_slots) |*slot| {
         const region = &(slot.region orelse continue);
         if (@intFromPtr(region.bytes.ptr) != @intFromPtr(words.ptr)) continue;
@@ -5200,6 +5216,20 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
     return openStorageWithTables(options, backing, null);
 }
 
+/// Bytes after the header and the banks: the typed-row section (table banks).
+fn mappedRowBytes(options: Options, plan: *const StoragePlan) usize {
+    if (comptime !table_banks) return 0;
+    const page = owned_pages.bpf_page_bytes;
+    const default = std.math.mul(usize, plan.table_bytes, 3) catch std.math.maxInt(usize) - page;
+    return std.mem.alignForward(usize, options.table_map_row_bytes orelse default, page);
+}
+
+/// Header, banks (to a page) and row section of a shared table map.
+fn mappedTableBytes(options: Options, plan: *const StoragePlan) !usize {
+    const banks = std.mem.alignForward(usize, plan.table_bytes, owned_pages.bpf_page_bytes);
+    return std.math.add(usize, try std.math.add(usize, banks, mappedTableHeader(options)), mappedRowBytes(options, plan));
+}
+
 fn mappedTableHeader(options: Options) usize {
     const page = owned_pages.bpf_page_bytes;
     return std.mem.alignForward(usize, page + options.max_clients * @sizeOf(LocalProjection), page);
@@ -5214,12 +5244,18 @@ fn openStorageWithTables(options: Options, backing: *owned_pages.Region, shared_
     if (options.table_map_fd) |fd| {
         const tables = shared_tables orelse return error.InvalidServerOptions;
         const header_bytes = mappedTableHeader(options);
-        const mapped_bytes = try std.math.add(usize, plan.table_bytes, header_bytes);
+        const mapped_bytes = try mappedTableBytes(options, &plan);
         try tables.mapBpf(&memory_ledger, fd, mapped_bytes);
         const header = try tables.memory.view(owned_pages.ReadPublication, 0, 1);
         if (!header[0].claim()) return error.TableMapAlreadyClaimed;
         claimed = &header[0];
         table_bytes = tables.memory.bytes[header_bytes..][0..plan.table_bytes];
+        if (comptime table_banks) {
+            const row_bytes = mappedRowBytes(options, &plan);
+            const rows = tables.memory.bytes[mapped_bytes - row_bytes ..];
+            const words: [*]u64 = @ptrCast(@alignCast(rows.ptr));
+            mapped_rows = sql.WordArena.init(words[0 .. row_bytes / 8]);
+        }
     }
     const scratch_skip = if (table_bytes != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     try backing.reserve(&memory_ledger, plan.bytes - scratch_skip);
@@ -5237,8 +5273,11 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
     const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     if (comptime table_banks) {
         // No table holds storage or a definition until it is created.
-        try database.bindBankMemory(bytes[0..plan.table_bytes], plan.bank_policy, plan.refs);
-        try database.bindSchemaMemory(bytes[plan.schema_start..][0..plan.schema_bytes], plan.schema_budget);
+        // A shared table map holds every bank, so the kernel reader sees a
+        // table wherever the bank pool places or moves it. Moves happen under
+        // lockStore, whose map epoch retires every published plan.
+        try database.bindBankMemory(shared_tables orelse bytes[0..plan.table_bytes], plan.bank_policy, plan.refs);
+        try database.bindSchemaMemory(bytes[plan.schema_start - skip..][0..plan.schema_bytes], plan.schema_budget);
         // --table-rows: the first table created in each listed slot starts
         // at its size (bindBankMemory cleared every slot's plan).
         if (plan.first_rows) |list| for (list, 0..) |rows, slot| {
@@ -5254,7 +5293,7 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
         .bulk_entries = if (plan.write_bulk_count != 0) plan.write_entries else 0, .bulk_count = plan.write_bulk_count });
     try Raw.bindReplayScratch(replay, bytes[plan.replay_start - skip..plan.replay_columns_start - skip], plan.replay_entries);
     if (comptime table_banks) {
-        const pool: [*]Raw.Column = @ptrCast(@alignCast(bytes.ptr + plan.replay_columns_start));
+        const pool: [*]Raw.Column = @ptrCast(@alignCast(bytes.ptr + plan.replay_columns_start - skip));
         replay.bindColumns(pool[0..plan.replay_columns]);
     }
     try database.bindCursorMemory(bytes[plan.cursor_start - skip..plan.cursor_end - skip], plan.cursor_cells);
