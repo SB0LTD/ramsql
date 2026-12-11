@@ -5,9 +5,9 @@
   "status": "passed",
   "boots": 6,
   "assertions": 10,
-  "seconds": 105.361,
-  "image_sha256": "98b8e8bc15f2e1977e781c30e95f43a1c9799d474b1542fc1d38be1af5badc59",
-  "image_bytes": 27973858,
+  "seconds": 153.465,
+  "image_sha256": "7d045694aecd7883125c7cdb4bbebf125514a0b618cec4ebcac49838351b1336",
+  "image_bytes": 27973866,
   "image_memory_bytes": 31989760,
   "segments": [
     {
@@ -16,14 +16,14 @@
       "flags": 5
     },
     {
-      "file_bytes": 815722,
+      "file_bytes": 815730,
       "memory_bytes": 4829184,
       "flags": 3
     }
   ],
   "galaxy_file_ceiling": 33554432,
   "galaxy_window_bytes": 130023424,
-  "stick_sha256": "1ed046a6499d6ed823af7eb447227987aec13086cf80b8f870c3b488cfcd9f23",
+  "stick_sha256": "088ae54e4e9834491224d2a06f9617db4e16740d6df158ceb1e85ef98bbfe818",
   "tests": [
     "scram-tls-tcp",
     "cancel",
@@ -33,19 +33,19 @@
     "online-backup-boots"
   ],
   "provenance": {
-    "ramsql_source": "release/sig-0612 14941fb (src/ and build.sig.zon identical to release/0.5.0 09aa41f)",
+    "ramsql_source": "release/sig-0612 88e4663 + build.sig.zon pinning zpm b2aeefe3 (fix/mac-thread-stack)",
     "image_build": "python tools/build_sb0.py --format sb0x --optimize ReleaseSmall (default app: full server)",
     "native_sig_release": "sig-0.6.12-zig0.17.0.0d06e29",
     "native_sig_revision": "0d06e290ebda938fa405d1ee89d0f11fc102521d",
     "native_compiler": "ci/build-sb0-codegen.sh BOOTSTRAP OUTPUT CACHE, bootstrap = published sig-0.6.12-zig0.17.0.0d06e29-x86_64-linux.tar.xz (sha256 3405de985eaade5cba964393c5103bdf20696fb58346c1c14d77321881d1747e)",
-    "native_compiler_sha256": "86e166cbea9ad6f4d04455f44c6e289ef8bd41b42081a2bb8a921bf26307a68d",
+    "native_compiler_sha256": "a635ce7af6a9539b47a6f90b647fc80f2d0d84f62e75796024fd7a803fa0faab",
     "native_compiler_version": "sig 0.6.12-sb0-native.unknown (zig 0.17.0)",
     "reproducible": "since Sig 0.6.12 (sig#59 const byte runs) the SB0X build is bit-identical across fresh caches and job counts",
     "galaxy_revision": "eb1abd22 (default branch)",
     "galaxy_artifact": "galaxy/scripts/build-server-artifact.sh",
-    "zpm_revision": "f7fdc304e431cd9553dd09c18ea0e67a816a2315",
+    "zpm_revision": "b2aeefe3e3376de7fac9b6e087fec56f8bb09daa",
     "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
-    "host": "local WSL2 x86_64, 32 CPUs, 2026-12-10T23:00:23Z",
+    "host": "local WSL2 x86_64, 32 CPUs, 2026-12-11T02:32:47Z",
     "galaxy_build_info": [
       "galaxy_commit=unknown",
       "galaxy_version=0.1.0-beta",
@@ -54,5 +54,5 @@
       "abi=sb0_abi ABI_VERSION 0 revision 1 (tcp_queue storage_flush entropy wall_clock)"
     ]
   },
-  "note": "Full RAMSQL server (src/main.sig, tools/build_sb0.py default SB0X app) booted as a Galaxy app in QEMU by tools/test_sb0_server.py. Built with the SB0 native compiler from Sig 0.6.12 (0d06e290), which builds this source reproducibly (2 fresh-cache builds here, and 8 across 4 default-job and 4 -j4 builds with the same codegen, all 98b8e8bc). Release CI cannot boot Galaxy; it requires its image to be this one."
+  "note": "Full RAMSQL server (src/main.sig, tools/build_sb0.py default SB0X app) booted as a Galaxy app in QEMU by tools/test_sb0_server.py. Built with the SB0 native compiler from Sig 0.6.12 (0d06e290), which builds this source reproducibly (two fresh-cache builds here are bit-identical). ZPM b2aeefe3 (worker stack rounded up to 64 KiB for macOS) changes the image from 98b8e8bc to this one; the SB0 stack clamp is unchanged. Release CI cannot boot Galaxy; it requires its image to be this one."
 }
