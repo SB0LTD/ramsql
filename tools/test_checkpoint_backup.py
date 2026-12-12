@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 
-from test_persistence import DurableServer
+from test_persistence import DurableServer, wal_bytes
 from test_server import errors, rows
 from test_checkpoint_runtime import CheckpointServer, IDENTITY, selector
 
@@ -145,7 +145,8 @@ def offline_and_refusals(binary, root):
     # A backup never changes the source.
     assert files == {path.name: path.read_bytes() for path in root.iterdir() if path.name.startswith("stopped.")}
     assert target.with_suffix(".g1.image").read_bytes() == stem.with_suffix(".g1.image").read_bytes()
-    assert target.with_suffix(".g1.wal").read_bytes() == stem.with_suffix(".g1.wal").read_bytes()
+    # The backup copies the records; a killed server leaves its zero WAL reserve.
+    assert wal_bytes(target.with_suffix(".g1.wal")) == wal_bytes(stem.with_suffix(".g1.wal"))
     with CheckpointServer(binary, target, storage_options=("--workers", "1")) as server:
         execute(server, "SELECT id FROM t ORDER BY id", [["1"], ["2"]])
     again, _ = backup(binary, stem, target)
