@@ -2315,10 +2315,28 @@ fn groupFlusherEntry(_: ?*anyopaque) void {
             // A failure is recorded in flush_failed: each parked commit
             // then settles as failed (settleCommit).
             group_commit.wait(upto) catch {};
+            publishDurable();
             continue;
         }
         flusher.signal.wait(epoch, 100);
     }
+}
+
+/// The flusher publishes every commit its flush made durable at once, as a
+/// PostgreSQL backend releases its row locks right after its commit record
+/// is flushed: the rows those commits locked are free, and the clients
+/// parked on them are woken, without first waiting for each committer's
+/// reactor to wake for its reply (that hop roughly halved how many commits
+/// shared a flush with hot rows). The reactors still settle and reply
+/// (settleCommit: nothing left to publish then). A failed flush is left to
+/// settleCommit, which poisons the WAL and fails the staged commits.
+fn publishDurable() void {
+    if (persistence.flush_failed.load(.acquire)) return;
+    lockStore();
+    store.publishStagedThrough(persistence.durable.load(.acquire));
+    notification_sequence.store(store.database.notificationSequence(), .release);
+    unlockStore();
+    wakeLockWaiters();
 }
 
 /// Only called with the writer gate held. A failed staging attempt leaves

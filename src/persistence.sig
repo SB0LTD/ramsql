@@ -25,6 +25,10 @@ const std = @import("std");
 const monitor = @import("monitor.sig");
 
 pub const change_kind: u16 = 3;
+/// Zero-filled, stable WAL space kept ahead of the appends (PostgreSQL's
+/// pre-zeroed WAL segments): commits overwrite it, so their fdatasync need
+/// not journal a size change. Grown this many bytes at a time.
+pub const wal_reserve_bytes: u64 = 8 * 1024 * 1024;
 const database_identity_kind: u16 = 8;
 pub const checkpoint_anchor_kind: u16 = 24;
 pub const CheckpointIdentity = manifest.DatabaseIdentity;
@@ -392,9 +396,10 @@ fn copyGeneration(source: CheckpointLayout, target: CheckpointLayout, selection:
     defer image.close();
     var wal = try disk.File.openReadShared(try source.generationPath(&path, selection.generation, .wal));
     defer wal.close();
-    // The WAL only grows; everything before this length was appended
-    // before the copy began and never changes.
-    const wal_length = try wal.length();
+    // Everything before the end of its intact frames was appended before
+    // the copy began and never changes. The file itself is longer: the
+    // writer fills its zero-filled reserve (wal_reserve_bytes) meanwhile.
+    const wal_length = try log.frameEnd(&wal, @as(u32, 1) << checkpoint_anchor_kind | @as(u32, 1) << change_kind);
     const image_length = try image.length();
     if (image_length != snapshot.overhead + selection.image_bytes) return error.TruncatedSnapshot;
 
@@ -629,6 +634,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             }
             const kinds = accepted_kinds | if (identity != null) @as(u32, 1) << database_identity_kind else @as(u32, 0);
             const recovery = try log.recoverFramesWithFinishPolicy(&self.file, recovery_buffer, self, Self.replay, Self.finishRecovery, kinds, .fail_closed);
+            try self.file.reserveAhead(wal_reserve_bytes);
             self.attach(store, recovery_buffer, recovery, true);
             return recovery;
         }
@@ -703,6 +709,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
                 .kind = selection.anchor_kind, .payload_len = selection.anchor_length,
             };
             const recovery = try log.recoverAfterFramePolicy(&self.file, recovery_buffer, anchor, &state, CheckpointReplay.verify, CheckpointReplay.apply, null, @as(u32, 1) << change_kind, .fail_closed);
+            try self.file.reserveAhead(wal_reserve_bytes);
             self.checkpoint_layout = layout;
             self.checkpoint_selection = selection;
             self.attach(store, recovery_buffer, recovery, false);
@@ -893,6 +900,7 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             rotation.wal_published = true;
             rotation.next_wal = try disk.File.openExisting(try layout.generationPath(&names[0], rotation.generation, .wal));
             rotation.wal_open = true;
+            try rotation.next_wal.reserveAhead(wal_reserve_bytes);
             rotation.selection = selection;
             if (observer) |watch| watch(.staged);
         }
