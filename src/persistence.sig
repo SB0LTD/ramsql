@@ -1187,6 +1187,10 @@ pub fn Persistence(comptime Raw: type, comptime Store: type) type {
             if (store.commit_ctx != @as(?*anyopaque, @ptrCast(self))) return;
             store.stage_fn = &Self.stageCommit;
             store.flush_fn = &Self.flushStaged;
+            // The server holds every reply that could show an undurable
+            // commit (readsUndurable), so staged commits release their row
+            // locks at once instead of after their flush.
+            store.early_publication = true;
         }
 
         /// Under the writer gate: append one change record without the
