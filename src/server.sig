@@ -110,6 +110,14 @@ pub const Options = struct {
     storage_stats: bool = false,
     /// Linux placement within an existing one-CPU-per-worker mask.
     reactor_cpu_locality: bool = false,
+    /// Linux: reactor threads run SCHED_IDLE (ZPM worker_affinity
+    /// idlePriorityCurrent). Their CPU then counts as idle when the kernel
+    /// places a woken thread, so a local client a reactor answers is woken
+    /// on that CPU rather than on another idle one (on a 4-vCPU cloud VM a
+    /// 1-client pk round trip goes ~25 -> ~14 us). Any normal-priority work
+    /// on the CPU runs first, and the reactors cannot return to normal
+    /// priority without CAP_SYS_NICE: opt-in, for dedicated hosts.
+    reactor_idle_priority: bool = false,
     /// Linux: back large fully charged regions (the store) with transparent
     /// huge pages (ZPM page_region, MADV_HUGEPAGE). False keeps 4 KiB pages.
     huge_pages: bool = true,
@@ -118,6 +126,11 @@ pub const Options = struct {
     /// Caller-selected budget for shared PostgreSQL read results.
     read_cache_bytes: usize = 0,
     table_map_fd: ?i32 = null,
+    /// Table banks with a shared table map: bytes of the map's row section,
+    /// where typed rows live so the kernel reader can see them (default:
+    /// three times the banks: typed rows outweigh the row directory and
+    /// version headers, and a growing table holds its old and new block).
+    table_map_row_bytes: ?usize = null,
     flow_map_fd: ?i32 = null,
     /// Zero disables PostgreSQL prepared transactions. A positive limit
     /// reserves at least one ordinary transaction slot for other work.
@@ -851,6 +864,29 @@ const Reader=struct {
     values_high:usize=0,
     values_at:i64=0,
     surplus:Surplus=.{},
+    /// Query workspace (cells and refs) at the start of `scratch`. Where the
+    /// platform can measure resident pages (page_region.resident_tracking),
+    /// a reader is charged only reader_work_charge of it at admission, like
+    /// a client's result region (PERF-06): its pages past that are touched
+    /// only by statements that need them, are charged as `work_surplus`
+    /// while resident and return once the reader is idle (PERF-16). The
+    /// full charge of every reader's workspace (1.3 GB with --work-rows
+    /// 262144 at 16M rows) left no room for parallel readers beside a
+    /// large table, so every read queued on one lane.
+    work_bytes:usize=0,
+    work_charge:usize=0,
+    work_surplus:Surplus=.{},
+    /// Workspace bytes resident at the last measurement (an upper bound
+    /// since), and the fault counters and lane grants then: a page becomes
+    /// resident only through a minor fault, so a read that faulted no more
+    /// than the slack allows needs no measurement.
+    work_resident:usize=0,
+    work_faults:u64=0,
+    work_process_faults:u64=0,
+    work_lane_grants:u64=0,
+    work_at:i64=0,
+    /// mincore vector of the measurements, one byte per page of a 16 MiB chunk.
+    resident_vector:[4096]u8=undefined,
     fn provision(self:*Reader) !void {
         if(self.context!=null) return;
         lockMemory();defer unlockMemory();
@@ -861,7 +897,8 @@ const Reader=struct {
         // The value scratch is charged like a client's result values: only
         // a statement that builds large values touches it, the machine
         // sampler sees those pages, and releaseValues returns them.
-        try self.scratch.reserveCharged(&memory_ledger,try readerScratchBytes(workspace,selected_reader_value_bytes),workspace);
+        const work_charge=if (comptime pages.resident_tracking) @min(workspace,reader_work_charge) else workspace;
+        try self.scratch.reserveCharged(&memory_ledger,try readerScratchBytes(workspace,selected_reader_value_bytes),work_charge);
         errdefer self.scratch.close() catch @panic("lost failed reader scratch");
         const contexts=try self.metadata.memory.view(Raw.ReadContext,0,1);
         // Freshly mapped, so all zero: only the non-zero defaults are written.
@@ -876,7 +913,52 @@ const Reader=struct {
         contexts[0].workspace.query.lanes = if (lanes.count == 0) null else
             .{ .ptr = &lanes, .helpers = lanes.count, .run = &@TypeOf(lanes).runOpaque };
         self.value_offset=if (selected_reader_value_bytes != 0) workspace else 0;
+        self.work_bytes=workspace;self.work_charge=work_charge;self.work_resident=0;
+        self.markWork();
         self.context=&contexts[0];
+    }
+    /// Fault counters and lane grants of a measured (or empty) workspace.
+    fn markWork(self:*Reader) void {
+        if (comptime !pages.resident_tracking) return;
+        self.work_faults=pages.minorFaults(.thread) orelse 0;
+        self.work_process_faults=pages.minorFaults(.process) orelse 0;
+        self.work_lane_grants=lanes.granted.load(.monotonic);
+    }
+    /// After each read: charge the workspace pages resident past the
+    /// admission charge as a surplus, or return them at once when the
+    /// ledger is full, so the ledger never undercounts.
+    fn settleWork(self:*Reader) void {
+        if (comptime !pages.resident_tracking) return;
+        if (self.work_charge>=self.work_bytes) return;
+        // Helper lanes fault on their own threads: when any statement ran
+        // helpers since the last measurement, count the whole process's
+        // faults (an overcount only measures sooner).
+        const helpers=lanes.granted.load(.monotonic)!=self.work_lane_grants;
+        const now_faults=(if (helpers) pages.minorFaults(.process) else pages.minorFaults(.thread)) orelse ~@as(u64,0);
+        const base=if (helpers) self.work_process_faults else self.work_faults;
+        const faults=now_faults-|base;
+        const covered=self.work_charge+self.work_surplus.bytes;
+        const room=covered-|self.work_resident;
+        if (faults<=room/pages.huge_page_bytes) {
+            if (self.work_surplus.bytes!=0) self.work_at=activityClock();
+            return;
+        }
+        self.work_resident=pages.residentBytes(&self.scratch.memory,0,self.work_bytes,&self.resident_vector) orelse self.work_bytes;
+        self.markWork();
+        if (self.work_resident<=self.work_charge) return;
+        self.work_at=activityClock();
+        if (!self.work_surplus.cover(self.work_resident-self.work_charge)) self.discardWork();
+    }
+    /// Return the workspace pages past the admission charge (its scratch
+    /// is per statement: nothing in it outlives the read).
+    fn discardWork(self:*Reader) void {
+        if (comptime !pages.resident_tracking) return;
+        const keep=std.mem.alignForward(usize,self.work_charge,pages.pageSize());
+        if (keep<self.work_bytes) self.scratch.memory.discard(keep,self.work_bytes-keep) catch {};
+        noteReleased(self.work_resident-|self.work_charge);
+        self.work_resident=pages.residentBytes(&self.scratch.memory,0,self.work_bytes,&self.resident_vector) orelse self.work_charge;
+        self.markWork();
+        self.work_surplus.drop();
     }
     /// After a read that built more than the response charge of large
     /// values, return those scratch pages (PERF-16).
@@ -894,6 +976,7 @@ const Reader=struct {
     }
     /// Called every reactor pass: return the value pages once idle.
     fn releaseIdleValues(self:*Reader,now:i64) void {
+        if(self.work_surplus.bytes!=0 and now-self.work_at>=idle_release_ns) self.discardWork();
         if(self.values_high==0 or now-self.values_at<idle_release_ns) return;
         const bytes=self.scratch.memory.bytes;
         if(self.value_offset!=0 and bytes.len>self.value_offset) {
@@ -905,6 +988,8 @@ const Reader=struct {
     }
     fn close(self:*Reader) void {
         self.surplus.drop();
+        self.work_surplus.drop();
+        self.work_bytes=0;self.work_charge=0;self.work_resident=0;
         self.values_high=0;
         lockMemory();defer unlockMemory();
         self.context=null;
@@ -980,6 +1065,17 @@ const Client = struct {
     admitted_at: i64 = 0,
     /// A statement of this client is parked on a lock.
     blocked: bool = false,
+    /// The reactor counting this client among its lock waiters (setBlocked).
+    waiter_reactor: ?*Reactor = null,
+    /// Group commit with a flusher thread: this client's COMMIT is staged
+    /// (appended, invisible, locks held) and waits for the WAL to be
+    /// durable through this sequence. Its reply is kept unsent in
+    /// `pending_reply` and no further frame of this client runs; the
+    /// reactor serves its other clients meanwhile (resumeCommit).
+    commit_wait: u64 = 0,
+    pending_reply: Reply = undefined,
+    /// The reactor whose `parked` count this parked commit holds.
+    commit_reactor: ?*Reactor = null,
     cancel_secret: u32 = 0,
     /// notification_sequence when this idle client last drained NOTIFY.
     notify_seen: u64 = 0,
@@ -1005,6 +1101,7 @@ const Client = struct {
     /// store lock and drain its own queue (the codec writes nothing inside a
     /// transaction block, where delivery waits for ReadyForQuery).
     fn deliverNotifications(self: *Client) void {
+        if (self.commit_wait != 0) return;
         if (self.protocol != .postgres or self.blocked or self.closing or self.output_len != 0 or self.input_len != 0) return;
         if (cluster_options.database_cluster and self.database_binding == null) return;
         if (!cluster_options.database_cluster and notification_sequence.load(.acquire) == self.notify_seen) return;
@@ -1017,7 +1114,27 @@ const Client = struct {
         self.output_len += written;
     }
 
+    /// Parks or resumes this client on a lock. A parked client is counted
+    /// by its reactor (`Reactor.waiting`) from before its reactor next
+    /// checks the lock, so a release that follows that check always sees
+    /// the count and wakes the reactor (wakeLockWaiters).
+    fn setBlocked(self: *Client, value: bool) void {
+        if (self.blocked == value) return;
+        self.blocked = value;
+        if (value) {
+            const here = current_reactor orelse return;
+            self.waiter_reactor = here;
+            _ = here.waiting.fetchAdd(1, .seq_cst);
+            _ = lock_waiters.fetchAdd(1, .seq_cst);
+        } else if (self.waiter_reactor) |reactor| {
+            self.waiter_reactor = null;
+            _ = reactor.waiting.fetchSub(1, .seq_cst);
+            _ = lock_waiters.fetchSub(1, .seq_cst);
+        }
+    }
+
     fn close(self: *Client) void {
+        self.settleParkedCommit();
         if (mapped_local_plans.len != 0) self.localPlan().clear();
         // A connection closed during COPY FROM returns its row buffers.
         if (self.protocol == .postgres) self.session.postgres.releaseCopyLines();
@@ -1047,7 +1164,9 @@ const Client = struct {
         unlockMemory();
         self.output = &.{};
         self.socket = tcp.invalid_socket;
-        self.blocked = false;
+        self.setBlocked(false);
+        // Disconnecting rolled back this session's locks.
+        if (active) wakeLockWaiters();
         self.idle_transaction_deadline = null;
         self.idle_transaction_after_flush_ms = 0;
         // The owner publishes a closed slot as free after callers of close
@@ -1090,6 +1209,7 @@ const Client = struct {
     }
 
     fn expireSessionTimeout(self: *Client, now: i64) void {
+        if (self.commit_wait != 0) return;
         const deadline = self.sessionDeadline() orelse return;
         if (now < deadline) return;
         const transaction_expired = self.connection.transactionDeadline() == deadline;
@@ -1148,11 +1268,12 @@ const Client = struct {
         self.idle_transaction_deadline = null;
         self.idle_transaction_after_flush_ms = 0;
         self.closing = true;
-        self.blocked = false;
+        self.setBlocked(false);
         self.touched = monotonicClock();
         lockStore();
         self.connection.terminateTimedOut();
         unlockStore();
+        wakeLockWaiters();
         self.output_len = @max(@min(keep, self.output_len), self.output_sent);
         if (self.output_sent != 0) {
             const unsent = self.output[self.output_sent..self.output_len];
@@ -1171,6 +1292,7 @@ const Client = struct {
     }
 
     fn dispatch(self: *Client) !void {
+        if (self.commit_wait != 0) return;
         if (self.blocked or self.output_sent != 0 or self.closing or (self.input_len == 0 and !self.connection.copyBlocked() and !self.queuedSimpleQuery())) return;
         if (self.upgrade != null) return;
         if (self.protocol == .mssql and self.transport == null and tls_slots.len != 0 and
@@ -1255,17 +1377,74 @@ const Client = struct {
             maybeCheckpoint();
             unlockStore();
             locked = false;
+            const target = self.connection.stagedSequence();
+            // Park this commit, not the reactor, when the request is
+            // complete (nothing of it runs after the commit): the flusher
+            // makes it durable with every commit staged meanwhile and wakes
+            // this reactor, which serves its other clients until then.
+            // A reactor serving this connection alone loses nothing by
+            // waiting in place, and saves the two thread handoffs.
+            if (current_reactor) |here| if (group_flusher.started and here.waker.opened() and here.set_len > 1 and reply.consumed != 0 and
+                !self.queuedSimpleQuery() and !(self.protocol == .postgres and self.session.postgres.continuingResponse()) and
+                persistence.durable.load(.seq_cst) < target and !persistence.flush_failed.load(.acquire))
+            {
+                self.commit_wait = target;
+                self.pending_reply = reply;
+                self.commit_reactor = here;
+                _ = here.parked.fetchAdd(1, .seq_cst);
+                group_flusher.signal.notify();
+                return;
+            };
             try self.settleCommit();
         }
+        try self.finishReply(reply);
+    }
+
+    /// A parked commit whose record is durable (or whose flush failed):
+    /// publish it under the gate and release its kept reply. False while
+    /// the flush is still pending.
+    fn resumeCommit(self: *Client) !bool {
+        if (self.commit_wait == 0) return true;
+        if (persistence.durable.load(.seq_cst) < self.commit_wait and !persistence.flush_failed.load(.acquire)) return false;
+        self.unpark();
+        releaseLane();
+        try self.settleCommit();
+        try self.finishReply(self.pending_reply);
+        return true;
+    }
+
+    /// Settle a parked commit before its connection goes away: the staged
+    /// transaction must still publish (or fail) with its record.
+    fn settleParkedCommit(self: *Client) void {
+        if (self.commit_wait == 0) return;
+        self.unpark();
+        releaseLane();
+        self.settleCommit() catch {};
+    }
+
+    fn unpark(self: *Client) void {
+        self.commit_wait = 0;
+        if (self.commit_reactor) |reactor| _ = reactor.parked.fetchSub(1, .seq_cst);
+        self.commit_reactor = null;
+    }
+
+    /// The protocol bookkeeping of one handled request, once its reply may
+    /// be sent (after a staged commit is durable and published).
+    fn finishReply(self: *Client, reply: Reply) !void {
+        const output = self.output[self.output_len..];
         if (reply.consumed > self.input_len or reply.written > output.len) return error.InvalidReply;
         self.noteProtocolProgress(reply);
         if (reply.blocked) {
             // Only a parked COPY row consumes input (through that row).
             if (reply.written != 0 or !self.connection.blocked() or (reply.consumed != 0 and !self.connection.copyBlocked())) return error.InvalidReply;
             self.consume(reply.consumed);
-            self.blocked = true;
+            self.setBlocked(true);
             return;
         }
+        // This request may have released row locks (commit, rollback,
+        // savepoint release): reactors with lock waiters recheck them now
+        // instead of at their next timed pass.
+        wakeLockWaiters();
         if (reply.cancel) |key| cancelBackend(key);
         if (reply.consumed != 0) {
             self.consume(reply.consumed);
@@ -1484,7 +1663,7 @@ const Client = struct {
         if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = self.connection.primaryKeyPlans();
         // Protocol Describe may lend stack-local interpolation text. No plan
         // or source reference survives the complete codec call or worker reuse.
-        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();
+        defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();reader.settleWork();
             if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = null;}
         self.cancel_request.store(0,.release);
         self.connection.execution.reset(store.max_query_work);
@@ -1680,6 +1859,10 @@ const Client = struct {
     }
 
     fn flush(self: *Client) !void {
+        // A parked commit's reply was encoded after the output queued
+        // before it (earlier results of the same request): all of it stays
+        // in place, unsent, until the commit is durable (resumeCommit).
+        if (self.commit_wait != 0) return;
         if (self.transport) |transport| {
             const result = try transport.flush(self.socket, self.output[self.output_sent..self.output_len], self.closing);
             if (result.sent) self.touched = monotonicClock();
@@ -1751,7 +1934,7 @@ const Client = struct {
     /// entry (read interest only) is what a full pass would build.
     fn settled(self: *const Client) bool {
         if (self.protocol == .postgres and self.session.postgres.continuingResponse()) return false;
-        return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and
+        return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and self.commit_wait == 0 and
             self.output_len == 0 and !self.blocked and !self.closing and (if (self.transport) |transport| transport.quiescent() else true);
     }
 
@@ -1762,6 +1945,7 @@ const Client = struct {
     }
 
     fn wantsWrite(self: *const Client) bool {
+        if (self.commit_wait != 0) return false;
         if (self.output_len != 0) return true;
         if (self.transport) |transport| return self.closing or transport.needsWrite();
         return false;
@@ -1799,7 +1983,7 @@ const Client = struct {
     /// The bounded protocol turn after a receive into a buffer that was
     /// `empty` before it (receiveReady, or a reactor spin probe).
     fn dispatchReceived(self: *Client, empty: bool) !void {
-        if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or
+        if (!empty or self.input_len == 0 or self.transport != null or self.output_len != 0 or self.commit_wait != 0 or
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
         const owner = self.reader;
@@ -1822,6 +2006,21 @@ const Client = struct {
             if (!transport.established()) {
                 self.flush() catch self.close();
                 return self.socket != tcp.invalid_socket and transport.more and !transport.needsWrite();
+            }
+        }
+        if (self.commit_wait != 0) {
+            const owner = self.reader;
+            if (owner) |reader| execution_activity.enter(reader.slot);
+            const resumed = self.resumeCommit();
+            if (owner) |reader| execution_activity.leave(reader.slot);
+            if (resumed) |done| {
+                // Still flushing: the flusher wakes this reactor's wait.
+                if (!done) return false;
+            } else |err| {
+                releaseLane();
+                dispatchFailed(self, err);
+                self.close();
+                return false;
             }
         }
         if (!self.closing and self.terminateRequested()) self.applyTerminate(self.output_len);
@@ -2041,11 +2240,86 @@ const GroupCommit = struct {
             self.flushing = false;
             self.mutex.unlock();
             self.signal.notify();
+            wakeParkedCommits();
             _ = try flushed;
         }
     }
 };
 var group_commit: GroupCommit = .{};
+
+/// After a flush (or a failed one): wake every reactor holding a parked
+/// commit, so it publishes and replies without waiting out its poll.
+fn wakeParkedCommits() void {
+    for (reactors[0..reactor_count]) |*reactor| {
+        if (reactor.parked.load(.seq_cst) != 0) reactor.waker.notify();
+    }
+}
+
+/// Clients parked on a lock, over every reactor (setBlocked).
+var lock_waiters: std.atomic.Value(u32) = .init(0);
+
+/// After anything that may release row locks: wakes each reactor with a
+/// client parked on a lock, so it rechecks the lock now rather than at the
+/// end of its poll (a lock released by another reactor's commit used to
+/// wait out up to 10 ms). One load when nobody waits.
+fn wakeLockWaiters() void {
+    if (lock_waiters.load(.seq_cst) == 0) return;
+    for (reactors[0..reactor_count]) |*reactor| {
+        if (reactor.waiting.load(.seq_cst) != 0) reactor.waker.notify();
+    }
+}
+
+/// Group commit's flusher (with several reactors): flushes whatever is
+/// appended and not yet durable, one fsync for every commit staged before
+/// it starts, so reactors park commits instead of waiting in the flush.
+const GroupFlusher = struct {
+    thread: threads.Thread = .{},
+    signal: threads.Signal = .{},
+    started: bool = false,
+    stop: std.atomic.Value(bool) = .init(false),
+    stack: ?resource_budget.Token = null,
+};
+var group_flusher: GroupFlusher = .{};
+
+fn startGroupFlusher() !void {
+    if (!threads.available) return error.UnsupportedPlatform;
+    const flusher = &group_flusher;
+    flusher.stack = try memory_ledger.acquire(worker_budget_each);
+    errdefer {
+        memory_ledger.release(flusher.stack.?) catch @panic("lost group flusher grant");
+        flusher.stack = null;
+    }
+    flusher.stop.store(false, .release);
+    try flusher.thread.start(&groupFlusherEntry, null);
+    flusher.started = true;
+}
+
+/// After every reactor is gone (no client can park a commit any more).
+fn stopGroupFlusher() void {
+    const flusher = &group_flusher;
+    if (!flusher.started) return;
+    flusher.stop.store(true, .release);
+    flusher.signal.notify();
+    flusher.thread.join() catch @panic("cannot release the group flusher");
+    flusher.started = false;
+    if (flusher.stack) |token| memory_ledger.release(token) catch @panic("lost group flusher grant");
+    flusher.stack = null;
+}
+
+fn groupFlusherEntry(_: ?*anyopaque) void {
+    const flusher = &group_flusher;
+    while (!flusher.stop.load(.acquire)) {
+        const epoch = flusher.signal.epoch.load(.acquire);
+        const upto = persistence.appended.load(.acquire);
+        if (upto > persistence.durable.load(.acquire) and !persistence.flush_failed.load(.acquire)) {
+            // A failure is recorded in flush_failed: each parked commit
+            // then settles as failed (settleCommit).
+            group_commit.wait(upto) catch {};
+            continue;
+        }
+        flusher.signal.wait(epoch, 100);
+    }
+}
 
 /// Only called with the writer gate held. A failed staging attempt leaves
 /// the old WAL authoritative. An uncertain manifest switch closes writes.
@@ -2617,6 +2891,10 @@ fn noteReleased(bytes: usize) void {
     if (page != 0) reactor_stats.pages_released += (bytes + page - 1) / page;
 }
 const client_output_charge: usize = 1024 * 1024;
+/// Admission charge of a reader's query workspace where resident pages can
+/// be measured (Reader.work_charge): the pages a typical read touches.
+const reader_work_charge: usize = 64 * 1024 * 1024;
+
 
 fn clientResultCharge(rows: usize) !usize {
     return @min(try Raw.Result.rowBytes(rows), try Raw.Result.rowBytes(@min(rows, client_result_charge_rows)));
@@ -2660,6 +2938,8 @@ const read_ended: i64 = std.math.minInt(i64);
 /// The client whose statement this thread runs on the serialized lane of
 /// the single-reactor server (pollInterrupts asks its socket).
 threadlocal var running_client: ?*Client = null;
+/// The reactor running on this thread (null elsewhere).
+threadlocal var current_reactor: ?*Reactor = null;
 
 fn responseBytes(rows: usize) !usize {
     const required = @max(try PG.responseCapacityFor(rows), @max(try MySQL.responseCapacityFor(rows), try TDS.responseCapacityFor(rows)));
@@ -3091,6 +3371,7 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.idle_transaction_after_flush_ms = 0;
     client.output = &.{};
     client.blocked = false;
+    client.waiter_reactor = null;
     client.connection.initInPlace(store, next_id);
     client.connection.postgres_version = selected_postgres_compat;
     if (comptime @hasDecl(DB, "PrimaryKeyPlanStorage") and DB.PrimaryKeyPlanStorage != void) client.connection.bindPrimaryKeyPlans(&client.pk_plans);
@@ -3295,6 +3576,8 @@ fn validateWorkers(options: Options) !void {
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
     if (options.reactor_cpu_locality and (!locality_available or options.workers < 2))
         return error.ReactorLocalityUnsupported;
+    if (options.reactor_idle_priority and (!locality_available or options.workers < 2))
+        return error.ReactorIdlePriorityUnsupported;
     if (options.table_map_fd) |fd| {
         if (!owned_pages.bpf_mapping_supported or fd <= 2 or options.database_cluster) return error.InvalidServerOptions;
     }
@@ -3367,6 +3650,7 @@ const Reactor = struct {
     index: usize = 0,
     idle_ms: u32 = 30000,
     locality_enabled: bool = false,
+    idle_priority: bool = false,
     locality_sample_at: i64 = 0,
     /// Spin-before-sleep: the configured bound, the adaptive window and
     /// the last socket progress. `received` reports a receive the spin
@@ -3390,6 +3674,14 @@ const Reactor = struct {
     settled: bool = false,
     inline_listener: tcp.Socket = tcp.invalid_socket,
     inline_clients: usize = 0,
+    /// Group commit: commits of this reactor's clients waiting for their
+    /// flush, and the wakeup the flusher sends when one lands (the wait
+    /// polls it beside the sockets while `parked` is nonzero).
+    waker: tcp.Waker = .{},
+    parked: std.atomic.Value(u32) = .init(0),
+    /// Clients of this reactor parked on a lock (setBlocked): the wait
+    /// polls the waker too, and lock releases notify it.
+    waiting: std.atomic.Value(u32) = .init(0),
 
     const min_spin_window_ns: i64 = 8000;
     /// Upper bound between full passes (timers, cancels, notifications,
@@ -3417,6 +3709,13 @@ const Reactor = struct {
             const listener = if (overflowRoom(start) and !lifecycle.requested()) self.inline_listener else tcp.invalid_socket;
             if (try waitServer(listener, sockets, readable, writable, timeout_ms))
                 self.set_built = start - full_pass_interval_ns;
+            return;
+        }
+        if (self.parked.load(.seq_cst) != 0 or (self.waiting.load(.seq_cst) != 0 and self.waker.opened())) {
+            // A commit waits for its flush, or a client for a lock: sleep on
+            // the sockets and the waker together (no spinning), however long
+            // the flush or the lock holder takes.
+            if (try waitServer(self.waker.receiver, sockets, readable, writable, timeout_ms)) self.waker.drain();
             return;
         }
         if (timeout_ms != 0 and self.spin_window_ns != 0 and start - self.last_io < self.spin_window_ns) {
@@ -3486,8 +3785,11 @@ const Reactor = struct {
     }
 
     fn run(self: *Reactor, comptime local_admission: bool) !void {
+        current_reactor = self;
+        defer current_reactor = null;
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
+        if (comptime locality_available) if (self.idle_priority) try threads.affinity.idlePriorityCurrent();
         const first_slot = if (self.locality_enabled) 0 else self.index;
         const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
@@ -3537,7 +3839,12 @@ const Reactor = struct {
                 // Runnable connections handle interrupts during dispatch. Only a
                 // blocked connection or an already published cancel needs a pass
                 // under the shared store lock before processing socket traffic.
-                if (check_waiters and store_mutex.tryLock()) {
+                // A busy store lock skips the waiter check for this pass; a
+                // lock waiter then rechecks after a 1 ms wait, not the full
+                // poll (its wakeup may already have been consumed).
+                const checked = check_waiters and store_mutex.tryLock();
+                if (check_waiters and !checked) poll_timeout_ms = 1;
+                if (checked) {
                     if (mapped_table_epoch) |epoch_state| epoch_state.beginWrite();
                     store.now_ns = now;
                     slot = first_slot;
@@ -3559,7 +3866,7 @@ const Reactor = struct {
                 }
                 for (woken[0..woken_count]) |index| {
                     const client = &clients[index];
-                    client.blocked = false;
+                    client.setBlocked(false);
                     if (client.serve()) buffered = true;
                 }
                 const observe_locality = self.locality_enabled and now >= self.locality_sample_at;
@@ -3585,7 +3892,7 @@ const Reactor = struct {
                     }
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
-                    if (comptime locality_available) if (observe_locality and placement.migrate(self, client, now)) continue;
+                    if (comptime locality_available) if (observe_locality and client.commit_wait == 0 and !client.blocked and placement.migrate(self, client, now)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
@@ -3682,14 +3989,21 @@ fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []con
         reactor_stop.store(true, .release);
         for (reactors[0..started]) |*reactor| reactor.signal.notify();
         for (reactors[0..started]) |*reactor| reactor.thread.join() catch @panic("cannot release live reactor ownership");
+        for (reactors[0..reactor_count]) |*reactor| reactor.waker.close();
     }
     for (reactors[0..reactor_count], 0..) |*reactor, index| {
         reactor.* = .{
             .index = index, .reader = .{ .slot = index }, .idle_ms = options.idle_ms,
             .locality_enabled = options.reactor_cpu_locality,
+            .idle_priority = options.reactor_idle_priority,
             .spin_limit_ns = @as(i64, options.reactor_spin_us) * 1000,
             .spin_window_ns = @as(i64, options.reactor_spin_us) * 1000,
         };
+        // The waker carries flushed commits (with the flusher) and released
+        // locks. Without one this reactor's commits wait for their flush in
+        // place (settleCommit) and its lock waiters recheck on their poll.
+        reactor.waker.open() catch |err|
+            dataNotice(@errorName(err), " (no reactor waker; commits wait for their flush, lock waiters poll)\n");
     }
     for (reactors[0..reactor_count]) |*reactor| {
         try reactor.thread.start(&Reactor.entry, reactor);
@@ -3845,7 +4159,9 @@ pub fn typedRowStorage(options: Options) !bool {
     // Table banks keep every table typed: a dense row takes the compiled
     // column width per version.
     if (comptime table_banks) {
-        if (options.row_storage == .dense or options.table_integral_words != null or options.table_map_fd != null) return error.InvalidServerOptions;
+        // A shared table map (--experimental-table-map-fd) holds the banks
+        // themselves: typed rows are what the kernel reader understands.
+        if (options.row_storage == .dense or options.table_integral_words != null) return error.InvalidServerOptions;
         return true;
     }
     const available = profile.integral_version_banks and options.table_integral_words == null and options.table_map_fd == null;
@@ -4341,8 +4657,11 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
     const client = try machine_capacity.startupCharges(&.{ try clientResultCharge(options.result_rows), try clientOutputCharge(options.result_rows) }, 0);
     const client_total = try std.math.mul(u64, client.rounded, options.max_clients);
     const worker_total = if (options.workers <= 1) 0 else blk: {
-        // The value scratch is reserved but not charged (Reader.provision).
-        const scratch = try Raw.ReadContext.backingBytesFor(options.work_rows, plan.refs);
+        // The value scratch is reserved but not charged, and the workspace
+        // only up to reader_work_charge where resident pages are measured
+        // (Reader.provision).
+        const workspace = try Raw.ReadContext.backingBytesFor(options.work_rows, plan.refs);
+        const scratch = if (comptime pages.resident_tracking) @min(workspace, reader_work_charge) else workspace;
         const worker = try machine_capacity.startupCharges(&.{ @sizeOf(Raw.ReadContext), scratch }, 0);
         break :blk try std.math.mul(u64, worker.rounded, options.workers);
     };
@@ -4395,7 +4714,7 @@ pub fn describe(requested: Options) !void {
     try out.writeStreamingAll(.{}, ",\"table_backing_bytes\":");
     try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{plan.table_bytes}));
     if (owned_pages.bpf_mapping_supported) {
-        const mapped_bytes = try std.math.add(usize, plan.table_bytes, mappedTableHeader(options));
+        const mapped_bytes = try mappedTableBytes(options, &plan);
         try out.writeStreamingAll(.{}, ",\"experimental_table_map_bytes\":");
         try out.writeStreamingAll(.{}, try sig.fmt.bufPrint(&number, "{d}", .{mapped_bytes}));
     }
@@ -4478,6 +4797,10 @@ var fact_summary_grant: Surplus = .{};
 const row_arena_capacity = profile.tables * 2 * 4;
 const RowArena = struct { region: ?pages.Region = null, token: resource_budget.Token = undefined };
 var row_arena_slots: [row_arena_capacity]RowArena = @splat(.{});
+/// Typed rows inside a shared table map's row section (table banks with
+/// --experimental-table-map-fd): the kernel reader sees every row value.
+/// The map's pages are charged once, when it is mapped.
+var mapped_rows: sql.WordArena = .{};
 var row_arenas: Raw.RowArenas = .{ .context = @ptrCast(&row_arena_slots), .acquire = acquireRowArena, .release = releaseRowArena };
 
 /// COPY FROM rows longer than the session's inline line buffers
@@ -4588,6 +4911,10 @@ fn acquireRowArena(_: *anyopaque, words: usize) ?[]u64 {
     const bytes = std.math.mul(usize, words, @sizeOf(u64)) catch return null;
     lockMemory();
     defer unlockMemory();
+    if (mapped_rows.capacity() != 0) return mapped_rows.acquire(words) orelse {
+        row_arena_refusals += 1;
+        return null;
+    };
     const entry = for (&row_arena_slots) |*slot| {
         if (slot.region == null) break slot;
     } else {
@@ -4615,6 +4942,7 @@ fn acquireRowArena(_: *anyopaque, words: usize) ?[]u64 {
 fn releaseRowArena(_: *anyopaque, words: []u64) void {
     lockMemory();
     defer unlockMemory();
+    if (mapped_rows.capacity() != 0) return mapped_rows.release(words);
     for (&row_arena_slots) |*slot| {
         const region = &(slot.region orelse continue);
         if (@intFromPtr(region.bytes.ptr) != @intFromPtr(words.ptr)) continue;
@@ -4888,6 +5216,20 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
     return openStorageWithTables(options, backing, null);
 }
 
+/// Bytes after the header and the banks: the typed-row section (table banks).
+fn mappedRowBytes(options: Options, plan: *const StoragePlan) usize {
+    if (comptime !table_banks) return 0;
+    const page = owned_pages.bpf_page_bytes;
+    const default = std.math.mul(usize, plan.table_bytes, 3) catch std.math.maxInt(usize) - page;
+    return std.mem.alignForward(usize, options.table_map_row_bytes orelse default, page);
+}
+
+/// Header, banks (to a page) and row section of a shared table map.
+fn mappedTableBytes(options: Options, plan: *const StoragePlan) !usize {
+    const banks = std.mem.alignForward(usize, plan.table_bytes, owned_pages.bpf_page_bytes);
+    return std.math.add(usize, try std.math.add(usize, banks, mappedTableHeader(options)), mappedRowBytes(options, plan));
+}
+
 fn mappedTableHeader(options: Options) usize {
     const page = owned_pages.bpf_page_bytes;
     return std.mem.alignForward(usize, page + options.max_clients * @sizeOf(LocalProjection), page);
@@ -4902,12 +5244,18 @@ fn openStorageWithTables(options: Options, backing: *owned_pages.Region, shared_
     if (options.table_map_fd) |fd| {
         const tables = shared_tables orelse return error.InvalidServerOptions;
         const header_bytes = mappedTableHeader(options);
-        const mapped_bytes = try std.math.add(usize, plan.table_bytes, header_bytes);
+        const mapped_bytes = try mappedTableBytes(options, &plan);
         try tables.mapBpf(&memory_ledger, fd, mapped_bytes);
         const header = try tables.memory.view(owned_pages.ReadPublication, 0, 1);
         if (!header[0].claim()) return error.TableMapAlreadyClaimed;
         claimed = &header[0];
         table_bytes = tables.memory.bytes[header_bytes..][0..plan.table_bytes];
+        if (comptime table_banks) {
+            const row_bytes = mappedRowBytes(options, &plan);
+            const rows = tables.memory.bytes[mapped_bytes - row_bytes ..];
+            const words: [*]u64 = @ptrCast(@alignCast(rows.ptr));
+            mapped_rows = sql.WordArena.init(words[0 .. row_bytes / 8]);
+        }
     }
     const scratch_skip = if (table_bytes != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     try backing.reserve(&memory_ledger, plan.bytes - scratch_skip);
@@ -4925,8 +5273,11 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
     const skip = if (shared_tables != null) std.mem.alignBackward(usize, plan.table_bytes, owned_pages.bpf_page_bytes) else 0;
     if (comptime table_banks) {
         // No table holds storage or a definition until it is created.
-        try database.bindBankMemory(bytes[0..plan.table_bytes], plan.bank_policy, plan.refs);
-        try database.bindSchemaMemory(bytes[plan.schema_start..][0..plan.schema_bytes], plan.schema_budget);
+        // A shared table map holds every bank, so the kernel reader sees a
+        // table wherever the bank pool places or moves it. Moves happen under
+        // lockStore, whose map epoch retires every published plan.
+        try database.bindBankMemory(shared_tables orelse bytes[0..plan.table_bytes], plan.bank_policy, plan.refs);
+        try database.bindSchemaMemory(bytes[plan.schema_start - skip..][0..plan.schema_bytes], plan.schema_budget);
         // --table-rows: the first table created in each listed slot starts
         // at its size (bindBankMemory cleared every slot's plan).
         if (plan.first_rows) |list| for (list, 0..) |rows, slot| {
@@ -4942,7 +5293,7 @@ fn bindStoragePlan(database: *Raw, replay: *Raw.ReplayScratch, plan: *const Stor
         .bulk_entries = if (plan.write_bulk_count != 0) plan.write_entries else 0, .bulk_count = plan.write_bulk_count });
     try Raw.bindReplayScratch(replay, bytes[plan.replay_start - skip..plan.replay_columns_start - skip], plan.replay_entries);
     if (comptime table_banks) {
-        const pool: [*]Raw.Column = @ptrCast(@alignCast(bytes.ptr + plan.replay_columns_start));
+        const pool: [*]Raw.Column = @ptrCast(@alignCast(bytes.ptr + plan.replay_columns_start - skip));
         replay.bindColumns(pool[0..plan.replay_columns]);
     }
     try database.bindCursorMemory(bytes[plan.cursor_start - skip..plan.cursor_end - skip], plan.cursor_cells);
@@ -5547,7 +5898,11 @@ fn runServer(requested: Options) !void {
     defer stopRotationWorker();
     // Writers share one gate only with several reactors: there, durable
     // commits flush outside it in batches (group commit).
-    if (options.workers > 1 and !options.database_cluster and !options.memory) persistence.enableGroupCommit();
+    if (options.workers > 1 and !options.database_cluster and !options.memory) {
+        persistence.enableGroupCommit();
+        startGroupFlusher() catch |err| dataNotice(@errorName(err), " (no group flusher; commits wait for their flush on the reactor)\n");
+    }
+    defer stopGroupFlusher();
     // A single database checks every configured login role at startup. In a
     // cluster each database has its own roles: a credential whose role a
     // database lacks fails there at login, like an unknown user.
@@ -5636,7 +5991,7 @@ fn runServer(requested: Options) !void {
         for (woken[0..woken_count]) |index| {
             const client = &clients[index];
             if (client.socket == tcp.invalid_socket) continue;
-            client.blocked = false;
+            client.setBlocked(false);
             if (client.serve()) buffered = true;
         }
         for (clients[0..options.max_clients], 0..) |*client, index| {
