@@ -1406,9 +1406,12 @@ const Client = struct {
     fn resumeCommit(self: *Client) !bool {
         if (self.commit_wait == 0) return true;
         if (persistence.durable.load(.seq_cst) < self.commit_wait and !persistence.flush_failed.load(.acquire)) return false;
+        const published = published_through.load(.acquire) >= self.commit_wait;
         self.unpark();
         releaseLane();
-        try self.settleCommit();
+        // The flusher already published it (publishDurable): reply without
+        // taking the writer gate again.
+        if (!published) try self.settleCommit();
         try self.finishReply(self.pending_reply);
         return true;
     }
@@ -2257,6 +2260,10 @@ fn wakeParkedCommits() void {
 
 /// Clients parked on a lock, over every reactor (setBlocked).
 var lock_waiters: std.atomic.Value(u32) = .init(0);
+/// The database's wake epoch (moved by every lock release) as the last
+/// writer-gate holder left it, and as of the last wakeLockWaiters.
+var wake_epoch_seen: std.atomic.Value(u64) = .init(0);
+var wake_epoch_woken: std.atomic.Value(u64) = .init(0);
 
 /// After anything that may release row locks: wakes each reactor with a
 /// client parked on a lock, so it rechecks the lock now rather than at the
@@ -2264,6 +2271,14 @@ var lock_waiters: std.atomic.Value(u32) = .init(0);
 /// wait out up to 10 ms). One load when nobody waits.
 fn wakeLockWaiters() void {
     if (lock_waiters.load(.seq_cst) == 0) return;
+    // Only when a lock was released since the last wake (the database's
+    // wake epoch moved; unlockStore records it): replies that released
+    // nothing, such as a transaction's first UPDATE, used to wake every
+    // reactor holding a parked client for a fruitless recheck.
+    if (!cluster_options.database_cluster) {
+        const epoch = wake_epoch_seen.load(.acquire);
+        if (wake_epoch_woken.swap(epoch, .acq_rel) == epoch) return;
+    }
     for (reactors[0..reactor_count]) |*reactor| {
         if (reactor.waiting.load(.seq_cst) != 0) reactor.waker.notify();
     }
@@ -2330,11 +2345,17 @@ fn groupFlusherEntry(_: ?*anyopaque) void {
 /// shared a flush with hot rows). The reactors still settle and reply
 /// (settleCommit: nothing left to publish then). A failed flush is left to
 /// settleCommit, which poisons the WAL and fails the staged commits.
+/// Highest WAL sequence through which publishDurable published every
+/// staged commit (sequences only grow, across checkpoint rotations too).
+var published_through: std.atomic.Value(u64) = .init(0);
+
 fn publishDurable() void {
     if (persistence.flush_failed.load(.acquire)) return;
     lockStore();
-    store.publishStagedThrough(persistence.durable.load(.acquire));
+    const durable = persistence.durable.load(.acquire);
+    store.publishStagedThrough(durable);
     notification_sequence.store(store.database.notificationSequence(), .release);
+    if (!store.storage_failed) published_through.store(durable, .release);
     unlockStore();
     wakeLockWaiters();
 }
@@ -2750,6 +2771,7 @@ fn lockStore() void {
 }
 
 fn unlockStore() void {
+    if (!cluster_options.database_cluster) wake_epoch_seen.store(store.database.wake_epoch, .release);
     if (mapped_table_epoch) |epoch| epoch.publish();
     if (parallel) {
         writer_active.store(false, .release);

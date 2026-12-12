@@ -260,6 +260,18 @@ def change_payload(*ops):
     return struct.pack("<HHI", 1, 0, len(ops)) + b"".join(ops)
 
 
+def wal_bytes(path):
+    """The WAL's records. A running server keeps a zero-filled reserve after
+    them (wal_reserve_bytes) that a kill leaves behind; recovery reads it as
+    the end of the log. Only an all-zero remainder at a frame boundary is
+    dropped: any other tail is returned as it is."""
+    data = path.read_bytes()
+    end = 0
+    while end + 48 <= len(data) and data[end:end + 8] == b"RAMSQLW1":
+        end += 48 + struct.unpack_from("<I", data, end + 12)[0]
+    return data[:end] if end < len(data) and not any(data[end:]) else data
+
+
 def record_kinds(data):
     position = 0
     kinds = []
@@ -362,7 +374,7 @@ def prepared_transactions(binary, artifacts, *, storage_options=()):
         finally:
             owner.close()
             admin.close()
-    pending = wal.read_bytes()
+    pending = wal_bytes(wal)
 
     with DurableServer(binary, wal, prepared=3, storage_options=storage_options) as server:
         admin, resolver = server.connect(), server.connect()
@@ -380,7 +392,7 @@ def prepared_transactions(binary, artifacts, *, storage_options=()):
         finally:
             resolver.close()
             admin.close()
-    complete = wal.read_bytes()
+    complete = wal_bytes(wal)
     check(complete.startswith(pending) and record_kinds(complete)[-2:] == [4, 4])
     with DurableServer(binary, wal, storage_options=storage_options) as server:
         pg = server.connect()
@@ -403,7 +415,7 @@ def prepared_transactions(binary, artifacts, *, storage_options=()):
             wire.expect_error(pg.query("SELECT id FROM ledger WHERE id=2 FOR UPDATE NOWAIT"), "55P03")
         finally:
             pg.close()
-    check(torn.read_bytes() == pending, "torn decision changed an acknowledged prepare")
+    check(wal_bytes(torn) == pending, "torn decision changed an acknowledged prepare")
 
     bad_decision = artifacts / "prepared-wrong-sequence.wal"
     decision = bytearray(complete[len(pending) + 32:len(pending) + 32 + decision_length])
@@ -439,11 +451,11 @@ def reopen_packed_hash_layouts(binary, artifacts, tables):
         pg.ok("DELETE FROM packed_reopen WHERE id=63")
         rows[31] = 127
         del rows[63]
-    complete = wal.read_bytes()
+    complete = wal_bytes(wal)
     with DurableServer(binary, wal, storage_options=args) as server, closing(server.connect()) as pg:
         pg.ok(scan, [[str(key), str(value)] for key, value in rows.items()])
         wire.expect_error(pg.query("INSERT INTO packed_reopen VALUES (31,1)"), "23505")
-    check(wal.read_bytes() == complete, "rebuilding hash indexes changed committed WAL bytes")
+    check(wal_bytes(wal) == complete, "rebuilding hash indexes changed committed WAL bytes")
     cases += 2
 
 
@@ -594,13 +606,13 @@ def main():
     with DurableServer(binary, wal) as server:
         assert_database(server, expected)
     cases += 1
-    original = wal.read_bytes()
+    original = wal_bytes(wal)
     sequence = last_sequence(original)
     backup_path = artifacts / "restorable-backup.wal"
     offline_backup(binary, wal, backup_path)
-    check(backup_path.read_bytes() == original, "backup is not the complete original WAL")
+    check(wal_bytes(backup_path) == original, "backup is not the complete original WAL")
     offline_backup(binary, wal, backup_path, ("FileRenameFailed",))
-    check(backup_path.read_bytes() == original, "existing backup was overwritten")
+    check(wal_bytes(backup_path) == original, "existing backup was overwritten")
     with DurableServer(binary, backup_path) as server:
         assert_database(server, expected)
         pg = server.connect()
@@ -608,7 +620,7 @@ def main():
             pg.ok("INSERT INTO durable VALUES (101, 'restored independent database')")
         finally:
             pg.close()
-    check(wal.read_bytes() == original, "writing restored backup changed original database")
+    check(wal_bytes(wal) == original, "writing restored backup changed original database")
     cases += 1
     absent_source = artifacts / "missing-source.wal"
     absent_target = artifacts / "missing-source-backup.wal"
@@ -630,7 +642,7 @@ def main():
         candidate.write_bytes(original + partial[:cut])
         with DurableServer(binary, candidate) as server:
             assert_database(server, expected)
-            check(candidate.read_bytes() == original, "tail repair modified committed records")
+            check(wal_bytes(candidate) == original, "tail repair modified committed records")
         cases += 1
     # Damage in a record that valid records follow is mid-log corruption:
     # startup and backup fail closed and the WAL is never rewritten.
@@ -694,7 +706,7 @@ def main():
                     check(wire.rows(pg.ok("SELECT * FROM durable ORDER BY id")) == wanted, f"{name}: wrong rows after trim")
                 finally:
                     pg.close()
-        check(candidate.read_bytes() == original[:valid], f"{name}: zero tail was not trimmed to the synced records")
+        check(wal_bytes(candidate) == original[:valid], f"{name}: zero tail was not trimmed to the synced records")
         cases += 1
     # The server writes only kind-3 change records.
     check(set(record_kinds(original)) == {3}, "server wrote a non-kind-3 WAL record")
