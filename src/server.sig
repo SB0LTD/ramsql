@@ -2298,10 +2298,6 @@ fn wakeParkedCommits() void {
 
 /// Clients parked on a lock, over every reactor (setBlocked).
 var lock_waiters: std.atomic.Value(u32) = .init(0);
-/// The database's wake epoch (moved by every lock release) as the last
-/// writer-gate holder left it, and as of the last wakeLockWaiters.
-var wake_epoch_seen: std.atomic.Value(u64) = .init(0);
-var wake_epoch_woken: std.atomic.Value(u64) = .init(0);
 
 /// After anything that may release row locks: wakes each reactor with a
 /// client parked on a lock, so it rechecks the lock now rather than at the
@@ -2309,14 +2305,6 @@ var wake_epoch_woken: std.atomic.Value(u64) = .init(0);
 /// wait out up to 10 ms). One load when nobody waits.
 fn wakeLockWaiters() void {
     if (lock_waiters.load(.seq_cst) == 0) return;
-    // Only when a lock was released since the last wake (the database's
-    // wake epoch moved; unlockStore records it): replies that released
-    // nothing, such as a transaction's first UPDATE, used to wake every
-    // reactor holding a parked client for a fruitless recheck.
-    if (!cluster_options.database_cluster) {
-        const epoch = wake_epoch_seen.load(.acquire);
-        if (wake_epoch_woken.swap(epoch, .acq_rel) == epoch) return;
-    }
     for (reactors[0..reactor_count]) |*reactor| {
         if (reactor.waiting.load(.seq_cst) != 0) reactor.waker.notify();
     }
@@ -2809,7 +2797,6 @@ fn lockStore() void {
 }
 
 fn unlockStore() void {
-    if (!cluster_options.database_cluster) wake_epoch_seen.store(store.database.wake_epoch, .release);
     if (mapped_table_epoch) |epoch| epoch.publish();
     if (parallel) {
         writer_active.store(false, .release);
