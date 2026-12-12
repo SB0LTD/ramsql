@@ -1377,6 +1377,9 @@ const Client = struct {
             maybeCheckpoint();
             unlockStore();
             locked = false;
+            // Early publication released this commit's row locks already:
+            // the clients parked on them run now, joining this flush.
+            if (self.connection.store.early_publication) wakeLockWaiters();
             const target = self.connection.stagedSequence();
             // Park this commit, not the reactor, when the request is
             // complete (nothing of it runs after the commit): the flusher
@@ -1396,8 +1399,37 @@ const Client = struct {
                 return;
             };
             try self.settleCommit();
+        } else if (self.readsUndurable()) |seen| {
+            // Early lock release: this reply ends outside a transaction
+            // block and may show commits published before their records
+            // were durable. Hold it until they are, as a commit's own reply
+            // is held (parked when the reactor has other clients).
+            if (current_reactor) |here| if (group_flusher.started and here.waker.opened() and here.set_len > 1 and reply.consumed != 0 and
+                !self.queuedSimpleQuery() and !(self.protocol == .postgres and self.session.postgres.continuingResponse()))
+            {
+                self.commit_wait = seen;
+                self.pending_reply = reply;
+                self.commit_reactor = here;
+                _ = here.parked.fetchAdd(1, .seq_cst);
+                group_flusher.signal.notify();
+                return;
+            };
+            try group_commit.wait(seen);
         }
         try self.finishReply(reply);
+    }
+
+    /// The WAL sequence this reply must wait for under early lock release
+    /// (store.early_publication): null inside a transaction block, whose
+    /// outcome is only acknowledged by its own commit, or when everything
+    /// published early is already durable.
+    fn readsUndurable(self: *Client) ?u64 {
+        const owner = self.connection.store;
+        if (!owner.early_publication) return null;
+        const seen = @atomicLoad(u64, &owner.visible_sequence, .acquire);
+        if (seen == 0 or persistence.durable.load(.seq_cst) >= seen) return null;
+        if (self.connection.transactionStatus() == 'T') return null;
+        return seen;
     }
 
     /// A parked commit whose record is durable (or whose flush failed):
@@ -1405,10 +1437,18 @@ const Client = struct {
     /// the flush is still pending.
     fn resumeCommit(self: *Client) !bool {
         if (self.commit_wait == 0) return true;
-        if (persistence.durable.load(.seq_cst) < self.commit_wait and !persistence.flush_failed.load(.acquire)) return false;
+        const durable = persistence.durable.load(.seq_cst) >= self.commit_wait;
+        if (!durable and !persistence.flush_failed.load(.acquire)) return false;
+        const own = self.connection.stagedSequence() != 0;
+        const published = published_through.load(.acquire) >= self.commit_wait;
         self.unpark();
         releaseLane();
-        try self.settleCommit();
+        // The flusher already published it (publishDurable): reply without
+        // taking the writer gate again. A reply held for others' early
+        // published commits (readsUndurable) fails with their flush.
+        if (own) {
+            if (!published) try self.settleCommit();
+        } else if (!durable) return error.StorageUnavailable;
         try self.finishReply(self.pending_reply);
         return true;
     }
@@ -1417,9 +1457,10 @@ const Client = struct {
     /// transaction must still publish (or fail) with its record.
     fn settleParkedCommit(self: *Client) void {
         if (self.commit_wait == 0) return;
+        const own = self.connection.stagedSequence() != 0;
         self.unpark();
         releaseLane();
-        self.settleCommit() catch {};
+        if (own) self.settleCommit() catch {};
     }
 
     fn unpark(self: *Client) void {
@@ -2315,10 +2356,34 @@ fn groupFlusherEntry(_: ?*anyopaque) void {
             // A failure is recorded in flush_failed: each parked commit
             // then settles as failed (settleCommit).
             group_commit.wait(upto) catch {};
+            publishDurable();
             continue;
         }
         flusher.signal.wait(epoch, 100);
     }
+}
+
+/// The flusher publishes every commit its flush made durable at once, as a
+/// PostgreSQL backend releases its row locks right after its commit record
+/// is flushed: the rows those commits locked are free, and the clients
+/// parked on them are woken, without first waiting for each committer's
+/// reactor to wake for its reply (that hop roughly halved how many commits
+/// shared a flush with hot rows). The reactors still settle and reply
+/// (settleCommit: nothing left to publish then). A failed flush is left to
+/// settleCommit, which poisons the WAL and fails the staged commits.
+/// Highest WAL sequence through which publishDurable published every
+/// staged commit (sequences only grow, across checkpoint rotations too).
+var published_through: std.atomic.Value(u64) = .init(0);
+
+fn publishDurable() void {
+    if (persistence.flush_failed.load(.acquire)) return;
+    lockStore();
+    const durable = persistence.durable.load(.acquire);
+    store.publishStagedThrough(durable);
+    notification_sequence.store(store.database.notificationSequence(), .release);
+    if (!store.storage_failed) published_through.store(durable, .release);
+    unlockStore();
+    wakeLockWaiters();
 }
 
 /// Only called with the writer gate held. A failed staging attempt leaves

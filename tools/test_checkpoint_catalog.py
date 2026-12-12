@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 
 import test_server as wire
-from test_persistence import DurableServer
+from test_persistence import DurableServer, wal_bytes
 from test_checkpoint_runtime import CheckpointServer, IDENTITY, selector
 
 
@@ -260,9 +260,9 @@ def exercise(binary, root, name, case, probe_only):
     with DurableServer(binary, wal, create=True, storage_options=options) as server:
         run(server, case["setup"])
         source = snapshot(server, data)
-    before = wal.read_bytes()
+    before = wal_bytes(wal)
     created = bootstrap(binary, wal, stem, case.get("options", ()))
-    assert wal.read_bytes() == before, "bootstrap changed its source WAL"
+    assert wal_bytes(wal) == before, "bootstrap changed its source WAL"
     if created.returncode != 0:
         reason = created.stderr.strip().splitlines()[-1] if created.stderr.strip() else str(created.returncode)
         if not probe_only:

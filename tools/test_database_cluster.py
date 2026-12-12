@@ -16,7 +16,7 @@ import tempfile
 import time
 import zlib
 
-from test_persistence import DurableServer
+from test_persistence import DurableServer, wal_bytes
 from test_server import PG, errors
 import test_auth as scram
 
@@ -221,7 +221,7 @@ def prove_writable_template(binary, base):
         assert not wal.exists()
         with connect(live, "template1") as template:
             template.ok("SELECT current_database()", [["template1"]])
-    identity = wal.read_bytes()
+    identity = wal_bytes(wal)
     raw = catalog.read_bytes()
     # The writable template identity WAL was linked and flushed, but the
     # tail of the catalog marker did not reach stable storage.

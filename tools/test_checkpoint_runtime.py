@@ -11,7 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from test_persistence import DurableServer
+from test_persistence import DurableServer, wal_bytes
 from test_server import errors, rows
 from postgres_profile import options as postgres_profile_options
 
@@ -61,30 +61,30 @@ def server_crashes(binary, root):
     with DurableServer(binary, original, create=True, storage_options=("--workers", "1")) as server:
         execute(server, "CREATE TABLE journal (id INTEGER PRIMARY KEY)")
         execute(server, "INSERT INTO journal VALUES (1)")
-    original_bytes = original.read_bytes()
+    original_bytes = wal_bytes(original)
     bootstrap = [str(binary), "--data", str(original), "--bootstrap-checkpoint",
                  "--checkpoint-stem", str(stem), "--checkpoint-id", IDENTITY]
     created = subprocess.run(bootstrap, capture_output=True, text=True, timeout=40)
     assert created.returncode == 0, created.stderr
-    assert selector(stem) == 1 and original.read_bytes() == original_bytes
+    assert selector(stem) == 1 and wal_bytes(original) == original_bytes
     again = subprocess.run(bootstrap, capture_output=True, text=True, timeout=40)
     assert again.returncode != 0 and "CheckpointAlreadyExists" in again.stderr, again.stderr
     with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL)) as server:
         execute(server, "INSERT INTO journal VALUES (2)")
         assert selector(stem) == 1
     before = stem.with_suffix(".g1.wal")
-    before_cut = before.read_bytes()
+    before_cut = wal_bytes(before)
     with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL, "--checkpoint-every", "1")) as server:
         execute(server, "SELECT id FROM journal ORDER BY id", [["1"], ["2"]])
         busy = subprocess.run(CheckpointServer(binary, stem).command(), capture_output=True, text=True, timeout=40)
         assert busy.returncode != 0 and "DataDirectoryBusy" in busy.stderr and "RAMSQL postgres" not in busy.stdout
         execute(server, "INSERT INTO journal VALUES (3)")
         assert selector(stem) == 2
-        old_wal = before.read_bytes()
+        old_wal = wal_bytes(before)
         assert len(old_wal) > len(before_cut) and old_wal.startswith(before_cut)
         execute(server, "INSERT INTO journal VALUES (4)")
         assert selector(stem) == 3
-    assert before.read_bytes() == old_wal
+    assert wal_bytes(before) == old_wal
     with CheckpointServer(binary, stem, storage_options=("--workers", "1", *KEEP_ALL)) as server:
         execute(server, "SELECT id FROM journal ORDER BY id", [["1"], ["2"], ["3"], ["4"]])
         execute(server, "INSERT INTO journal VALUES (5)")
@@ -118,7 +118,7 @@ def server_crashes(binary, root):
     manifest.rename(stem.with_suffix(".manifest.hidden"))
     missed = subprocess.run(CheckpointServer(binary, stem).command(), capture_output=True, text=True, timeout=40)
     assert missed.returncode != 0 and "FileNotFound" in missed.stderr and "RAMSQL postgres" not in missed.stdout
-    assert original.read_bytes() == original_bytes and before.read_bytes() == old_wal
+    assert wal_bytes(original) == original_bytes and wal_bytes(before) == old_wal
 
 
 def sequence_recovery(binary, root):
@@ -179,14 +179,14 @@ def owned_sequence_recovery(binary, root, *, named=False):
         )
         execute(server, f"INSERT INTO {table} DEFAULT VALUES RETURNING id,ordinal,label", [["7", "1", "ready"]])
         execute(server, f"SELECT setval('{table}_ordinal_seq',20,true)", [["20"]])
-    original_bytes = original.read_bytes()
+    original_bytes = wal_bytes(original)
     bootstrap = subprocess.run(
         [str(binary), "--data", str(original), "--bootstrap-checkpoint",
          "--checkpoint-stem", str(stem), "--checkpoint-id", IDENTITY],
         capture_output=True, text=True, timeout=40,
     )
     assert bootstrap.returncode == 0, bootstrap.stderr
-    assert selector(stem) == 1 and original.read_bytes() == original_bytes
+    assert selector(stem) == 1 and wal_bytes(original) == original_bytes
     with CheckpointServer(binary, stem, storage_options=("--workers", "1", "--checkpoint-every", "1")) as server:
         execute(server, f"INSERT INTO {table} DEFAULT VALUES")
         assert selector(stem) == 2
