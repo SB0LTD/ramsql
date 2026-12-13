@@ -3834,10 +3834,6 @@ const Reactor = struct {
     set_built: i64 = 0,
     settled: bool = false,
     inline_listener: tcp.Socket = tcp.invalid_socket,
-    /// Statements this reactor's client parsed before its writer section
-    /// (Client.preparse), and the rendered text they were parsed from.
-    preparsed: [preparse_slots]Raw.Preparsed = .{ .{}, .{} },
-    preparse_text: [16384]u8 align(4) = undefined,
     inline_clients: usize = 0,
     /// Group commit: commits of this reactor's clients waiting for their
     /// flush, and the wakeup the flusher sends when one lands (the wait
@@ -3847,6 +3843,11 @@ const Reactor = struct {
     /// Clients of this reactor parked on a lock (setBlocked): the wait
     /// polls the waker too, and lock releases notify it.
     waiting: std.atomic.Value(u32) = .init(0),
+    /// Statements this reactor's client parsed before its writer section
+    /// (Client.preparse), and the rendered text they were parsed from. Last, so the
+    /// fields the reactor loop uses keep their places.
+    preparsed: [preparse_slots]Raw.Preparsed = .{ .{}, .{} },
+    preparse_text: [16384]u8 align(4) = undefined,
 
     const min_spin_window_ns: i64 = 8000;
     /// Upper bound between full passes (timers, cancels, notifications,
