@@ -20,8 +20,12 @@ RAMSQL is a pure Sig, allocator-free in-memory database server and library.
   `python tools/test_clients.py`, `python tools/test_auth.py`, and
   `python tools/test_persistence.py`. Default run requires PostgreSQL SCRAM credentials and durable WAL; use
   `ramsql --demo` for a terminating example. Tests must execute assertions.
-- Preserve flush-before-publication, exclusive writer locking and fail-closed
-  recovery. Offline backups validate existing source data and never overwrite
+- Preserve flush-before-publication, one writer at a time (store_mutex) and
+  fail-closed recovery. A statement writer runs beside detached readers; any
+  zpm storage change readers could observe half done (publication, undo,
+  reclamation, index deletes, bank moves, DDL, sequences) must call
+  `reader_exclusion.require()` first, which drains them (`drainReaders`).
+  Never let a write change cost readers. Offline backups validate existing source data and never overwrite
   destinations. Connections share MVCC storage; do not reintroduce per-client
   database snapshots. Scratch/result ranges must be initialized before reading;
   versions remain owned until no active snapshot can observe them.

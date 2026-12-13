@@ -412,6 +412,10 @@ const ReactorStats = struct {
     surplus_charges: u64 = 0,
     locality_samples: u64 = 0,
     locality_handoffs: u64 = 0,
+    /// Statements parsed before the writer section, and how many of them
+    /// the engine used (the rest were parsed again under the lock).
+    preparsed: u64 = 0,
+    preparse_used: u64 = 0,
 };
 /// Statements the reactor's read context parsed and bound, and requests it
 /// served from a retained PK plan, since its last report.
@@ -435,10 +439,10 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     const plans = readerCounts(reader);
     if (s.exclusive != 0) reportStorageStats();
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
-    var buffer: [768]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d}}}}}\n", .{
+    var buffer: [896]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d},\"preparsed\":{d},\"preparse_used\":{d}}}}}\n", .{
         index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
-        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs,
+        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs, s.preparsed, s.preparse_used,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -1287,6 +1291,41 @@ const Client = struct {
         };
     }
 
+    /// Parse the statements this turn's Binds will run before the writer
+    /// lock (the reactor's own storage): the writer section then binds
+    /// and runs them without parsing. The engine takes a preparsed
+    /// statement only for the same text and options, once.
+    fn preparse(self: *Client) usize {
+        if (!parallel or self.protocol != .postgres) return 0;
+        const session = &self.session.postgres;
+        // Before the startup packet there is no session to render with.
+        if (!session.startup) return 0;
+        const index = claimPreparseSlot() orelse return 0;
+        preparse_held = index;
+        const slot = preparseSlot(index);
+        var texts: [2][]const u8 = undefined;
+        const count = session.renderBinds(self.input[self.input_start..][0..self.input_len], &slot.text, &texts);
+        if (count == 0) {
+            releasePreparseSlot();
+            return 0;
+        }
+        // One statement per turn: the longest (an UPDATE rather than the
+        // BEGIN pipelined before it).
+        var text = texts[0];
+        for (texts[1..count]) |other| {
+            if (other.len > text.len) text = other;
+        }
+        var options = self.connection.store.database.parseOptions();
+        options.dialect = .postgres;
+        Raw.preparse(&slot.preparsed, text, options);
+        if (!slot.preparsed.ready) {
+            releasePreparseSlot();
+            return 0;
+        }
+        reactor_stats.preparsed += 1;
+        return 1;
+    }
+
     fn queuedSimpleQuery(self: *const Client) bool {
         return self.protocol == .postgres and self.session.postgres.queuedSimpleQuery();
     }
@@ -1319,7 +1358,11 @@ const Client = struct {
             return;
         }
         const flushes = lazy_flushes;
-        if (lane_held) lane_held = false else lockStore();
+        if (lane_held) lane_held = false else {
+            const parsed = self.preparse();
+            lockWriter();
+            if (parsed != 0) installPreparsed(&self.connection.store.database, parsed);
+        }
         reactor_stats.exclusive += 1;
         // A writer entering the lane gave other sessions' lazy blocks their
         // transaction slots (flushLazyBlocks), installing their sessions.
@@ -2405,6 +2448,7 @@ fn maybeCheckpoint() void {
     if (requested) {
         if (sequence <= base and store.stagedCount() == 0) return;
     } else if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
+    drainReaders();
     last_checkpoint_attempt = sequence;
     if (rotation_worker.started and imageRowSlots() > checkpoint_inline_rows) {
         rotation_worker.busy.store(true, .release);
@@ -2782,28 +2826,121 @@ var data_gate:threads.ReaderSlotGate(max_reactors)=.{};
 var mapped_table_epoch: ?*owned_pages.ReadPublication = null;
 
 fn lockStore() void {
+    lockStoreMutex();
+    if (mapped_table_epoch) |epoch| epoch.beginWrite();
+    if (parallel) {
+        statement_writer = true;
+        drainReaders();
+    }
+}
+
+/// A statement's writer section (Client.dispatch): store_mutex only, so
+/// every other writer is still kept out, while detached readers keep
+/// reading beside it. Versions it creates and deletions it marks are
+/// pending (invisible to them) and stored in an order they can follow.
+/// Whatever else the statement does to shared storage (publication,
+/// reclamation, undo, index deletes, bank moves, DDL, ...) first calls the
+/// engine's reader-exclusion hook (drainReaders), which drains the readers
+/// for the rest of the section.
+fn lockWriter() void {
+    lockStoreMutex();
+    if (mapped_table_epoch) |epoch| epoch.beginWrite();
+    if (parallel) statement_writer = true;
+}
+
+fn lockStoreMutex() void {
     if (store_locking) {
         _ = store_waiters.fetchAdd(1, .seq_cst);
         store_mutex.lock();
         _ = store_waiters.fetchSub(1, .seq_cst);
     } else if (parallel) store_mutex.lock();
-    if (parallel) data_gate.lockWrite();
-    if (mapped_table_epoch) |epoch| epoch.beginWrite();
-    if (parallel) {
-        writer_active.store(true, .release);
-        next_reader_yield = monotonicClock() + reader_yield_interval_ns;
-        flushLazyBlocks();
-    }
 }
 
+/// The engine's reader-exclusion hook (sql.reader_exclusion), and the
+/// second half of lockStore: drain every reader and keep them out until
+/// unlockStore. Lazy blocks are materialized under it, so their snapshots
+/// and ACCESS SHARE locks are registered before any horizon is computed or
+/// a stronger table lock is taken. A no-op off the store_mutex holder's
+/// writer section, or when the readers are already out.
+fn drainReaders() void {
+    if (!statement_writer or gate_held) return;
+    data_gate.lockWrite();
+    gate_held = true;
+    writer_active.store(true, .release);
+    next_reader_yield = monotonicClock() + reader_yield_interval_ns;
+    flushLazyBlocks();
+}
+
+/// Hand the statement this thread preparsed to the engine for this writer
+/// section (unlockStore takes it back and frees its slot).
+fn installPreparsed(database: *Raw, count: usize) void {
+    const index = preparse_held orelse return;
+    database.preparsed = .{ &preparseSlot(index).preparsed, null };
+    preparsed_database = database;
+    preparsed_installed = count;
+}
+
+/// A statement a reactor's client parsed before its writer section
+/// (Client.preparse) and the rendered text it was parsed from. A node pool
+/// is as large as the engine's own, so a few slots are shared by every
+/// reactor (zero-fill memory, touched only as it is used): a reactor that
+/// finds none free parses under the lock as before.
+const PreparseSlot = struct {
+    preparsed: Raw.Preparsed,
+    text: [16384]u8 align(4),
+};
+const preparse_slot_count = 4;
+var preparse_bytes: [preparse_slot_count * @sizeOf(PreparseSlot)]u8 align(@alignOf(PreparseSlot)) = @splat(0);
+var preparse_busy: [preparse_slot_count]std.atomic.Value(bool) = @splat(.init(false));
+/// The slot this thread holds from Client.preparse until unlockStore.
+threadlocal var preparse_held: ?usize = null;
+
+fn preparseSlot(index: usize) *PreparseSlot {
+    const slots: *[preparse_slot_count]PreparseSlot = @ptrCast(&preparse_bytes);
+    return &slots[index];
+}
+
+fn claimPreparseSlot() ?usize {
+    for (&preparse_busy, 0..) |*busy, index| {
+        if (!busy.load(.monotonic) and busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return index;
+    }
+    return null;
+}
+
+fn releasePreparseSlot() void {
+    const index = preparse_held orelse return;
+    preparse_held = null;
+    preparse_busy[index].store(false, .release);
+}
+/// The database whose preparsed slots this thread's writer section filled.
+threadlocal var preparsed_database: ?*Raw = null;
+threadlocal var preparsed_installed: usize = 0;
+
 fn unlockStore() void {
+    defer releasePreparseSlot();
+    if (preparsed_database) |database| {
+        // The engine empties a slot it takes.
+        for (database.preparsed[0..preparsed_installed]) |entry| {
+            if (entry == null) reactor_stats.preparse_used += 1;
+        }
+        database.preparsed = .{ null, null };
+        preparsed_database = null;
+    }
     if (mapped_table_epoch) |epoch| epoch.publish();
     if (parallel) {
-        writer_active.store(false, .release);
-        data_gate.unlockWrite();
+        if (gate_held) {
+            writer_active.store(false, .release);
+            data_gate.unlockWrite();
+        }
+        gate_held = false;
+        statement_writer = false;
     }
     if (parallel or store_locking) store_mutex.unlock();
 }
+/// The store_mutex holder's writer section (lockStore or lockWriter) is
+/// open on this thread, and whether it holds the readers out.
+threadlocal var statement_writer: bool = false;
+threadlocal var gate_held: bool = false;
 /// The exclusive lane a serve turn kept after a frame (Client.dispatch):
 /// its next frame runs on it without another reader drain. Released by
 /// releaseLane at the end of the turn, before anything else locks, and
@@ -2816,8 +2953,9 @@ fn releaseLane() void {
     maybeCheckpoint();
     unlockStore();
 }
-/// The store_mutex holder is between lockStore and unlockStore, including
-/// while it yields the data gate to readers at a checkpoint.
+/// The store_mutex holder holds the readers out (lockStore, or a statement
+/// writer after drainReaders), including while it yields the data gate to
+/// readers at a checkpoint. Lazy blocks read serialized meanwhile.
 var writer_active: std.atomic.Value(bool) = .init(false);
 /// Incremented whenever a writer materialized lazy blocks (other sessions
 /// were installed in the shared engine meanwhile).
@@ -2851,7 +2989,7 @@ var next_reader_yield: i64 = 0;
 fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
     pollWorkerInterrupts(context, id);
     const now = monotonicClock();
-    if (now < next_reader_yield) return;
+    if (!gate_held or now < next_reader_yield) return;
     next_reader_yield = now + reader_yield_interval_ns;
     _ = data_gate.yieldWrite();
 }
@@ -4037,6 +4175,9 @@ fn runInline(options: Options, listener: tcp.Socket) !void {
 }
 
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
+    // Statement writers run beside detached readers (lockWriter); the
+    // engine drains them before anything they could observe half done.
+    sql.reader_exclusion.hook = &drainReaders;
     reactor_count = options.workers;
     reactor_stats_enabled = options.reactor_stats;
     storage_stats_enabled = options.storage_stats;
