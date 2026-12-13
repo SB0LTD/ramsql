@@ -1297,21 +1297,33 @@ const Client = struct {
     /// statement only for the same text and options, once.
     fn preparse(self: *Client) usize {
         if (!parallel or self.protocol != .postgres) return 0;
-        const reactor = current_reactor orelse return 0;
         const session = &self.session.postgres;
         // Before the startup packet there is no session to render with.
         if (!session.startup) return 0;
-        var texts: [preparse_slots][]const u8 = undefined;
-        const count = session.renderBinds(self.input[self.input_start..][0..self.input_len], &reactor.preparse_text, &texts);
+        const index = claimPreparseSlot() orelse return 0;
+        preparse_held = index;
+        const slot = preparseSlot(index);
+        var texts: [2][]const u8 = undefined;
+        const count = session.renderBinds(self.input[self.input_start..][0..self.input_len], &slot.text, &texts);
+        if (count == 0) {
+            releasePreparseSlot();
+            return 0;
+        }
+        // One statement per turn: the longest (an UPDATE rather than the
+        // BEGIN pipelined before it).
+        var text = texts[0];
+        for (texts[1..count]) |other| {
+            if (other.len > text.len) text = other;
+        }
         var options = self.connection.store.database.parseOptions();
         options.dialect = .postgres;
-        var parsed: usize = 0;
-        for (texts[0..count]) |text| {
-            Raw.preparse(&reactor.preparsed[parsed], text, options);
-            if (reactor.preparsed[parsed].ready) parsed += 1;
+        Raw.preparse(&slot.preparsed, text, options);
+        if (!slot.preparsed.ready) {
+            releasePreparseSlot();
+            return 0;
         }
-        reactor_stats.preparsed += parsed;
-        return parsed;
+        reactor_stats.preparsed += 1;
+        return 1;
     }
 
     fn queuedSimpleQuery(self: *const Client) bool {
@@ -2859,21 +2871,53 @@ fn drainReaders() void {
     flushLazyBlocks();
 }
 
-/// Hand the reactor's preparsed statements to the engine for this writer
-/// section (unlockStore takes them back).
+/// Hand the statement this thread preparsed to the engine for this writer
+/// section (unlockStore takes it back and frees its slot).
 fn installPreparsed(database: *Raw, count: usize) void {
-    const reactor = current_reactor orelse return;
-    for (0..preparse_slots) |index| database.preparsed[index] = if (index < count) &reactor.preparsed[index] else null;
+    const index = preparse_held orelse return;
+    database.preparsed = .{ &preparseSlot(index).preparsed, null };
     preparsed_database = database;
     preparsed_installed = count;
 }
 
-const preparse_slots = 2;
+/// A statement a reactor's client parsed before its writer section
+/// (Client.preparse) and the rendered text it was parsed from. A node pool
+/// is as large as the engine's own, so a few slots are shared by every
+/// reactor (zero-fill memory, touched only as it is used): a reactor that
+/// finds none free parses under the lock as before.
+const PreparseSlot = struct {
+    preparsed: Raw.Preparsed,
+    text: [16384]u8 align(4),
+};
+const preparse_slot_count = 4;
+var preparse_bytes: [preparse_slot_count * @sizeOf(PreparseSlot)]u8 align(@alignOf(PreparseSlot)) = @splat(0);
+var preparse_busy: [preparse_slot_count]std.atomic.Value(bool) = @splat(.init(false));
+/// The slot this thread holds from Client.preparse until unlockStore.
+threadlocal var preparse_held: ?usize = null;
+
+fn preparseSlot(index: usize) *PreparseSlot {
+    const slots: *[preparse_slot_count]PreparseSlot = @ptrCast(&preparse_bytes);
+    return &slots[index];
+}
+
+fn claimPreparseSlot() ?usize {
+    for (&preparse_busy, 0..) |*busy, index| {
+        if (!busy.load(.monotonic) and busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) return index;
+    }
+    return null;
+}
+
+fn releasePreparseSlot() void {
+    const index = preparse_held orelse return;
+    preparse_held = null;
+    preparse_busy[index].store(false, .release);
+}
 /// The database whose preparsed slots this thread's writer section filled.
 threadlocal var preparsed_database: ?*Raw = null;
 threadlocal var preparsed_installed: usize = 0;
 
 fn unlockStore() void {
+    defer releasePreparseSlot();
     if (preparsed_database) |database| {
         // The engine empties a slot it takes.
         for (database.preparsed[0..preparsed_installed]) |entry| {
@@ -3841,11 +3885,6 @@ const Reactor = struct {
     /// Clients of this reactor parked on a lock (setBlocked): the wait
     /// polls the waker too, and lock releases notify it.
     waiting: std.atomic.Value(u32) = .init(0),
-    /// Statements this reactor's client parsed before its writer section
-    /// (Client.preparse), and the rendered text they were parsed from. Last, so the
-    /// fields the reactor loop uses keep their places.
-    preparsed: [preparse_slots]Raw.Preparsed = .{ .{}, .{} },
-    preparse_text: [16384]u8 align(4) = undefined,
 
     const min_spin_window_ns: i64 = 8000;
     /// Upper bound between full passes (timers, cancels, notifications,
