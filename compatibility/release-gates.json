@@ -77,11 +77,12 @@
       "wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45389122488",
       "paired_wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45457930323",
       "wide_sales_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45449777771",
-      "requirement": "Qualify published artifacts across the original full suite and production-like workloads, including multi-table reads and durable concurrency.",
+      "requirement": "Qualify published artifacts across the original full suite and production-like read workloads, including multi-table reads. Write throughput (the transactions workload) is measured and reported, not gated (owner decision 2026-12-13: reads come first; writes are not a release gate).",
       "qualified": "The wider published image passed the three capacity probes and both mixed sales workloads. Its eight-client million-row lookup measured 2.04x PostgreSQL in the paired hosted run and 1.84x on the earlier runner, both with opt-in Linux loopback reply caching. The full gate and production workload comparison remain open.",
       "consolidated_wave_correctness_evidence": "https://github.com/benor1470/dbMeter/actions/runs/46464531096",
       "consolidated_wave_scope": "Complete campaign 46464531096 on runtime c929d974 / Sig 0.6.6 passes every original JDBC, size/capacity, all six full fetch-all and both actual 1M/5M sales correctness suites on all three engines, with 119 frozen inputs. Full advantage decision 14/16: eight-client PK misses 2x (100K 1.83x, 1M 1.50x); single-client PK passes 2.07x/2.55x, as do every filter/top-N/sales case. Keep the unchanged all-16 >=2x/p99/trial-separation gate and dbMeter PR2 unmerged; application read cache disabled.",
-      "deferred_to": "0.5.1"
+      "deferred_to": "0.5.1",
+      "writes_not_gated": "2026-12-13"
     },
     {
       "id": "operations",
