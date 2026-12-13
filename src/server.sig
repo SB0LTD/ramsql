@@ -1319,7 +1319,7 @@ const Client = struct {
             return;
         }
         const flushes = lazy_flushes;
-        if (lane_held) lane_held = false else lockStore();
+        if (lane_held) lane_held = false else lockWriter();
         reactor_stats.exclusive += 1;
         // A writer entering the lane gave other sessions' lazy blocks their
         // transaction slots (flushLazyBlocks), installing their sessions.
@@ -2405,6 +2405,7 @@ fn maybeCheckpoint() void {
     if (requested) {
         if (sequence <= base and store.stagedCount() == 0) return;
     } else if (sequence -| @max(base, last_checkpoint_attempt) < checkpoint_every) return;
+    drainReaders();
     last_checkpoint_attempt = sequence;
     if (rotation_worker.started and imageRowSlots() > checkpoint_inline_rows) {
         rotation_worker.busy.store(true, .release);
@@ -2782,28 +2783,67 @@ var data_gate:threads.ReaderSlotGate(max_reactors)=.{};
 var mapped_table_epoch: ?*owned_pages.ReadPublication = null;
 
 fn lockStore() void {
+    lockStoreMutex();
+    if (mapped_table_epoch) |epoch| epoch.beginWrite();
+    if (parallel) {
+        statement_writer = true;
+        drainReaders();
+    }
+}
+
+/// A statement's writer section (Client.dispatch): store_mutex only, so
+/// every other writer is still kept out, while detached readers keep
+/// reading beside it. Versions it creates and deletions it marks are
+/// pending (invisible to them) and stored in an order they can follow.
+/// Whatever else the statement does to shared storage (publication,
+/// reclamation, undo, index deletes, bank moves, DDL, ...) first calls the
+/// engine's reader-exclusion hook (drainReaders), which drains the readers
+/// for the rest of the section.
+fn lockWriter() void {
+    lockStoreMutex();
+    if (mapped_table_epoch) |epoch| epoch.beginWrite();
+    if (parallel) statement_writer = true;
+}
+
+fn lockStoreMutex() void {
     if (store_locking) {
         _ = store_waiters.fetchAdd(1, .seq_cst);
         store_mutex.lock();
         _ = store_waiters.fetchSub(1, .seq_cst);
     } else if (parallel) store_mutex.lock();
-    if (parallel) data_gate.lockWrite();
-    if (mapped_table_epoch) |epoch| epoch.beginWrite();
-    if (parallel) {
-        writer_active.store(true, .release);
-        next_reader_yield = monotonicClock() + reader_yield_interval_ns;
-        flushLazyBlocks();
-    }
+}
+
+/// The engine's reader-exclusion hook (sql.reader_exclusion), and the
+/// second half of lockStore: drain every reader and keep them out until
+/// unlockStore. Lazy blocks are materialized under it, so their snapshots
+/// and ACCESS SHARE locks are registered before any horizon is computed or
+/// a stronger table lock is taken. A no-op off the store_mutex holder's
+/// writer section, or when the readers are already out.
+fn drainReaders() void {
+    if (!statement_writer or gate_held) return;
+    data_gate.lockWrite();
+    gate_held = true;
+    writer_active.store(true, .release);
+    next_reader_yield = monotonicClock() + reader_yield_interval_ns;
+    flushLazyBlocks();
 }
 
 fn unlockStore() void {
     if (mapped_table_epoch) |epoch| epoch.publish();
     if (parallel) {
-        writer_active.store(false, .release);
-        data_gate.unlockWrite();
+        if (gate_held) {
+            writer_active.store(false, .release);
+            data_gate.unlockWrite();
+        }
+        gate_held = false;
+        statement_writer = false;
     }
     if (parallel or store_locking) store_mutex.unlock();
 }
+/// The store_mutex holder's writer section (lockStore or lockWriter) is
+/// open on this thread, and whether it holds the readers out.
+threadlocal var statement_writer: bool = false;
+threadlocal var gate_held: bool = false;
 /// The exclusive lane a serve turn kept after a frame (Client.dispatch):
 /// its next frame runs on it without another reader drain. Released by
 /// releaseLane at the end of the turn, before anything else locks, and
@@ -2816,8 +2856,9 @@ fn releaseLane() void {
     maybeCheckpoint();
     unlockStore();
 }
-/// The store_mutex holder is between lockStore and unlockStore, including
-/// while it yields the data gate to readers at a checkpoint.
+/// The store_mutex holder holds the readers out (lockStore, or a statement
+/// writer after drainReaders), including while it yields the data gate to
+/// readers at a checkpoint. Lazy blocks read serialized meanwhile.
 var writer_active: std.atomic.Value(bool) = .init(false);
 /// Incremented whenever a writer materialized lazy blocks (other sessions
 /// were installed in the shared engine meanwhile).
@@ -2851,7 +2892,7 @@ var next_reader_yield: i64 = 0;
 fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
     pollWorkerInterrupts(context, id);
     const now = monotonicClock();
-    if (now < next_reader_yield) return;
+    if (!gate_held or now < next_reader_yield) return;
     next_reader_yield = now + reader_yield_interval_ns;
     _ = data_gate.yieldWrite();
 }
@@ -4037,6 +4078,9 @@ fn runInline(options: Options, listener: tcp.Socket) !void {
 }
 
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
+    // Statement writers run beside detached readers (lockWriter); the
+    // engine drains them before anything they could observe half done.
+    sql.reader_exclusion.hook = &drainReaders;
     reactor_count = options.workers;
     reactor_stats_enabled = options.reactor_stats;
     storage_stats_enabled = options.storage_stats;
