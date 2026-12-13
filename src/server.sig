@@ -412,6 +412,10 @@ const ReactorStats = struct {
     surplus_charges: u64 = 0,
     locality_samples: u64 = 0,
     locality_handoffs: u64 = 0,
+    /// Statements parsed before the writer section, and how many of them
+    /// the engine used (the rest were parsed again under the lock).
+    preparsed: u64 = 0,
+    preparse_used: u64 = 0,
 };
 /// Statements the reactor's read context parsed and bound, and requests it
 /// served from a retained PK plan, since its last report.
@@ -435,10 +439,10 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     const plans = readerCounts(reader);
     if (s.exclusive != 0) reportStorageStats();
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
-    var buffer: [768]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d}}}}}\n", .{
+    var buffer: [896]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d},\"preparsed\":{d},\"preparse_used\":{d}}}}}\n", .{
         index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
-        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs,
+        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs, s.preparsed, s.preparse_used,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -1287,6 +1291,30 @@ const Client = struct {
         };
     }
 
+    /// Parse the statements this turn's Binds will run before the writer
+    /// lock (the reactor's own storage): the writer section then binds
+    /// and runs them without parsing. The engine takes a preparsed
+    /// statement only for the same text and options, once.
+    fn preparse(self: *Client) usize {
+        if (comptime !preparse_enabled) return 0;
+        if (!parallel or self.protocol != .postgres) return 0;
+        const reactor = current_reactor orelse return 0;
+        const session = &self.session.postgres;
+        // Before the startup packet there is no session to render with.
+        if (!session.startup) return 0;
+        var texts: [preparse_slots][]const u8 = undefined;
+        const count = session.renderBinds(self.input[self.input_start..][0..self.input_len], &reactor.preparse_text, &texts);
+        var options = self.connection.store.database.parseOptions();
+        options.dialect = .postgres;
+        var parsed: usize = 0;
+        for (texts[0..count]) |text| {
+            Raw.preparse(&reactor.preparsed[parsed], text, options);
+            if (reactor.preparsed[parsed].ready) parsed += 1;
+        }
+        reactor_stats.preparsed += parsed;
+        return parsed;
+    }
+
     fn queuedSimpleQuery(self: *const Client) bool {
         return self.protocol == .postgres and self.session.postgres.queuedSimpleQuery();
     }
@@ -1319,7 +1347,11 @@ const Client = struct {
             return;
         }
         const flushes = lazy_flushes;
-        if (lane_held) lane_held = false else lockWriter();
+        if (lane_held) lane_held = false else {
+            const parsed = self.preparse();
+            lockWriter();
+            if (parsed != 0) installPreparsed(&self.connection.store.database, parsed);
+        }
         reactor_stats.exclusive += 1;
         // A writer entering the lane gave other sessions' lazy blocks their
         // transaction slots (flushLazyBlocks), installing their sessions.
@@ -2828,7 +2860,30 @@ fn drainReaders() void {
     flushLazyBlocks();
 }
 
+/// Hand the reactor's preparsed statements to the engine for this writer
+/// section (unlockStore takes them back).
+fn installPreparsed(database: *Raw, count: usize) void {
+    const reactor = current_reactor orelse return;
+    for (0..preparse_slots) |index| database.preparsed[index] = if (index < count) &reactor.preparsed[index] else null;
+    preparsed_database = database;
+    preparsed_installed = count;
+}
+
+const preparse_enabled = true;
+const preparse_slots = 2;
+/// The database whose preparsed slots this thread's writer section filled.
+threadlocal var preparsed_database: ?*Raw = null;
+threadlocal var preparsed_installed: usize = 0;
+
 fn unlockStore() void {
+    if (preparsed_database) |database| {
+        // The engine empties a slot it takes.
+        for (database.preparsed[0..preparsed_installed]) |entry| {
+            if (entry == null) reactor_stats.preparse_used += 1;
+        }
+        database.preparsed = .{ null, null };
+        preparsed_database = null;
+    }
     if (mapped_table_epoch) |epoch| epoch.publish();
     if (parallel) {
         if (gate_held) {
@@ -3779,6 +3834,10 @@ const Reactor = struct {
     set_built: i64 = 0,
     settled: bool = false,
     inline_listener: tcp.Socket = tcp.invalid_socket,
+    /// Statements this reactor's client parsed before its writer section
+    /// (Client.preparse), and the rendered text they were parsed from.
+    preparsed: [preparse_slots]Raw.Preparsed = .{ .{}, .{} },
+    preparse_text: [16384]u8 align(4) = undefined,
     inline_clients: usize = 0,
     /// Group commit: commits of this reactor's clients waiting for their
     /// flush, and the wakeup the flusher sends when one lands (the wait
