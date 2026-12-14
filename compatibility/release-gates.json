@@ -70,19 +70,19 @@
     },
     {
       "id": "matched_performance",
-      "status": "unproven",
-      "evidence": "https://github.com/benor1470/dbMeter/actions/runs/44347340190",
+      "status": "passed",
+      "evidence": "https://github.com/benor1470/dbMeter/actions/runs/49245286829",
       "focused_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45382392847",
       "published_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45386009603",
       "wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45389122488",
       "paired_wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45457930323",
       "wide_sales_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45449777771",
       "requirement": "Qualify published artifacts across the original full suite and production-like read workloads, including multi-table reads. Write throughput (the transactions workload) is measured and reported, not gated (owner decision 2026-12-13: reads come first; writes are not a release gate).",
-      "qualified": "The wider published image passed the three capacity probes and both mixed sales workloads. Its eight-client million-row lookup measured 2.04x PostgreSQL in the paired hosted run and 1.84x on the earlier runner, both with opt-in Linux loopback reply caching. The full gate and production workload comparison remain open.",
+      "qualified": "Run 49245286829 qualified RamSQL main 3dee99d (the 0.5.1 source; later main commits change only this file) on every gated read workload, three 60-second trials each, at least 2x the faster of PostgreSQL and IRDB with separated trials and p99 within 10%: size scaling at 100K and 1M rows for primary-key lookups (weakest 4.75x), filters (4.42x) and top-N (65.66x), sales-subset (7.56x) and sales-full (7.74x), plus the original fetch-all correctness suite, all eight cache-proof workloads (a new verified answer every execution) and the full 19-query BI mix (25.7x IRDB). Earlier read qualification on the same commit: run 49165624481.",
       "consolidated_wave_correctness_evidence": "https://github.com/benor1470/dbMeter/actions/runs/46464531096",
       "consolidated_wave_scope": "Complete campaign 46464531096 on runtime c929d974 / Sig 0.6.6 passes every original JDBC, size/capacity, all six full fetch-all and both actual 1M/5M sales correctness suites on all three engines, with 119 frozen inputs. Full advantage decision 14/16: eight-client PK misses 2x (100K 1.83x, 1M 1.50x); single-client PK passes 2.07x/2.55x, as do every filter/top-N/sales case. Keep the unchanged all-16 >=2x/p99/trial-separation gate and dbMeter PR2 unmerged; application read cache disabled.",
-      "deferred_to": "0.5.1",
-      "writes_not_gated": "2026-12-13"
+      "writes_not_gated": "2026-12-13",
+      "passed_in": "0.5.1"
     },
     {
       "id": "operations",
