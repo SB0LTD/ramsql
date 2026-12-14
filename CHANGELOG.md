@@ -9,6 +9,10 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 
 ## Unreleased
 
+- Server: a client is no longer closed as idle when its request arrived while
+  its reactor was running another client's long statement. The idle timeout
+  now counts from when the reactor resumed reading.
+
 ## 0.5.0 (2026-12-10)
 
 RamSQL 0.5.0 (PostgreSQL 18.7 protocol) is the first versioned release that is

@@ -10,6 +10,7 @@ from collections import deque
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -49,8 +50,9 @@ def startup_packet(user="ramsql"):
 
 class Server:
     test_workers = 1
-    def __init__(self, binary, idle_ms=30000, max_clients=16, max_query_work=0, extra_arguments=()):
+    def __init__(self, binary, idle_ms=30000, max_clients=16, max_query_work=0, extra_arguments=(), workers=None):
         self.binary = binary
+        self.workers = workers
         self.idle_ms = idle_ms
         self.max_clients = max_clients
         self.max_query_work = max_query_work
@@ -63,7 +65,7 @@ class Server:
         self.process = subprocess.Popen(
             [str(self.binary), "--serve", "--memory", "--insecure-local", "--protocol", "postgres", "--port", "0",
              "--idle-ms", str(self.idle_ms), "--max-clients", str(self.max_clients),
-             "--workers", str(min(self.test_workers,self.max_clients)),
+             "--workers", str(self.workers or min(self.test_workers,self.max_clients)),
              *(["--max-query-work", str(self.max_query_work)] if self.max_query_work else []), *self.extra_arguments],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
         )
@@ -764,6 +766,63 @@ def seed_control_query(pg):
         pg.ok("INSERT INTO running_work VALUES " + values)
 
 
+def test_idle_after_held_reactor(binary):
+    # A UNIQUE-checked bulk insert holds the store, and with it the reactor
+    # (--workers 1), for over 2 s. Clients that connect meanwhile have their
+    # startup unread until the reactor resumes: that time is not theirs, so
+    # they log in and are answered instead of being closed as idle. Once the
+    # reactor runs again, a silent client is still closed after --idle-ms.
+    with Server(binary, idle_ms=1000, max_clients=8, workers=1, extra_arguments=("--table-rows", "65536")) as server:
+        holder = PG(server.raw())
+        waiters = []
+        try:
+            holder.sock.settimeout(300)
+            holder.startup()
+            # The unique check scans the versions per inserted row (quadratic
+            # once past fixed costs): double a timed insert until it takes
+            # 0.5 s, then size the held insert for about 4 s.
+            probe = 1000
+            while True:
+                holder.ok("CREATE TABLE held_probe (a INT UNIQUE, b INT)")
+                started = time.monotonic()
+                holder.ok(f"INSERT INTO held_probe SELECT i, i FROM generate_series(1, {probe}) i")
+                base = time.monotonic() - started
+                holder.ok("DROP TABLE held_probe")
+                if base >= 0.5 or probe >= 32000:
+                    break
+                probe *= 2
+            size = min(60000, math.ceil(probe * math.sqrt(4.0 / max(base, 0.001))))
+            holder.ok("CREATE TABLE held_work (a INT UNIQUE, b INT)")
+            held = time.monotonic()
+            holder.sock.sendall(query_packet(f"INSERT INTO held_work SELECT i, i FROM generate_series(1, {size}) i"))
+            time.sleep(0.2)
+            for _ in range(4):
+                waiter = PG(server.raw())
+                waiter.sock.settimeout(300)
+                waiter.sock.sendall(startup_packet())
+                waiters.append(waiter)
+            messages = holder.ready()
+            check(not errors(messages), f"held statement failed: {errors(messages)!r}")
+            held = time.monotonic() - held
+            check(held > 2.5, f"the statement held its reactor for only {held:.2f} s ({size} rows)")
+            for index, waiter in enumerate(waiters):
+                try:
+                    messages = waiter.ready()
+                    check(not errors(messages), f"waiter {index} login: {errors(messages)!r}")
+                    waiter.ok("SELECT 42", [["42"]])
+                except (EOFError, ConnectionResetError, ConnectionAbortedError):
+                    raise AssertionError(f"waiter {index}: a connection made while the reactor was held "
+                                         f"{held:.1f} s was closed as idle")
+            time.sleep(2.5)
+            for waiter in waiters:
+                expect_closed(waiter)
+        finally:
+            for waiter in waiters:
+                waiter.close(False)
+            holder.close(False)
+        live_probe(server)
+
+
 def test_running_query_controls(binary):
     slow = SLOW_CONTROL_QUERY
     with Server(binary, max_clients=1) as server:
@@ -1262,6 +1321,8 @@ def main():
         check(pool_server.process.poll() is None, f"pool server exited: {list(pool_server.errors)!r}")
         cases += 1
     test_idle_expiry(binary)
+    cases += 1
+    test_idle_after_held_reactor(binary)
     cases += 1
     test_temporal_read_routing(binary)
     cases += 1
