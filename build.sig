@@ -74,7 +74,7 @@ const sql_options = [_]SqlOption{
     .{ .name = "notify-payload-bytes", .field = "notify_payload_bytes", .help = "NOTIFY payload bytes (also bounded by -Dtext-bytes)", .default = 0, .min = 16, .max = 8000 },
     .{ .name = "advisory-locks", .field = "advisory_locks", .help = "Advisory-lock keys held or awaited, all sessions", .default = 4096, .min = 1, .max = 65535 },
     .{ .name = "share-holders", .field = "share_holders", .help = "Holders of one locked row or advisory key", .default = 32, .min = 1, .max = 255 },
-    .{ .name = "temp-relations", .field = "temp_relations", .help = "Temporary relations per session", .default = 16, .min = 1, .max = 255 },
+    .{ .name = "temp-relations", .field = "temp_relations", .help = "Temporary relations per session", .default = 255, .min = 1, .max = 255 },
     .{ .name = "json-depth", .field = "json_depth", .help = "JSON nesting depth", .default = 64, .min = 1, .max = 1024 },
     .{ .name = "numeric-digits", .field = "numeric_digits", .help = "NUMERIC significant digits (1..76)", .default = 64, .min = 1, .max = 76 },
     .{ .name = "jsonpath-nodes", .field = "jsonpath_nodes", .help = "Nodes of one parsed jsonpath", .default = 512, .min = 16, .max = 65534 },

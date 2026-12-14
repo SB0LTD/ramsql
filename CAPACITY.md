@@ -266,7 +266,7 @@ them. To build for small machines, lower the three options together:
 | `-Dcatalog-objects` | 512 | Roles, memberships, grants, owners, policies, comments, types and other catalog-object versions, including dead ones until reclaimed. Each one adds about 4 KiB to every client's result buffer and 12 KiB to its response buffer, so it stays modest | 54000 |
 | `-Dobject-text-bytes` | 1,024 | One catalog object's text: a policy's expressions, an enum's labels, a comment (a comment literal is also bounded by `-Dtext-bytes`) | 54000 |
 | `-Dpolicy-roles` | 16 | Roles one policy names | 54000 |
-| `-Dtemp-relations` | 16 | Temporary relations per session (they also use table slots) | 54000 |
+| `-Dtemp-relations` | 255 | Temporary relations per session (a count only: they use table slots like other relations, so nothing is reserved per session) | 54000 |
 
 Every transaction slot (clients + 2) can hold a temporary schema, so idle
 pooled sessions never lock others out of temporary tables.
