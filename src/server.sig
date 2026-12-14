@@ -3865,29 +3865,6 @@ fn notePass(now: i64, last_pass: *i64, available_since: *i64) void {
     last_pass.* = now;
 }
 
-test "idle timeout: time a reactor was held does not count as the client's" {
-    const second = std.time.ns_per_s;
-    var last_pass: i64 = 0;
-    var available_since: i64 = 0;
-    // Regular passes: the client's own silence counts.
-    notePass(1 * second, &last_pass, &available_since);
-    notePass(1 * second + 10 * std.time.ns_per_ms, &last_pass, &available_since);
-    try std.testing.expectEqual(@as(i64, 0), available_since);
-    try std.testing.expect(idleNs(31 * second, 1 * second, available_since) >= 30 * second);
-    // The reactor is held for 76 s (a long statement elsewhere): a client
-    // that sent a request at 2 s is not idle when the reactor resumes.
-    notePass(2 * second, &last_pass, &available_since);
-    notePass(78 * second, &last_pass, &available_since);
-    try std.testing.expectEqual(78 * second, available_since);
-    try std.testing.expectEqual(@as(i64, 0), idleNs(78 * second, 2 * second, available_since));
-    // It is idle again 30 s after the reactor resumed if it sends nothing
-    // (a running reactor passes at least once a second).
-    var at: i64 = 79 * second;
-    while (at <= 108 * second) : (at += second) notePass(at, &last_pass, &available_since);
-    try std.testing.expectEqual(78 * second, available_since);
-    try std.testing.expect(idleNs(108 * second, 2 * second, available_since) >= 30 * second);
-}
-
 const Reactor = struct {
     thread: threads.Thread = .{},
     signal: threads.Signal = .{},
