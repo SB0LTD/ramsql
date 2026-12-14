@@ -3846,12 +3846,58 @@ const Placement = if (locality_available) struct {
 } else void;
 var placement: Placement = if (locality_available) .{} else {};
 
+/// A reactor pass that begins this long after the previous one was held
+/// (by a long statement it ran, or behind the store lock), not waiting on
+/// its sockets: every socket wait is bounded far below this.
+const reactor_held_ns: i64 = 2 * std.time.ns_per_s;
+
+/// The time a client has been idle as its reactor could observe it. While
+/// the reactor was held it read no socket, so a request that arrived then
+/// is still unread: that time is the reactor's, not the client's, and the
+/// idle timeout restarts when the reactor resumes (`available_since`).
+fn idleNs(now: i64, touched: i64, available_since: i64) i64 {
+    return now - @max(touched, available_since);
+}
+
+/// Updates `available_since` at the start of a reactor pass.
+fn notePass(now: i64, last_pass: *i64, available_since: *i64) void {
+    if (last_pass.* != 0 and now - last_pass.* > reactor_held_ns) available_since.* = now;
+    last_pass.* = now;
+}
+
+test "idle timeout: time a reactor was held does not count as the client's" {
+    const second = std.time.ns_per_s;
+    var last_pass: i64 = 0;
+    var available_since: i64 = 0;
+    // Regular passes: the client's own silence counts.
+    notePass(1 * second, &last_pass, &available_since);
+    notePass(1 * second + 10 * std.time.ns_per_ms, &last_pass, &available_since);
+    try std.testing.expectEqual(@as(i64, 0), available_since);
+    try std.testing.expect(idleNs(31 * second, 1 * second, available_since) >= 30 * second);
+    // The reactor is held for 76 s (a long statement elsewhere): a client
+    // that sent a request at 2 s is not idle when the reactor resumes.
+    notePass(2 * second, &last_pass, &available_since);
+    notePass(78 * second, &last_pass, &available_since);
+    try std.testing.expectEqual(78 * second, available_since);
+    try std.testing.expectEqual(@as(i64, 0), idleNs(78 * second, 2 * second, available_since));
+    // It is idle again 30 s after the reactor resumed if it sends nothing
+    // (a running reactor passes at least once a second).
+    var at: i64 = 79 * second;
+    while (at <= 108 * second) : (at += second) notePass(at, &last_pass, &available_since);
+    try std.testing.expectEqual(78 * second, available_since);
+    try std.testing.expect(idleNs(108 * second, 2 * second, available_since) >= 30 * second);
+}
+
 const Reactor = struct {
     thread: threads.Thread = .{},
     signal: threads.Signal = .{},
     reader:Reader=.{},
     index: usize = 0,
     idle_ms: u32 = 30000,
+    /// Start of the previous pass, and when the reactor last resumed after
+    /// being held (idleNs).
+    last_pass: i64 = 0,
+    available_since: i64 = 0,
     locality_enabled: bool = false,
     idle_priority: bool = false,
     locality_sample_at: i64 = 0,
@@ -4006,6 +4052,7 @@ const Reactor = struct {
             var poll_timeout_ms: u32 = 10;
             const now = sig.os.clockMonotonicNs();
             pass_clock = now;
+            notePass(now, &self.last_pass, &self.available_since);
             if (local_admission) monitorTick(now);
             // Steady state: the last pass answered every request on the
             // fused read path and left each connection settled (no input,
@@ -4088,7 +4135,7 @@ const Reactor = struct {
                     if (!client.activeAfterService()) continue;
                     client.noteLocalActivity(now);
                     if (client.blocked) client.touched = now;
-                    if (now-client.touched >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now)) {
+                    if (idleNs(now, client.touched, self.available_since) >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now)) {
                         client.close();
                         _ = client.activeAfterService();
                         continue;
@@ -6167,7 +6214,10 @@ fn runServer(requested: Options) !void {
     // exceed the bounded accept batch stay readable on the next poll. The
     // separate execution hook still accepts CancelRequests during long SQL.
     var listener_ready: [listening.max_listeners]bool = @splat(true);
+    var last_pass: i64 = 0;
+    var available_since: i64 = 0;
     while (true) {
+        notePass(sig.os.clockMonotonicNs(), &last_pass, &available_since);
         const stopping = shuttingDown(sig.os.clockMonotonicNs());
         // Bound accept work so connection churn cannot monopolize the reactor.
         for (listeners[0..count], protocols[0..count], listener_ready[0..count]) |listener, protocol, ready| {
@@ -6212,7 +6262,7 @@ fn runServer(requested: Options) !void {
             client.noteLocalActivity(now);
             // The idle timeout does not apply while a statement waits.
             if (client.blocked) client.touched = now;
-            if (now - client.touched >= @as(i64, options.idle_ms) * 1000000 or client.loginExpired(now)) {
+            if (idleNs(now, client.touched, available_since) >= @as(i64, options.idle_ms) * 1000000 or client.loginExpired(now)) {
                 client.close();
                 continue;
             }
