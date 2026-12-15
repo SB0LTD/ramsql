@@ -107,7 +107,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const runtime_path = try libPath(ctx.sig_lib_dir[0..ctx.sig_lib_dir_len], "/sig/sig.sig", &runtime_buf);
     var sql_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const sql_path = try zpm.modulePath("src/core/sql.sig", &sql_buf);
-    _ = try ctx.addModule("sql", sql_path);
+    // zpm's sql reads its normalization tables through zpm's unicode module
+    // (one module owns them), so the sql module must be given that import.
+    var unicode_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const unicode_path = try zpm.modulePath("src/core/unicode/unicode.sig", &unicode_buf);
+    _ = try ctx.addModule("unicode", unicode_path);
+    const sql_module = try ctx.addModule("sql", sql_path);
+    try ctx.addImport(sql_module, "unicode", unicode_path);
     var pg_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     var mysql_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     var tds_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
