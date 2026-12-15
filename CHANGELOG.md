@@ -12,6 +12,9 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 - Server: a client is no longer closed as idle when its request arrived while
   its reactor was running another client's long statement. The idle timeout
   now counts from when the reactor resumed reading.
+- Capacity: `-Dtemp-relations` defaults to 255 (was 16). It only counts a
+  session's temporary relations, which use table slots like any other, so it
+  reserves nothing; 16 refused temporary tables PostgreSQL accepts.
 
 ## 0.5.0 (2026-12-10)
 
