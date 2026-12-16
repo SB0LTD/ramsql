@@ -15,6 +15,14 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 - Capacity: `-Dtemp-relations` defaults to 255 (was 16). It only counts a
   session's temporary relations, which use table slots like any other, so it
   reserves nothing; 16 refused temporary tables PostgreSQL accepts.
+- PostgreSQL compatibility (zpm d3a4dc55): geometric operators and long
+  paths/polygons; to_char, to_timestamp, to_date and to_number ported from
+  PostgreSQL; zone abbreviations; JSON named arguments, JSON() and jsonpath
+  scanning; MERGE and INSERT ... ON CONFLICT through updatable views and on
+  tables, with PostgreSQL's errors; RETURNING OLD/NEW; CREATE TABLE ... WITH
+  storage parameters; operator families and classes, text search objects,
+  conversions and languages; long tsvector/tsquery values; join fixes,
+  including a LATERAL aggregate that returned rows instead of an error.
 
 ## 0.5.0 (2026-12-10)
 
