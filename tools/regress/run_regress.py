@@ -110,6 +110,7 @@ def main():
     parser.add_argument("--regress-dir", required=True, help="postgresql-18.7/src/test/regress")
     parser.add_argument("--work", default="regress-work")
     parser.add_argument("--ramsql-arg", action="append", default=[])
+    parser.add_argument("--tsearch-data", help="PostgreSQL's share/tsearch_data; copied to <work>/tsearch_data, where RamSQL opens dictionary files")
     parser.add_argument("--report", help="write the JSON report here")
     parser.add_argument("--compare-only", action="store_true", help="re-compare an existing run in --work")
     args = parser.parse_args()
@@ -126,12 +127,14 @@ def main():
     if not args.compare_only:
         shutil.rmtree(work, ignore_errors=True)
         (work / "lib").mkdir(parents=True)
+        if args.tsearch_data:
+            shutil.copytree(args.tsearch_data, work / "tsearch_data")
         port = free_port()
         log = (work / "ramsql.log").open("wb")
         server = subprocess.Popen([str(Path(args.binary).resolve()), "--serve", "--data", str(work / "ramsql.wal"),
                                    "--create-data", "--port", str(port), "--mysql-port", "0", "--mssql-port", "0",
                                    "--insecure-local", "--capacity", "auto", *args.ramsql_arg],
-                                  stdout=log, stderr=subprocess.STDOUT)
+                                  stdout=log, stderr=subprocess.STDOUT, cwd=work)
         try:
             deadline = time.monotonic() + 60
             while True:
