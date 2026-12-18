@@ -29,6 +29,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SCOPE = ROOT / "compatibility" / "regress-scope.json"
 ROWS = re.compile(r"^\(\d+ rows?\)$")
 EXPLAIN = re.compile(r"^\s*explain\b", re.IGNORECASE)
+# The suite's helper functions that run EXPLAIN and return (filtered) plan text or planner row estimates.
+PLAN_WRAPPER = re.compile(r"^\s*\(?\s*select\b.*\b(check_estimated_rows|explain_[a-z_]+)\s*\(", re.IGNORECASE)
 ERROR_TAIL = re.compile(r"^(DETAIL|HINT|CONTEXT|LINE \d+|QUERY|WHERE):?|^\s*\^$")
 
 
@@ -39,13 +41,13 @@ def free_port():
 
 
 def mask_explain(lines):
-    """Drop the output block of each EXPLAIN statement (statement text stays)."""
+    """Drop the output block of each EXPLAIN statement, or SELECT of a plan helper (statement text stays)."""
     out, index = [], 0
     while index < len(lines):
         line = lines[index]
         out.append(line)
         index += 1
-        if not EXPLAIN.match(line):
+        if not (EXPLAIN.match(line) or PLAN_WRAPPER.match(line)):
             continue
         # The echoed statement continues until a line ending with ';'.
         while not line.rstrip().endswith(";") and index < len(lines):
