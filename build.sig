@@ -51,7 +51,7 @@ const sql_options = [_]SqlOption{
     .{ .name = "table-constraints", .field = "table_constraints", .help = "CHECK, UNIQUE and composite PRIMARY KEY constraints per table", .default = 32, .min = 1, .max = 255 },
     .{ .name = "constraint-modes", .field = "constraint_modes", .help = "SET CONSTRAINTS names per transaction", .default = 32, .min = 1, .max = 1024 },
     .{ .name = "savepoints", .field = "savepoints", .help = "Savepoints per transaction", .default = 64, .min = 1, .max = 4096 },
-    .{ .name = "sequences", .field = "sequences", .help = "Sequences, including SERIAL and IDENTITY columns (default 2 x tables, 64..255; ZPM write sets name a sequence in a byte)", .default = 0, .min = 1, .max = 255 },
+    .{ .name = "sequences", .field = "sequences", .help = "Sequences, including SERIAL and IDENTITY columns (default 2 x tables, 64..1024; at most 65535: ZPM write sets name a sequence in 16 bits)", .default = 0, .min = 1, .max = 65535 },
     .{ .name = "expansion-bytes", .field = "expansion_bytes", .help = "View, inheritance and partition expansion text per statement (and one view definition)", .default = 65534, .min = 4096, .max = 65534 },
     .{ .name = "copy-line-bytes", .field = "copy_line_bytes", .help = "COPY FROM data row bytes each connection holds inline (default fits a full-width row escaped, at most 64 KiB; longer rows borrow pages)", .default = 0, .min = 1024, .max = 16777216 },
     .{ .name = "routines", .field = "routines", .help = "Function and procedure versions", .default = 255, .min = 1, .max = 255 },
@@ -233,7 +233,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     var capacity_buf: [8192]u8 = undefined;
     var capacity_len: usize = 0;
     inline for (sql_options) |item| {
-        const derived: usize = if (comptime std.mem.eql(u8, item.field, "sequences")) @min(255, @max(64, 2 * tables))
+        const derived: usize = if (comptime std.mem.eql(u8, item.field, "sequences")) @min(1024, @max(64, 2 * tables))
             else if (comptime std.mem.eql(u8, item.field, "copy_line_bytes")) @max(8192, @min(65536, columns * (2 * text_bytes + 8) + 64))
             else if (comptime std.mem.eql(u8, item.field, "notify_payload_bytes")) @min(8000, @max(256, text_bytes))
             else item.default;

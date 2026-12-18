@@ -321,9 +321,12 @@ const config: sql.Config = storageConfig(.{
     .rollup_columns = profile.rollup_columns,
 });
 comptime {
-    // ZPM write sets name a sequence in a byte: past 255 tables, SERIAL and
-    // IDENTITY columns share the 255 sequence slots.
+    // SERIAL and IDENTITY columns take sequence slots: at least one per
+    // table up to 255. ZPM names a sequence slot in 16 bits (zpm r7/seq16),
+    // so -Dsequences reaches 65535; the default is 2 x tables, 64..1024
+    // (each session keeps a currval entry per slot).
     if (profile.sequences < @min(profile.tables, 255)) @compileError("-Dsequences must be at least min(-Dtables, 255) (SERIAL / IDENTITY per table)");
+    if (profile.sequences > 65535) @compileError("-Dsequences must be at most 65535 (ZPM write sets name a sequence slot in 16 bits)");
 }
 
 fn storageConfig(defaults: sql.Config) sql.Config {

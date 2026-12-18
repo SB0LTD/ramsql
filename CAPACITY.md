@@ -257,7 +257,7 @@ them. To build for small machines, lower the three options together:
 | `-Dschemas` | 64 (max 255) | User schemas | 54000 |
 | `-Dtable-indexes` | 8 (max 64) | Secondary indexes per table. Each binds index storage in every table slot: about 0.5 MB per index per slot at 8,192 versions | 54000 (IndexCapacity) |
 | `-Dtable-constraints` | 32 | CHECK, UNIQUE and composite PRIMARY KEY constraints per table | 54000 |
-| `-Dsequences` | 2 x tables, 64..255 (at least tables up to 255) | Sequences, including SERIAL and IDENTITY columns | 54000 |
+| `-Dsequences` | 2 x tables, 64..1024 (at least tables up to 255; at most 65535) | Sequences, including SERIAL and IDENTITY columns | 54000 |
 | `-Droutines` / `-Dtriggers` / `-Drules` / `-Dcasts` | 255 / 255 / 128 / 64 (max 255) | Function and procedure, trigger, rule and cast versions | 54000 |
 | `-Droutine-bytes` | 4,096 | A routine body, trigger WHEN or rule qualification. Stack use per nesting level scales with it | 54000 |
 | `-Droutine-depth` | 16 | Nested routine calls and trigger firings | 54001 |

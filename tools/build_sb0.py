@@ -179,7 +179,7 @@ def server_profile(overrides):
         name, field = match.group(1), match.group(2)
         default, low, high = (int(match.group(i)) for i in (3, 4, 5))
         if field == "sequences":
-            default = min(255, max(64, 2 * tables))
+            default = min(1024, max(64, 2 * tables))
         elif field == "copy_line_bytes":
             default = max(8192, min(65536, columns * (2 * text_bytes + 8) + 64))
         elif field == "notify_payload_bytes":
