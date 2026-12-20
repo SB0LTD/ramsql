@@ -3,8 +3,8 @@
 Runs PostgreSQL's unchanged pg_regress parallel_schedule against a RamSQL server,
 then requires every in-scope file (compatibility/regress-scope.json) to match one
 of PostgreSQL's expected outputs exactly, after the scope file's masks are applied
-to both sides. Out-of-scope files still run, because later files use what they
-create.
+to both sides (EXPLAIN output; row order of results without a top-level ORDER BY).
+Out-of-scope files still run, because later files use what they create.
 
     sig build -Dregress-helpers=true -Doptimize=ReleaseSafe
     python tools/regress/run_regress.py --binary sig-out/bin/ramsql \
@@ -93,6 +93,97 @@ def mask_explain(lines):
     return out
 
 
+SEPARATOR = re.compile(r"^-+(\+-+)*$")
+STATEMENT_NOISE = re.compile(r"^(NOTICE|WARNING|INFO|DETAIL|HINT|CONTEXT):")
+ORDER_BY = re.compile(r"\border\s+by\b", re.IGNORECASE)
+
+
+def top_level_sql(text):
+    """Statement text with string literals, comments and every parenthesised part removed."""
+    text = re.sub(r"--[^\n]*", " ", text)
+    text = re.sub(r"'(?:[^']|'')*'", "''", text)
+    text = re.sub(r"\$([A-Za-z_]*)\$.*?\$\1\$", " ", text, flags=re.DOTALL)
+    while True:
+        stripped = re.sub(r"\([^()]*\)", " ", text)
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def statement_before(lines, header):
+    """Echoed statement text of the result table whose header is lines[header], or None (meta-command output)."""
+    end = header - 1
+    while end >= 0 and (not lines[end].strip() or STATEMENT_NOISE.match(lines[end])):
+        end -= 1
+    if end < 0 or not lines[end].rstrip().endswith(";"):
+        return None
+    start = end
+    while start > 0:
+        previous = lines[start - 1]
+        if (not previous.strip() or previous.rstrip().endswith(";") or ROWS.match(previous)
+                or previous.startswith(("ERROR:", "\\")) or STATEMENT_NOISE.match(previous)):
+            break
+        start -= 1
+    return "\n".join(lines[start:end + 1])
+
+
+def is_table_header(header, separator):
+    """psql's aligned header: the separator's '+' sit under the header's '|', and the header is no SQL comment."""
+    if not SEPARATOR.match(separator) or not header.strip() or header.lstrip().startswith("--"):
+        return False
+    if len(header.rstrip()) > len(separator):
+        return False
+    return all(position < len(header) and header[position] == "|"
+               for position, char in enumerate(separator) if char == "+")
+
+
+def unordered_tables(lines):
+    """(first data line, end) of each result table whose statement has no top-level ORDER BY.
+
+    PostgreSQL promises no row order without ORDER BY, and RamSQL keeps an updated
+    row in its slot where PostgreSQL's heap appends it (owner's decision 2026-12-20:
+    such tables compare as row multisets; every run reports how many it reordered)."""
+    tables, index = [], 1
+    while index < len(lines):
+        if is_table_header(lines[index - 1], lines[index]):
+            end = index + 1
+            while end < len(lines) and lines[end] and not ROWS.match(lines[end]):
+                end += 1
+            if end < len(lines) and ROWS.match(lines[end]):
+                statement = statement_before(lines, index - 1)
+                if statement is not None and not ORDER_BY.search(top_level_sql(statement)):
+                    tables.append((index + 1, end))
+                index = end
+        index += 1
+    return tables
+
+
+def table_rows(lines, start, end):
+    """Rows of a result table; a row psql wraps ('+' at the end of a line) stays one row."""
+    rows, current = [], []
+    for line in lines[start:end]:
+        current.append(line)
+        if not line.endswith("+"):
+            rows.append(tuple(current))
+            current = []
+    if current:
+        rows.append(tuple(current))
+    return rows
+
+
+def mask_row_order(lines):
+    """Sort the rows of every unordered result table; returns (lines, sorted tables' original rows)."""
+    out, originals, previous = [], [], 0
+    for start, end in unordered_tables(lines):
+        rows = table_rows(lines, start, end)
+        out.extend(lines[previous:start])
+        out.extend(line for row in sorted(rows) for line in row)
+        originals.append(rows)
+        previous = end
+    out.extend(lines[previous:])
+    return out, originals
+
+
 def expected_files(regress_dir, name):
     expected = Path(regress_dir) / "expected"
     first = expected / f"{name}.out"
@@ -103,17 +194,22 @@ def expected_files(regress_dir, name):
 def compare(regress_dir, results_dir, name):
     result_path = Path(results_dir) / f"{name}.out"
     if not result_path.exists():
-        return "missing", 0.0
-    result = mask_explain(result_path.read_text(errors="replace").splitlines())
-    best = 0.0
+        return "missing", 0.0, 0
+    result, result_tables = mask_row_order(mask_explain(result_path.read_text(errors="replace").splitlines()))
+    best, best_reordered = 0.0, 0
     for path in expected_files(regress_dir, name):
-        expected = mask_explain(path.read_text(errors="replace").splitlines())
+        expected, expected_tables = mask_row_order(mask_explain(path.read_text(errors="replace").splitlines()))
+        # Tables the rule reordered: same rows as PostgreSQL's table in the same place, other order.
+        reordered = sum(1 for mine, theirs in zip(result_tables, expected_tables)
+                        if mine != theirs and sorted(mine) == sorted(theirs))
         if expected == result:
-            return "match", 1.0
+            return "match", 1.0, reordered
         matcher = difflib.SequenceMatcher(None, expected, result, autojunk=False)
         matched = sum(block.size for block in matcher.get_matching_blocks())
-        best = max(best, matched / max(1, len(expected)))
-    return "differs", best
+        share = matched / max(1, len(expected))
+        if share > best:
+            best, best_reordered = share, reordered
+    return "differs", best, best_reordered
 
 
 def schedule_tests(regress_dir):
@@ -195,18 +291,19 @@ def main():
     if args.compare_only:
         regress_helpers = None
     files, matched_in_scope, in_scope = {}, 0, 0
-    total_share = 0.0
+    total_share, reordered_tables = 0.0, 0
     for name in tests:
-        status, share = compare(regress_dir, work / "results", name)
+        status, share, reordered = compare(regress_dir, work / "results", name)
         scoped = name not in out_of_scope
-        files[name] = dict(status=status, share=round(share, 4), in_scope=scoped)
+        files[name] = dict(status=status, share=round(share, 4), in_scope=scoped, row_order_masked=reordered)
         if scoped:
             in_scope += 1
             total_share += share
             matched_in_scope += status == "match"
+            reordered_tables += reordered
     report = dict(suite=scope["suite"], regress_helpers=regress_helpers, in_scope=in_scope, out_of_scope=len(out_of_scope),
                   in_scope_matching=matched_in_scope, in_scope_line_share=round(total_share / max(1, in_scope), 4),
-                  passed=matched_in_scope == in_scope, files=files)
+                  row_order_masked_tables=reordered_tables, passed=matched_in_scope == in_scope, files=files)
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
     print(json.dumps({key: value for key, value in report.items() if key != "files"}))
