@@ -75,7 +75,7 @@ const sql_options = [_]SqlOption{
     .{ .name = "advisory-locks", .field = "advisory_locks", .help = "Advisory-lock keys held or awaited, all sessions", .default = 4096, .min = 1, .max = 65535 },
     .{ .name = "share-holders", .field = "share_holders", .help = "Holders of one locked row or advisory key", .default = 32, .min = 1, .max = 255 },
     .{ .name = "temp-relations", .field = "temp_relations", .help = "Temporary relations per session", .default = 255, .min = 1, .max = 255 },
-    .{ .name = "json-depth", .field = "json_depth", .help = "JSON nesting depth", .default = 64, .min = 1, .max = 1024 },
+    .{ .name = "json-depth", .field = "json_depth", .help = "JSON nesting depth (PostgreSQL has no fixed limit; its regression suite parses 100 levels)", .default = 128, .min = 1, .max = 1024 },
     .{ .name = "numeric-digits", .field = "numeric_digits", .help = "NUMERIC significant digits (1..76)", .default = 64, .min = 1, .max = 76 },
     .{ .name = "jsonpath-nodes", .field = "jsonpath_nodes", .help = "Nodes of one parsed jsonpath", .default = 512, .min = 16, .max = 65534 },
     .{ .name = "list-keys", .field = "list_keys", .help = "GROUP BY, ORDER BY, DISTINCT ON and WITH TIES keys of one query block", .default = 64, .min = 1, .max = 1024 },

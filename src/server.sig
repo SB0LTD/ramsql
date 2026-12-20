@@ -5791,19 +5791,77 @@ fn isWritableTemplate(name: []const u8) bool {
     return writable_template_id != null and std.mem.eql(u8, name, writable_template.name);
 }
 
+/// The role a cluster utility statement runs as, in its database's role
+/// catalog (roles are per database store), with PostgreSQL's checks.
+const ClusterActor = struct {
+    database: *Raw,
+    user: u32,
+    flags: u32,
+
+    // zpm catalog_objects' pg_authid attribute bits.
+    const role_superuser: u32 = 1;
+    const role_createdb: u32 = 8;
+
+    fn of(connection: *DB) ClusterActor {
+        const session = &connection.engine_session;
+        const user = if (session.values.role != 0) session.values.role else session.sessionUser();
+        const database = &connection.store.database;
+        return .{ .database = database, .user = user, .flags = database.catalog_objects.roleFlags(user, .{ .csn = database.csn }) orelse 0 };
+    }
+
+    /// superuser()
+    fn superuser(self: ClusterActor) bool {
+        return self.flags & role_superuser != 0;
+    }
+
+    /// have_createdb_privilege()
+    fn createdb(self: ClusterActor) bool {
+        return self.superuser() or self.flags & role_createdb != 0;
+    }
+
+    /// object_ownercheck: a superuser, or has_privs_of_role(user, owner).
+    fn owns(self: ClusterActor, owner: u32) bool {
+        return self.superuser() or self.database.catalog_objects.memberOf(self.user, owner, true, .{ .csn = self.database.csn });
+    }
+
+    /// check_can_set_role's test (member_can_set_role).
+    fn canSetRole(self: ClusterActor, role: u32) bool {
+        return self.superuser() or self.database.catalog_objects.membershipPath(self.user, role, .set, .{ .csn = self.database.csn });
+    }
+
+    fn roleNamed(self: ClusterActor, name: []const u8) ?u32 {
+        return self.database.catalog_objects.roleByName(name, .{ .csn = self.database.csn });
+    }
+
+    /// `err` described with PostgreSQL's text for the client.
+    fn raise(self: ClusterActor, comptime err: anytype, comptime format: []const u8, args: anytype) @TypeOf(err) {
+        _ = self.database.raiseWith(err).message(format, args);
+        return err;
+    }
+
+    fn denied(self: ClusterActor, comptime format: []const u8, args: anytype) @TypeOf(error.InsufficientPrivilege) {
+        return self.raise(error.InsufficientPrivilege, format, args);
+    }
+};
+
 fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anyerror!?[]const u8 {
     const command = (try Raw.parseDatabaseCommand(source, .{})) orelse return null;
     const client: *Client = @ptrCast(@alignCast(context));
     const binding = client.database_binding orelse return error.AdmissionDenied;
-    if (connection.engine_session.values.role != 0) return error.AdmissionDenied;
-    // The cluster's databases all belong to the bootstrap superuser: only
-    // its sessions create, drop or re-own them (a login of another role,
-    // superuser or not, is refused).
-    if (connection.engine_session.sessionUser() != cluster_owner) return error.InsufficientPrivilege;
     if (connection.transactionStatus() != 'I') return error.ActiveSqlTransaction;
     if (cluster_catalog.failed) return error.WriterPoisoned;
+    // PostgreSQL's dbcommands.c checks, against GetUserId() (SET ROLE's
+    // role, else the session user) in this database's role catalog. The
+    // cluster's databases all belong to the bootstrap superuser and it
+    // stores no other owner: what PostgreSQL would let another role own
+    // stays 0A000 once its privilege checks pass.
+    const actor = ClusterActor.of(connection);
     switch (command) {
         .create => |create| {
+            // createdb: have_createdb_privilege, then check_can_set_role
+            // with the caller as the new database's owner.
+            if (!actor.createdb()) return actor.denied("permission denied to create database", .{});
+            if (actor.user != cluster_owner) return error.UnsupportedStatement;
             const name = create.name.slice();
             if (std.mem.eql(u8, name, pristine_template.name) or isWritableTemplate(name) or cluster_registry.lookup(name) != null)
                 return error.DuplicateDatabase;
@@ -5813,17 +5871,33 @@ fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anye
             return "CREATE DATABASE";
         },
         .alter_owner => |change| {
-            const owner = if (isWritableTemplate(change.name.slice())) writable_template.owner else
-                (cluster_registry.lookup(change.name.slice()) orelse return error.DatabaseNotFound).owner;
-            // This cluster stores one owner. An archive may restate it.
-            if (owner != cluster_owner or !std.mem.eql(u8, change.owner.slice(), sql.bootstrap_role_name))
-                return error.UnsupportedStatement;
-            return "ALTER DATABASE";
+            // ExecAlterOwnerStmt resolves the new owner (42704) before
+            // AlterDatabaseOwner looks up the database.
+            const new_owner = actor.roleNamed(change.owner.slice()) orelse
+                return actor.raise(error.UndefinedObject, "role \"{s}\" does not exist", .{change.owner.slice()});
+            const name = change.name.slice();
+            const owner = if (isWritableTemplate(name)) writable_template.owner else
+                if (std.mem.eql(u8, name, pristine_template.name) and pristineTemplateAvailable()) pristine_template.owner else
+                (cluster_registry.lookup(name) orelse return actor.raise(error.DatabaseNotFound, "database \"{s}\" does not exist", .{name})).owner;
+            // The same owner succeeds without checks (an archive restates it).
+            if (owner == new_owner) return "ALTER DATABASE";
+            if (!actor.owns(owner)) return actor.denied("must be owner of database {s}", .{name});
+            if (!actor.canSetRole(new_owner)) return actor.denied("must be able to SET ROLE \"{s}\"", .{change.owner.slice()});
+            if (!actor.createdb()) return actor.denied("permission denied to change owner of database", .{});
+            // This cluster stores one owner.
+            return error.UnsupportedStatement;
         },
         .drop => |drop| {
-            if (std.mem.eql(u8, drop.name.slice(), pristine_template.name) and pristineTemplateAvailable()) return error.DropTemplateDatabase;
-            if (isWritableTemplate(drop.name.slice())) return error.DropTemplateDatabase;
-            const target = cluster_registry.lookup(drop.name.slice()) orelse return if (drop.if_exists) "DROP DATABASE" else error.DatabaseNotFound;
+            const name = drop.name.slice();
+            const pristine = std.mem.eql(u8, name, pristine_template.name) and pristineTemplateAvailable();
+            const template = pristine or isWritableTemplate(name);
+            const found = if (template) null else cluster_registry.lookup(name);
+            if (!template and found == null) return if (drop.if_exists) "DROP DATABASE" else error.DatabaseNotFound;
+            // dropdb: object_ownercheck, then the template and busy checks.
+            const owner = if (found) |entry| entry.owner else cluster_owner;
+            if (!actor.owns(owner)) return actor.denied("must be owner of database {s}", .{name});
+            if (template) return error.DropTemplateDatabase;
+            const target = found.?;
             if (std.mem.eql(u8, target.name, primary_database) or target.id.index == binding.database.index) return error.DatabaseBusy;
             const slot = &cluster_slots[target.id.index];
             if (slot.database.?.store.storage_failed or slot.database.?.store.preparedCount() != 0) return error.DatabaseBusy;
