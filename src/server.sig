@@ -270,6 +270,13 @@ const config: sql.Config = storageConfig(.{
     .cursor_rows = profile.cursor_rows,
     .external_cursors = true,
     .prepared_statements = 32,
+    // Client messages: one error report or notice and DROP ... CASCADE's
+    // `drop cascades to` lines. PostgreSQL lists up to 100 of those (its
+    // regression suite: 82 in create_view, lines up to 78 bytes); ZPM's
+    // 2048 cut the list after ~60. 8 KiB holds 100 lines of 80 bytes. The
+    // cost is the database's four message buffers and each reader's report
+    // storage; sessions' notice queues are sized by notice_bytes.
+    .message_bytes = 8192,
     .listeners = profile.client_ceiling + 2,
     .notify_queue = profile.notify_queue,
     .notify_pending = profile.notify_pending,
