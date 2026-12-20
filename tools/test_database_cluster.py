@@ -90,7 +90,12 @@ def prove(binary, base):
                 "CREATE DATABASE")
         assert error_code(primary, 'CREATE DATABASE "Isolated DB"') == "42P04"
         command(primary, 'ALTER DATABASE "Isolated DB" OWNER TO "ramsql"', "ALTER DATABASE")
+        # ExecAlterOwnerStmt: an unknown new owner is 42704; a known one passes
+        # PostgreSQL's checks, and the cluster stores no other owner (0A000).
+        assert error_code(primary, 'ALTER DATABASE "Isolated DB" OWNER TO another_owner') == "42704"
+        primary.ok("CREATE ROLE another_owner")
         assert error_code(primary, 'ALTER DATABASE "Isolated DB" OWNER TO another_owner') == "0A000"
+        primary.ok("DROP ROLE another_owner")
         with connect(live, "Isolated DB") as secondary:
             secondary.ok("SELECT current_database()", [["Isolated DB"]])
             assert error_code(secondary, "SELECT * FROM shared") == "42P01"
@@ -502,6 +507,8 @@ def prove_role_logins(binary, base, directory):
         alice.ok("SELECT id FROM docs ORDER BY id", [["2"], ["3"]])
         verify(error_code(alice, "INSERT INTO docs VALUES (4,'alice')") == "42501", "grant bypassed")
         verify(error_code(alice, "CREATE DATABASE refused") == "42501", "a role login created a database")
+        verify(error_code(alice, "DROP DATABASE sales") == "42501", "a role login dropped a database it does not own")
+        verify(error_code(alice, "ALTER DATABASE sales OWNER TO alice") == "42501", "a role login re-owned a database")
         verify(error_code(alice, "SET ROLE ramsql") == "42501", "SET ROLE escalated")
         verify(error_code(alice, "SET SESSION AUTHORIZATION ramsql") is not None, "SET SESSION AUTHORIZATION escalated")
         alice.close()
