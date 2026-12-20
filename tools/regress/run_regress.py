@@ -6,9 +6,17 @@ of PostgreSQL's expected outputs exactly, after the scope file's masks are appli
 to both sides (EXPLAIN output; row order of results without a top-level ORDER BY).
 Out-of-scope files still run, because later files use what they create.
 
+    sig build -Dregress-helpers=true -Doptimize=ReleaseSafe
     python tools/regress/run_regress.py --binary sig-out/bin/ramsql \
         --pg-bin /usr/lib/postgresql/18/bin --pg-regress .../pg_regress \
         --regress-dir postgresql-18.7/src/test/regress --work regress-work
+
+The suite runs against a TEST BUILD of RamSQL (-Dregress-helpers=true, never
+a release build): several files load PostgreSQL's test library
+(`CREATE FUNCTION ... AS '$libdir/regress.so' LANGUAGE C`), whose functions
+that build runs as ZPM's pure-Sig helpers (zpm src/core/sql/regress_helpers.sig,
+after src/test/regress/regress.c). A product build refuses LANGUAGE C (58P01);
+the report's "regress_helpers" says which binary ran (see the scope file).
 
 Exit status 0 only when every in-scope file matches. The JSON report lists each
 file's status and the share of expected lines matched (progress, not the gate).
@@ -38,6 +46,18 @@ def free_port():
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         return reservation.getsockname()[1]
+
+
+def probe_regress_helpers(pg_bin, port, libdir, env):
+    """Whether the server runs the regression library's helpers (a -Dregress-helpers=true build)."""
+    library = str(libdir / "regress.so").replace("'", "''")
+    # In a transaction that rolls back: the suite's database keeps no trace.
+    probe = (f"BEGIN; CREATE FUNCTION regress_helpers_probe() RETURNS boolean AS '{library}', 'test_atomic_ops' "
+             "LANGUAGE C; SELECT regress_helpers_probe(); ROLLBACK;")
+    result = subprocess.run([str(Path(pg_bin) / "psql"), "-X", "-q", "-A", "-t", "-h", "127.0.0.1", "-p", str(port),
+                             "-U", "ramsql", "-d", "regression", "-v", "ON_ERROR_STOP=1", "-c", probe],
+                            env=env, capture_output=True, text=True, timeout=60)
+    return result.returncode == 0 and "t" in result.stdout.split()
 
 
 def mask_explain(lines):
@@ -246,6 +266,10 @@ def main():
                         sys.exit("RamSQL did not accept connections")
                     time.sleep(0.1)
             env = dict(os.environ, PGTZ="UTC")
+            regress_helpers = probe_regress_helpers(args.pg_bin, port, work / "lib", env)
+            if not regress_helpers:
+                print("warning: this RamSQL binary is not a -Dregress-helpers=true test build; "
+                      "files that load regress.so will fail", file=sys.stderr)
             # RamSQL serves one database: pg_regress uses it instead of creating "regression".
             with (work / "pg_regress.log").open("wb") as output:
                 subprocess.run([args.pg_regress, "--use-existing", "--host=127.0.0.1", f"--port={port}",
@@ -264,6 +288,8 @@ def main():
         if crashed:
             print("RamSQL exited during the suite (see ramsql.log)")
 
+    if args.compare_only:
+        regress_helpers = None
     files, matched_in_scope, in_scope = {}, 0, 0
     total_share, reordered_tables = 0.0, 0
     for name in tests:
@@ -275,7 +301,7 @@ def main():
             total_share += share
             matched_in_scope += status == "match"
             reordered_tables += reordered
-    report = dict(suite=scope["suite"], in_scope=in_scope, out_of_scope=len(out_of_scope),
+    report = dict(suite=scope["suite"], regress_helpers=regress_helpers, in_scope=in_scope, out_of_scope=len(out_of_scope),
                   in_scope_matching=matched_in_scope, in_scope_line_share=round(total_share / max(1, in_scope), 4),
                   row_order_masked_tables=reordered_tables, passed=matched_in_scope == in_scope, files=files)
     if args.report:
