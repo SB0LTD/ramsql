@@ -5697,9 +5697,18 @@ fn pristineTemplateAvailable() bool {
     return cluster_registry.lookup(pristine_template.name) == null;
 }
 
+/// pg_database of the standalone store: the store's own database (listed
+/// under the session's database name) and PostgreSQL's three cluster
+/// databases. `postgres` is hidden when the session connects as postgres.
+const standalone_database_rows = 4;
 fn standaloneDatabaseCatalogRow(_: ?*const anyopaque, index: usize) ?sql.DatabaseCatalogRow {
-    if (index != 0) return null;
-    return .{ .oid = store.database_oid, .owner = cluster_owner, .name = primary_database };
+    return switch (index) {
+        0 => .{ .oid = store.database_oid, .owner = cluster_owner, .name = primary_database, .session = true },
+        1 => .{ .oid = 5, .owner = cluster_owner, .name = primary_database },
+        2 => writable_template,
+        3 => pristine_template,
+        else => null,
+    };
 }
 
 /// The store a cluster database name routes to, with its OID; null for an
@@ -5933,7 +5942,12 @@ fn configureStore(target: *Store, options: Options) void {
         target.prepared_check = &checkClusterPrepared;
         target.database.setDatabaseCatalog(.{ .capacity = cluster_entries_capacity + 1, .row = &databaseCatalogRow });
     } else {
-        target.database.setDatabaseCatalog(.{ .capacity = 1, .row = &standaloneDatabaseCatalogRow, .use_session_database_name = true });
+        target.database.setDatabaseCatalog(.{
+            .capacity = standalone_database_rows,
+            .row = &standaloneDatabaseCatalogRow,
+            .use_session_database_name = true,
+            .session_rows = true,
+        });
     }
     // pg_stat_activity and the backend signal functions see every client.
     target.database.activity_registry = activityRegistry();
