@@ -221,6 +221,9 @@ const config: sql.Config = storageConfig(.{
     .external_banks = profile.table_banks,
     .key_columns = profile.key_columns,
     .view_dependencies = profile.view_dependencies,
+    // TEST BUILDS ONLY (-Dregress-helpers): PostgreSQL's regression-suite C
+    // helpers as ZPM's pure-Sig code; false in every release build.
+    .regress_helpers = profile.regress_helpers,
     .external_workspace = true,
     .external_results = true,
     .tables = profile.tables,
