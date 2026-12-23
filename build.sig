@@ -75,7 +75,7 @@ const sql_options = [_]SqlOption{
     .{ .name = "advisory-locks", .field = "advisory_locks", .help = "Advisory-lock keys held or awaited, all sessions", .default = 4096, .min = 1, .max = 65535 },
     .{ .name = "share-holders", .field = "share_holders", .help = "Holders of one locked row or advisory key", .default = 32, .min = 1, .max = 255 },
     .{ .name = "temp-relations", .field = "temp_relations", .help = "Temporary relations per session", .default = 255, .min = 1, .max = 255 },
-    .{ .name = "json-depth", .field = "json_depth", .help = "JSON nesting depth", .default = 64, .min = 1, .max = 1024 },
+    .{ .name = "json-depth", .field = "json_depth", .help = "JSON nesting depth (PostgreSQL has no fixed limit; its regression suite parses 100 levels)", .default = 128, .min = 1, .max = 1024 },
     .{ .name = "numeric-digits", .field = "numeric_digits", .help = "NUMERIC significant digits (1..76)", .default = 64, .min = 1, .max = 76 },
     .{ .name = "jsonpath-nodes", .field = "jsonpath_nodes", .help = "Nodes of one parsed jsonpath", .default = 512, .min = 16, .max = 65534 },
     .{ .name = "list-keys", .field = "list_keys", .help = "GROUP BY, ORDER BY, DISTINCT ON and WITH TIES keys of one query block", .default = 64, .min = 1, .max = 1024 },
@@ -227,6 +227,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     if (table_banks and !integral_version_banks) return error.BufferTooSmall;
     if (key_columns == 0 or key_columns > columns or view_dependencies == 0 or view_dependencies > tables) return error.BufferTooSmall;
     const compact_version_stamps = ctx.option(bool, "compact-version-stamps", "Use opt-in 32-byte external MVCC version headers") orelse false;
+    // TEST BUILDS ONLY: PostgreSQL's regression library functions (LANGUAGE
+    // C AS '.../regress.so') as ZPM's pure-Sig helpers, for the
+    // postgres_compatibility gate (tools/regress/run_regress.py). Never in a
+    // release build: without it LANGUAGE C is refused (58P01) as always.
+    const regress_helpers = ctx.option(bool, "regress-helpers", "TEST BUILDS ONLY: run PostgreSQL's regression-suite C helpers (regress.so) as pure-Sig code") orelse false;
     if ((client_ceiling != 60 and client_ceiling != 128) or clients == 0 or clients > client_ceiling or rows == 0 or tables == 0 or text_bytes == 0 or text_bytes > 65535 or transaction_bytes < 65540 or tx_writes == 0 or versions <= rows or timezones == 0 or timezones > 256 or work_rows == 0) return error.BufferTooSmall;
     if (tables > (if (table_banks) @as(usize, 65536) else 255) or columns > (if (table_banks) @as(usize, 1600) else 255)) return error.BufferTooSmall;
     if (columns == 0 or projection_columns < columns or projection_columns > 1664 or result_rows == 0 or row_locks == 0 or predicates == 0 or expr_nodes == 0 or expr_nodes > 65535 or relations == 0 or row_locks > 65535) return error.BufferTooSmall;
@@ -245,7 +250,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     var profile_buf: [16384]u8 = undefined;
     const profile = try std.fmt.bufPrint(&profile_buf, "pub const clients={d}; pub const client_ceiling={d}; pub const rows={d}; pub const tables={d}; pub const text_bytes={d}; pub const transaction_bytes={d}; pub const tx_writes={d}; pub const versions={d}; pub const transactions={d}; pub const timezones={d}; pub const work_rows={d}; pub const summary_groups={d}; pub const compact_integral_scans={s};\n", .{ clients, client_ceiling, rows, tables, text_bytes, transaction_bytes, tx_writes, versions, client_ceiling + 2, timezones, work_rows, summary_groups, if(compact_integral_scans) "true" else "false" });
     var extra_buf: [768]u8 = undefined;
-    const extra = try std.fmt.bufPrint(&extra_buf, "pub const columns={d}; pub const projection_columns={d}; pub const result_rows={d}; pub const row_locks={d}; pub const predicates={d}; pub const expr_nodes={d}; pub const relations={d}; pub const integral_version_banks={s}; pub const compact_version_stamps={s}; pub const fact_summaries={d}; pub const table_banks={s}; pub const key_columns={d}; pub const view_dependencies={d};\n", .{ columns, projection_columns, result_rows, row_locks, predicates, expr_nodes, relations, if (integral_version_banks) "true" else "false", if (compact_version_stamps) "true" else "false", fact_summaries, if (table_banks) "true" else "false", key_columns, view_dependencies });
+    const extra = try std.fmt.bufPrint(&extra_buf, "pub const columns={d}; pub const projection_columns={d}; pub const result_rows={d}; pub const row_locks={d}; pub const predicates={d}; pub const expr_nodes={d}; pub const relations={d}; pub const integral_version_banks={s}; pub const compact_version_stamps={s}; pub const fact_summaries={d}; pub const table_banks={s}; pub const key_columns={d}; pub const view_dependencies={d}; pub const regress_helpers={s};\n", .{ columns, projection_columns, result_rows, row_locks, predicates, expr_nodes, relations, if (integral_version_banks) "true" else "false", if (compact_version_stamps) "true" else "false", fact_summaries, if (table_banks) "true" else "false", key_columns, view_dependencies, if (regress_helpers) "true" else "false" });
     @memcpy(profile_buf[profile.len..][0..extra.len], extra);
     @memcpy(profile_buf[profile.len + extra.len ..][0..capacity_len], capacity_buf[0..capacity_len]);
     const full_profile = profile_buf[0 .. profile.len + extra.len + capacity_len];
