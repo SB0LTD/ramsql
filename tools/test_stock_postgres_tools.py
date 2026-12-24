@@ -914,7 +914,8 @@ def check_operator_class_discovery(binary, native, reference):
     family_fields = "tableoid,oid,opfmethod,opfname,opfnamespace,opfowner"
     with running_ramsql(binary, extra_arguments=("--workers", "1")) as candidate:
         with psycopg.connect(**native) as pg, psycopg.connect(**candidate) as ram:
-            actual = ram.execute(f"SELECT {fields} {joins}")
+            # pg_opclass lists every access method's classes; this checks btree's.
+            actual = ram.execute(f"SELECT {fields} {joins} WHERE c.opcmethod=403")
             classes = sorted(actual.fetchall(), key=lambda row: row[3])
             assert len(classes) == 26, len(classes)
             assert len({row[1] for row in classes}) == len(classes)
@@ -931,7 +932,7 @@ def check_operator_class_discovery(binary, native, reference):
                 assert observed[:1] + observed[2:] == expected[:1] + expected[2:], (observed, expected)
 
             family_oids = sorted({row[6] for row in classes})
-            actual = ram.execute(f"SELECT {family_fields} FROM pg_opfamily ORDER BY oid")
+            actual = ram.execute(f"SELECT {family_fields} FROM pg_opfamily WHERE opfmethod=403 ORDER BY oid")
             families = actual.fetchall()
             assert [row[1] for row in families] == family_oids
             ref = pg.execute(
