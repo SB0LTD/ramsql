@@ -311,6 +311,112 @@
       "compare": "none",
       "reason": "RamSQL reads a BRIN index's ranges from its zone maps, which every write keeps current: there is no unsummarised range to build or drop"
     },
-    {"file": "aggregates", "after": "SELECT balk(hundred) FROM tenk1;", "until": "ROLLBACK;", "nth": 2, "compare": "none", "reason": "PostgreSQL answers NULL only because it runs this aggregate in parallel and the test's combine function always returns NULL; RamSQL runs it without combining and returns the sum (owner's decision, 2026-12-26)"}
+    {"file": "aggregates", "after": "SELECT balk(hundred) FROM tenk1;", "until": "ROLLBACK;", "nth": 2, "compare": "none", "reason": "PostgreSQL answers NULL only because it runs this aggregate in parallel and the test's combine function always returns NULL; RamSQL runs it without combining and returns the sum (owner's decision, 2026-12-26)"},
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TABLE rta_tab ALTER COLUMN b TYPE bytea;",
+      "until": "DEALLOCATE rta_const;",
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE bytea;",
+      "until": "DEALLOCATE rta_const;",
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TABLE rta_tab ALTER COLUMN b TYPE text;",
+      "until": "DEALLOCATE rta_const;",
+      "nth": 8,
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text;",
+      "until": "DEALLOCATE rta_const;",
+      "nth": 3,
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "-- A constant in a PL/pgSQL statement's cached plan, reused after the ALTER",
+      "until": "DROP TABLE rta_tab;",
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text;",
+      "until": "DROP FUNCTION rta_func();",
+      "nth": 4,
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text;",
+      "until": "DROP FUNCTION rta_func();",
+      "nth": 5,
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text;",
+      "until": "DROP FUNCTION rta_func();",
+      "nth": 6,
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TYPE rta_dst ALTER ATTRIBUTE b TYPE text;",
+      "until": "DROP FUNCTION rta_func();",
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TABLE rta_tab ALTER COLUMN b TYPE text;",
+      "until": "DROP TABLE rta_tab;",
+      "nth": 9,
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ALTER TABLE rta_tab ALTER COLUMN b TYPE text;",
+      "until": "DROP TABLE rta_tab;",
+      "nth": 10,
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ROLLBACK;",
+      "until": "DEALLOCATE rta_stmt;",
+      "nth": 5,
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "ROLLBACK TO SAVEPOINT s;",
+      "until": "COMMIT;",
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "-- Same for a composite type, in a prepared statement",
+      "until": "DEALLOCATE rta_stmt;",
+      "compare": "none",
+      "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    }
   ]
 }
