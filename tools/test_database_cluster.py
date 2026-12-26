@@ -90,11 +90,22 @@ def prove(binary, base):
                 "CREATE DATABASE")
         assert error_code(primary, 'CREATE DATABASE "Isolated DB"') == "42P04"
         command(primary, 'ALTER DATABASE "Isolated DB" OWNER TO "ramsql"', "ALTER DATABASE")
-        # ExecAlterOwnerStmt: an unknown new owner is 42704; a known one passes
-        # PostgreSQL's checks, and the cluster stores no other owner (0A000).
+        # ExecAlterOwnerStmt: an unknown new owner is 42704. The owner is
+        # stored, so the role cannot be dropped while it owns the database.
         assert error_code(primary, 'ALTER DATABASE "Isolated DB" OWNER TO another_owner') == "42704"
         primary.ok("CREATE ROLE another_owner")
-        assert error_code(primary, 'ALTER DATABASE "Isolated DB" OWNER TO another_owner') == "0A000"
+        command(primary, 'ALTER DATABASE "Isolated DB" OWNER TO another_owner', "ALTER DATABASE")
+        primary.ok("SELECT datdba::regrole::text FROM pg_database WHERE datname='Isolated DB'", [["another_owner"]])
+        assert error_code(primary, "DROP ROLE another_owner") == "2BP01"
+        command(primary, 'ALTER DATABASE "Isolated DB" RENAME TO renamed', "ALTER DATABASE")
+        with connect(live, "Isolated DB", "3D000"):
+            pass
+        with connect(live, "renamed") as secondary:
+            secondary.ok("SELECT current_database()", [["renamed"]])
+            # Roles belong to the cluster.
+            secondary.ok("SELECT rolname FROM pg_roles WHERE rolname='another_owner'", [["another_owner"]])
+        command(primary, 'ALTER DATABASE renamed RENAME TO "Isolated DB"', "ALTER DATABASE")
+        primary.ok("REASSIGN OWNED BY another_owner TO CURRENT_USER")
         primary.ok("DROP ROLE another_owner")
         with connect(live, "Isolated DB") as secondary:
             secondary.ok("SELECT current_database()", [["Isolated DB"]])
@@ -431,11 +442,11 @@ def refused(port, user, database, password, code, after_authentication=False):
 
 def prove_role_logins(binary, base, directory):
     """Role logins in a cluster: --auth-credentials-file and
-    --auth-catalog-role. Roles are per database (each database's store has
-    its own pg_authid): a login's role and password come from the database
-    it names; NOLOGIN, VALID UNTIL, CONNECTION LIMIT, per-database CONNECT,
-    grants and row security apply there; ALTER ROLE ... PASSWORD changes
-    only that database's role and survives a restart; TLS works."""
+    --auth-catalog-role. Roles belong to the cluster, as in PostgreSQL: a
+    role has one password in every database; NOLOGIN, VALID UNTIL,
+    CONNECTION LIMIT, per-database CONNECT, grants and row security apply;
+    ALTER ROLE ... PASSWORD run in any database survives a restart; TLS
+    works."""
     admin_password, bob_password = secrets.token_urlsafe(18).encode(), secrets.token_urlsafe(18).encode()
     admin_verifier, bob_verifier = directory / "cluster-admin.verifier", directory / "cluster-bob.verifier"
     admin_verifier.write_bytes(scram.make_verifier(admin_password, secrets.token_bytes(32)) + b"\n")
@@ -488,9 +499,7 @@ def prove_role_logins(binary, base, directory):
             command(primary, "CREATE DATABASE sales", "CREATE DATABASE")
         with connect(live, "sales") as sales:
             for statement in (
-                "CREATE ROLE alice LOGIN PASSWORD 'alice-sales'",
                 "CREATE ROLE carol LOGIN PASSWORD 'carol-sales'",
-                "CREATE ROLE limited LOGIN CONNECTION LIMIT 1 PASSWORD 'limited-sales'",
                 "REVOKE CONNECT ON DATABASE sales FROM PUBLIC",
                 "GRANT CONNECT ON DATABASE sales TO alice",
                 "GRANT CONNECT ON DATABASE sales TO limited",
@@ -502,7 +511,7 @@ def prove_role_logins(binary, base, directory):
 
     with AuthServer(auth=with_file) as live:
         port = live.port
-        # SQL-set passwords are per database.
+        # An SQL-set password works in every database.
         alice = logs_in(port, "alice", "postgres", b"alice-primary")
         alice.ok("SELECT id FROM docs ORDER BY id", [["2"], ["3"]])
         verify(error_code(alice, "INSERT INTO docs VALUES (4,'alice')") == "42501", "grant bypassed")
@@ -512,35 +521,31 @@ def prove_role_logins(binary, base, directory):
         verify(error_code(alice, "SET ROLE ramsql") == "42501", "SET ROLE escalated")
         verify(error_code(alice, "SET SESSION AUTHORIZATION ramsql") is not None, "SET SESSION AUTHORIZATION escalated")
         alice.close()
-        alice_sales = logs_in(port, "alice", "sales", b"alice-sales")
+        alice_sales = logs_in(port, "alice", "sales", b"alice-primary")
         alice_sales.ok("SELECT id FROM ledger", [["7"]])
         verify(error_code(alice_sales, "SELECT * FROM docs") == "42P01", "databases share tables")
         alice_sales.close()
-        refused(port, "alice", "sales", b"alice-primary", "28P01")
-        refused(port, "alice", "postgres", b"alice-sales", "28P01")
         refused(port, "alice", "postgres", b"wrong-password", "28P01")
-        # A credentials-file role logs in only where it is a role.
+        # A credentials-file role; sales grants CONNECT to others only.
         bob = logs_in(port, "bob", "postgres", bob_password)
         bob.ok("SELECT id FROM docs ORDER BY id", [["2"], ["3"]])
         bob.close()
-        bob_sales = refused(port, "bob", "sales", bob_password, "28P01")
+        bob_sales = refused(port, "bob", "sales", bob_password, "42501", after_authentication=True)
         # Unknown users cost the same work: the stand-in has the file's profile.
         ghost = refused(port, "ghost", "postgres", b"anything", "28P01")
         wrong_bob = refused(port, "bob", "postgres", b"wrong-password", "28P01")
-        verify(len(ghost[3]) == len(wrong_bob[3]) == len(bob_sales[3]) == 32 and ghost[4] == wrong_bob[4] == 4096,
+        verify(bob_sales is not None and len(ghost[3]) == len(wrong_bob[3]) == 32 and ghost[4] == wrong_bob[4] == 4096,
                "unknown users get a different SCRAM profile")
         verify(ghost[3] == refused(port, "ghost", "postgres", b"other", "28P01")[3], "stand-in salt is not stable")
         # InitPostgres checks after the password: NOLOGIN, CONNECT, VALID UNTIL.
         refused(port, "locked", "postgres", b"locked-pass", "28000", after_authentication=True)
         refused(port, "carol", "sales", b"carol-sales", "42501", after_authentication=True)
-        refused(port, "carol", "postgres", b"carol-sales", "28P01")
+        logs_in(port, "carol", "postgres", b"carol-sales").close()
         refused(port, "expired", "postgres", b"expired-pass", "28P01")
-        # CONNECTION LIMIT counts the role's sessions in its own database.
+        # CONNECTION LIMIT counts the role's sessions in every database.
         held = logs_in(port, "limited", "postgres", b"limited-primary")
         refused(port, "limited", "postgres", b"limited-primary", "53300", after_authentication=True)
-        other = logs_in(port, "limited", "sales", b"limited-sales")
-        refused(port, "limited", "sales", b"limited-sales", "53300", after_authentication=True)
-        other.close()
+        refused(port, "limited", "sales", b"limited-primary", "53300", after_authentication=True)
         held.close()
         # A startup option cannot change the authenticated identity.
         result = role_login(port, "alice", "postgres", b"alice-primary", ("options", "-c session_authorization=ramsql"))
@@ -556,9 +561,10 @@ def prove_role_logins(binary, base, directory):
         admin_sales = logs_in(port, "ramsql", "sales", admin_password)
         admin_sales.ok("ALTER ROLE alice PASSWORD 'alice-sales-2'")
         admin_sales.close()
-        refused(port, "alice", "sales", b"alice-sales", "28P01")
+        refused(port, "alice", "sales", b"alice-primary", "28P01")
+        refused(port, "alice", "postgres", b"alice-primary", "28P01")
         logs_in(port, "alice", "sales", b"alice-sales-2").close()
-        logs_in(port, "alice", "postgres", b"alice-primary").close()
+        logs_in(port, "alice", "postgres", b"alice-sales-2").close()
         # A missing database: 3D000 only after a valid configured password.
         refused(port, "bob", "nowhere", bob_password, "3D000")
         refused(port, "bob", "nowhere", b"wrong-password", "28P01")
@@ -568,7 +574,7 @@ def prove_role_logins(binary, base, directory):
     # Durable: SQL-set passwords and role attributes survive a restart.
     with AuthServer(auth=with_file) as live:
         logs_in(live.port, "alice", "sales", b"alice-sales-2").close()
-        refused(live.port, "alice", "sales", b"alice-sales", "28P01")
+        refused(live.port, "alice", "postgres", b"alice-primary", "28P01")
         refused(live.port, "locked", "postgres", b"locked-pass", "28000", after_authentication=True)
 
     # --auth-catalog-role with one verifier: SQL-set passwords still log in.
@@ -591,7 +597,7 @@ def prove_role_logins(binary, base, directory):
             verify(db.execute("SELECT id FROM ledger").fetchall() == [(7,)])
         with psycopg.connect(**settings, user="bob", password=bob_password.decode(), dbname="postgres") as db:
             verify(db.execute("SELECT id FROM docs ORDER BY id").fetchall() == [(2,), (3,)])
-        for user, password, database in (("alice", "alice-sales", "sales"), ("carol", "carol-sales", "sales")):
+        for user, password, database in (("alice", "alice-primary", "sales"), ("carol", "carol-sales", "sales")):
             try:
                 psycopg.connect(**settings, user=user, password=password, dbname=database).close()
             except psycopg.OperationalError:

@@ -49,7 +49,7 @@ plaintext ones (only sessions eligible for detached reads use it). With
 `--reactor-cpu-locality` (Linux) an idle TLS session (no buffered ciphertext,
 plaintext or output) moves to the reactor of its receive CPU like a
 plaintext session; its TLS slot stays in place. Cluster mode
-(`--database-cluster`, one worker) accepts TLS with per-database role logins.
+(`--database-cluster`) accepts TLS with role logins.
 MySQL and TDS listeners
 (`--mysql-port`, `--mssql-port`, `--protocol mysql|mssql`) share the
 certificate, key and slots and negotiate TLS in-band; see

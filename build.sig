@@ -391,6 +391,18 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const test_backup = try ctx.addStep("test-backup", "contract-backup", &runBinary);
     try ctx.addDependency(test_backup, backup_test);
     try ctx.addDependency(test_shards[1], test_backup);
+    const catalog_test = try ctx.addCompileStep(.{
+        .source_path = "tests/database_catalog.sig",
+        .output_name = "contract-database-catalog",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .imports = &.{ importEntry("db_file", db_file_path), importEntry("durable_log", durable_log_path), importEntry("database_catalog", "src/database_catalog.sig") },
+        .compiler_path = "",
+    });
+    const test_catalog = try ctx.addStep("test-database-catalog", "contract-database-catalog", &runBinary);
+    try ctx.addDependency(test_catalog, catalog_test);
+    try ctx.addDependency(test_shards[1], test_catalog);
     const persistence_test = try ctx.addCompileStep(.{
         .source_path = "tests/persistence.sig",
         .output_name = "contract-persistence",

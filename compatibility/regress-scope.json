@@ -2,10 +2,10 @@
   "schema": 1,
   "suite": "PostgreSQL 18.7 src/test/regress (parallel_schedule)",
   "rule": "Every test file not listed under out_of_scope must produce output identical to one of PostgreSQL's expected files for it, after the masks below are applied to both sides. Out-of-scope files still run (later files depend on objects they create) but are not compared.",
-  "test_build": "The suite runs against a TEST BUILD of RamSQL, `sig build -Dregress-helpers=true` (default false, never in a release build). Files that load PostgreSQL's test library (CREATE FUNCTION ... AS '$libdir/regress.so' LANGUAGE C: test_setup, create_view for select_views, misc, encoding, lock, alter_generic, misc_functions, triggers, rowtypes) get that library's functions as ZPM's pure-Sig helpers (src/core/sql/regress_helpers.sig, written from src/test/regress/regress.c). Those helpers are compiled only into the test build: a product build contains none of them and refuses LANGUAGE C (58P01). run_regress.py probes the binary and reports regress_helpers. Not served yet: widget_in/out, int44in/out, pt_in_widget (create_type's widget base type, needed by copy2), make_tuple_indirect and make_tuple_unversioned (attribute_version); those CREATE FUNCTIONs still fail with 58P01.",
+  "test_build": "The suite runs against a TEST BUILD of RamSQL, `sig build -Dregress-helpers=true` (default false, never in a release build). Files that load PostgreSQL's test library (CREATE FUNCTION ... AS '$libdir/regress.so' LANGUAGE C: test_setup, create_view for select_views, misc, encoding, lock, alter_generic, misc_functions, triggers, rowtypes) get that library's functions as ZPM's pure-Sig helpers (src/core/sql/regress_helpers.sig, written from src/test/regress/regress.c). Those helpers are compiled only into the test build: a product build contains none of them and refuses LANGUAGE C (58P01). run_regress.py probes the binary and reports regress_helpers.",
   "masks": {
     "explain": "The output block of an EXPLAIN statement, and of a SELECT that calls one of the suite's plan helpers (check_estimated_rows, explain_filter and the other explain_* functions). RamSQL's EXPLAIN describes the plan RamSQL really executes (owner's decision, 2026-12-17), not an imitation of PostgreSQL's planner, so plan shapes, costs and row estimates legitimately differ. Where RamSQL's plan is weaker than PostgreSQL's (no partition pruning, correlated EXISTS/IN run per row instead of as semi/anti joins, joins in FROM order, nested loops when there are no hash keys) that is speed work measured by dbMeter, not a compatibility failure. The statement itself and every other statement in the file are compared exactly.",
-    "row_order": "The order of the rows of a result table whose statement has no top-level ORDER BY: both sides' rows are compared as a multiset (owner's decision, 2026-12-20). PostgreSQL promises no row order without ORDER BY; its heap appends an updated row's new version at the end, while RamSQL keeps an updated row in its slot (cheaper for writes and better for reads: zpm docs/row-placement-analysis.md), and its join and index-scan orders differ. Only row order is masked: the rows, their values and count, the header and every other line are compared exactly, and ORDER BY results stay ordered. Each run reports how many tables the rule reordered (row_order_masked_tables, and per file row_order_masked)."
+    "row_order": "The order of the rows of a result table whose statement has no top-level ORDER BY: both sides' rows are compared as a multiset (owner's decision, 2026-12-20). PostgreSQL promises no row order without ORDER BY; its heap appends an updated row's new version at the end, while RamSQL keeps an updated row in its slot (cheaper for writes and better for reads: zpm docs/row-placement-analysis.md), and its join and index-scan orders differ. Only row order is masked: the rows, their values and count, the header and every other line are compared exactly, and ORDER BY results stay ordered. Where a passage other than such a table has no promised order either (a cursor, COPY, equal sort keys, row addresses, which row an error meets first), or no comparable answer, statement_notes names that passage, how it is compared and why (owner's decision, 2026-12-26). Each run reports how many tables the rule reordered (row_order_masked_tables, and per file row_order_masked)."
   },
   "out_of_scope": {
     "create_function_c": "C-language functions loaded from shared libraries (RamSQL runs no native extension code).",
@@ -64,5 +64,249 @@
     "collate.windows.win1252": "Windows WIN1252 server encoding.",
     "euc_kr": "EUC_KR server encoding.",
     "foreign_data": "Foreign-data wrappers and servers (C handler libraries)."
-  }
+  },
+  "statement_notes": [
+    {
+      "file": "geometry",
+      "after": " <(100,200),10> | (-5,-12)          | 226.577682802",
+      "until": "(61 rows)",
+      "compare": "order",
+      "reason": "ORDER BY distance: the rows at distance Infinity and the rows at distance NaN are equal keys"
+    },
+    {
+      "file": "create_index",
+      "after": "SELECT * FROM point_tbl ORDER BY f1 <-> '0,1';",
+      "until": "(10 rows)",
+      "nth": 3,
+      "compare": "order",
+      "reason": "ORDER BY distance: (0,0) and (1e-300,-1e-300) are equal keys, and so are the two points at distance Infinity"
+    },
+    {
+      "file": "create_index",
+      "after": "SELECT * FROM point_tbl WHERE f1 IS NOT NULL ORDER BY f1 <-> '0,1';",
+      "until": "(10 rows)",
+      "nth": 3,
+      "compare": "order",
+      "reason": "ORDER BY distance: (0,0) and (1e-300,-1e-300) are equal keys, and so are the two points at distance Infinity"
+    },
+    {
+      "file": "create_index",
+      "after": "SELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';",
+      "until": " (-3,4)",
+      "nth": 3,
+      "compare": "order",
+      "reason": "ORDER BY distance: (0,0) and (1e-300,-1e-300) are equal keys"
+    },
+    {
+      "file": "create_index",
+      "after": "  ORDER BY unique2 DESC LIMIT 5;",
+      "until": "(5 rows)",
+      "compare": "order",
+      "reason": "ORDER BY unique2 DESC: the three rows whose unique2 is NULL are equal keys"
+    },
+    {
+      "file": "create_index",
+      "after": "SELECT count(*) FROM point_tbl WHERE f1 <@ polygon '(0,0),(0,100),(100,100),(50,50),(100,0),(0,0)';",
+      "until": "EXPLAIN (COSTS OFF)",
+      "nth": 3,
+      "compare": "none",
+      "reason": "PostgreSQL's own answers disagree: 5 by its sequential scan (compared above), 4 by its GiST index, which loses a point at the polygon's edge. RamSQL answers 5 both times"
+    },
+    {
+      "file": "copy2",
+      "after": "COPY x TO stdout;",
+      "until": "COPY x (c, e) TO stdout;",
+      "compare": "order",
+      "reason": "COPY TO writes the table's rows in no promised order; the BEFORE/AFTER trigger's updated rows move to the end of PostgreSQL's heap and stay in place in RamSQL"
+    },
+    {
+      "file": "copy2",
+      "after": "COPY x (c, e) TO stdout;",
+      "until": "COPY x (b, e) TO stdout WITH NULL 'I''m null';",
+      "compare": "order",
+      "reason": "COPY TO writes the table's rows in no promised order; the BEFORE/AFTER trigger's updated rows move to the end of PostgreSQL's heap and stay in place in RamSQL"
+    },
+    {
+      "file": "copy2",
+      "after": "COPY x (b, e) TO stdout WITH NULL 'I''m null';",
+      "until": "CREATE TEMP TABLE y (",
+      "compare": "order",
+      "reason": "COPY TO writes the table's rows in no promised order; the BEFORE/AFTER trigger's updated rows move to the end of PostgreSQL's heap and stay in place in RamSQL"
+    },
+    {
+      "file": "update",
+      "after": "ERROR:  new row for relation \"part_b_10_b_20\" violates partition constraint",
+      "until": "-- ok, row movement, with subset of rows moved into different partition.",
+      "compare": "none",
+      "reason": "every row the UPDATE finds violates the constraint; which one it meets first has no promised order"
+    },
+    {
+      "file": "create_view",
+      "after": "drop cascades to view v10_temp",
+      "until": "drop cascades to table temp_view_test.base_table2",
+      "compare": "order",
+      "reason": "the order of the objects a DROP cascades to is the order of pg_depend's rows"
+    },
+    {
+      "file": "psql",
+      "after": "SELECT 'ok' AS \"done\" ;",
+      "until": " done ",
+      "compare": "order",
+      "reason": "COPY TO of a table with an updated row: no promised row order"
+    },
+    {
+      "file": "merge",
+      "after": "NOTICE:  BEFORE DELETE STATEMENT trigger",
+      "until": "NOTICE:  AFTER DELETE STATEMENT trigger",
+      "nth": 2,
+      "compare": "order",
+      "reason": "MERGE meets the joined rows in no promised order, so its row triggers fire in none"
+    },
+    {
+      "file": "returning",
+      "after": "            new.tableoid::regclass, new.ctid, new.*, *;",
+      "until": "",
+      "nth": 7,
+      "compare": "row_address",
+      "reason": "the row's address after an update that moves it: PostgreSQL counts line pointers of its heap page, RamSQL reuses the slot"
+    },
+    {
+      "file": "returning",
+      "after": "            new.tableoid::regclass, new.ctid, new.*, *;",
+      "until": "",
+      "nth": 8,
+      "compare": "row_address",
+      "reason": "the row's address after an update that moves it: PostgreSQL counts line pointers of its heap page, RamSQL reuses the slot"
+    },
+    {
+      "file": "returning",
+      "after": "            new.tableoid::regclass, new.ctid, new.*, *;",
+      "until": "",
+      "nth": 9,
+      "compare": "row_address",
+      "reason": "the row's address after an update that moves it: PostgreSQL counts line pointers of its heap page, RamSQL reuses the slot"
+    },
+    {
+      "file": "returning",
+      "after": "            new.tableoid::regclass, new.ctid, new.*, *;",
+      "until": "",
+      "nth": 10,
+      "compare": "row_address",
+      "reason": "the row's address after an update that moves it: PostgreSQL counts line pointers of its heap page, RamSQL reuses the slot"
+    },
+    {
+      "file": "portals",
+      "after": "-- Check repeated-update and update-then-delete cases",
+      "until": "--- FOR UPDATE cursors can't currently scroll back, so this is an error:",
+      "compare": "none",
+      "reason": "a cursor without ORDER BY: PostgreSQL's heap holds the updated row last, so its cursor meets the other row first and WHERE CURRENT OF changes that one"
+    },
+    {
+      "file": "portals",
+      "after": "DECLARE c1 INSENSITIVE CURSOR FOR SELECT * FROM uctest;",
+      "until": "FETCH NEXT FROM c1;  -- insert not visible",
+      "compare": "order",
+      "reason": "a cursor without ORDER BY: PostgreSQL's heap holds the updated row last, so its cursor meets the other row first and WHERE CURRENT OF changes that one"
+    },
+    {
+      "file": "portals",
+      "after": "INSERT INTO ucchild values(100, 'hundred');",
+      "until": "-- Can update from a self-join, but only if FOR UPDATE says which to use",
+      "compare": "order",
+      "reason": "a cursor without ORDER BY: PostgreSQL's heap holds the updated row last, so its cursor meets the other row first and WHERE CURRENT OF changes that one"
+    },
+    {
+      "file": "portals",
+      "after": "DECLARE c1 CURSOR FOR SELECT * FROM ucview;",
+      "until": "(1 row)",
+      "compare": "none",
+      "reason": "a cursor without ORDER BY: PostgreSQL's heap holds the updated row last, so its cursor meets the other row first and WHERE CURRENT OF changes that one"
+    },
+    {
+      "file": "portals",
+      "after": "DECLARE c1 CURSOR FOR SELECT * FROM ucview;",
+      "until": "(1 row)",
+      "nth": 2,
+      "compare": "none",
+      "reason": "a cursor without ORDER BY: PostgreSQL's heap holds the updated row last, so its cursor meets the other row first and WHERE CURRENT OF changes that one"
+    },
+    {
+      "file": "misc_functions",
+      "after": "SELECT pg_log_backend_memory_contexts(pid) FROM pg_stat_activity",
+      "until": "CREATE ROLE regress_log_memory;",
+      "compare": "none",
+      "reason": "RamSQL has no checkpointer process: its reactors write checkpoints"
+    },
+    {
+      "file": "misc_functions",
+      "after": "from (select pg_ls_waldir() w) ss where length((w).name) = 24 limit 1;",
+      "until": "select count(*) >= 0 as ok from pg_ls_archive_statusdir();",
+      "compare": "none",
+      "reason": "RamSQL keeps one write-ahead log file, not segment files with 24-digit names"
+    },
+    {
+      "file": "misc_functions",
+      "after": "-- pg_read_file()",
+      "until": "-- Test missing_ok",
+      "compare": "none",
+      "reason": "RamSQL's server writes no postmaster.pid"
+    },
+    {
+      "file": "misc_functions",
+      "after": "-- pg_read_binary_file()",
+      "until": "-- Test missing_ok",
+      "compare": "none",
+      "reason": "RamSQL's server writes no postmaster.pid"
+    },
+    {
+      "file": "misc_functions",
+      "after": "-- pg_stat_file()",
+      "until": "-- pg_ls_dir()",
+      "compare": "none",
+      "reason": "RamSQL's server writes no postmaster.pid"
+    },
+    {
+      "file": "misc_functions",
+      "after": "-- pg_ls_dir()",
+      "until": "-- Test missing_ok (second argument)",
+      "compare": "none",
+      "reason": "RamSQL's data directory has no base folder: tables live in memory and in the log"
+    },
+    {
+      "file": "temp",
+      "after": "SELECT test_temp_pin(10, 105);",
+      "until": "ROLLBACK;",
+      "compare": "none",
+      "reason": "PostgreSQL's limit on pinned temporary buffers (temp_buffers); RamSQL has no buffer pool, so the test's cursors stop at another limit"
+    },
+    {
+      "file": "temp",
+      "after": "SELECT test_temp_pin(10, 105);",
+      "until": "ROLLBACK TO SAVEPOINT rescue_me;",
+      "nth": 2,
+      "compare": "none",
+      "reason": "PostgreSQL's limit on pinned temporary buffers (temp_buffers); RamSQL has no buffer pool, so the test's cursors stop at another limit"
+    },
+    {
+      "file": "fast_default",
+      "after": "ALTER TABLE t2 ADD COLUMN b domain1 default 3;",
+      "until": "-- table rewrite should happen",
+      "compare": "none",
+      "reason": "atthasmissing and attmissingval describe PostgreSQL's way to add a column without touching the rows. RamSQL stores the value in the rows, which keeps reads fast (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "fast_default",
+      "after": "ALTER TABLE t2 ADD COLUMN d domain4;",
+      "until": "-- table rewrite should happen",
+      "compare": "none",
+      "reason": "atthasmissing and attmissingval describe PostgreSQL's way to add a column without touching the rows. RamSQL stores the value in the rows, which keeps reads fast (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "privileges",
+      "after": "SELECT brin_desummarize_range('sro_brin', 0);",
+      "until": "DROP TABLE sro_tab;",
+      "compare": "none",
+      "reason": "RamSQL reads a BRIN index's ranges from its zone maps, which every write keeps current: there is no unsummarised range to build or drop"
+    }
+  ]
 }
