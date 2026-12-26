@@ -307,6 +307,7 @@ pub const Counters = struct {
     /// Last finished checkpoint (0: none yet).
     checkpoint_last_ns: Counter = .init(0),
     checkpoint_last_stall_ns: Counter = .init(0),
+    checkpoint_last_unix_us: Counter = .init(0),
 };
 
 pub var counters: Counters = .{};
@@ -376,6 +377,7 @@ pub fn checkpointPublished(generation: u64) void {
     count(&counters.checkpoints);
     counters.checkpoint_last_ns.store(@intCast(@max(duration, 1)), .monotonic);
     counters.checkpoint_last_stall_ns.store(@intCast(checkpoint.stall_ns), .monotonic);
+    if (start_unix_us) |start| counters.checkpoint_last_unix_us.store(@intCast(start + @divFloor(monotonic_ns() - start_monotonic_ns, 1000)), .monotonic);
     event(.info, "checkpoint_publish", .{ .generation = generation, .duration_ms = ms(duration), .stall_ms = ms(checkpoint.stall_ns) });
 }
 

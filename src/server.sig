@@ -638,7 +638,39 @@ fn fillServerStats(out: *Raw.ServerStats) void {
         .checkpoint_last_duration_us = if (last_checkpoint != 0) @divFloor(last_checkpoint, 1000) else null,
         .checkpoint_last_stall_us = if (last_checkpoint != 0) @divFloor(monitor.read(&counters.checkpoint_last_stall_ns), 1000) else null,
         .memory_refusals = memoryRefusals(),
+        .files = serverFiles(),
     };
+}
+
+/// The WAL opened by --data ("": --memory, or a checkpoint stem, whose
+/// layout names the log of the generation in use).
+var data_file: []const u8 = "";
+/// One statement runs on a thread at a time, so its path stays valid.
+threadlocal var wal_path_buffer: [@import("persistence.sig").CheckpointLayout.path_capacity]u8 = undefined;
+
+/// What pg_ls_waldir, pg_timezone_names, pg_control_system and
+/// pg_log_backend_memory_contexts read. There is no byte position in the
+/// log (commits are numbered), so checkpoint_lsn stays untold.
+fn serverFiles() @TypeOf(@as(Raw.ServerStats, undefined).files) {
+    var files: @TypeOf(@as(Raw.ServerStats, undefined).files) = .{
+        .wal_path = data_file,
+        .zone_directory = zones.directory orelse "",
+        .log = serverLogLine,
+    };
+    if (persistence.checkpoint_layout) |layout| if (persistence.checkpoint_selection) |selection| {
+        files.wal_path = layout.generationPath(&wal_path_buffer, selection.generation, .wal) catch "";
+        files.control.system_identifier = @bitCast(std.mem.readInt(u64, selection.identity.database[0..8], .big));
+    };
+    const published = monitor.read(&monitor.counters.checkpoint_last_unix_us);
+    if (published != 0) {
+        files.control.checkpoint_us = sql.temporal.fromUnixUs(published);
+        files.control.modified_us = files.control.checkpoint_us;
+    }
+    return files;
+}
+
+fn serverLogLine(line: []const u8) void {
+    monitor.event(.info, "server_log", .{ .message = line });
 }
 
 /// Allocations refused since startup (53200 and region exhaustion): the
@@ -5480,6 +5512,7 @@ fn openData(options: Options) !void {
         retireCheckpoints();
         return;
     }
+    data_file = options.data;
     var path_buffer: [4096]u8 = undefined;
     const data_path = absolutePath(options.data, &path_buffer);
     if (persistence.initExisting(options.data, store, recovery_buffer)) |recovery| {

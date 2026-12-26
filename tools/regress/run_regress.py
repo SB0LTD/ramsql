@@ -231,6 +231,8 @@ def main():
     parser.add_argument("--work", default="regress-work")
     parser.add_argument("--ramsql-arg", action="append", default=[])
     parser.add_argument("--tsearch-data", help="PostgreSQL's share/tsearch_data; copied to <work>/tsearch_data, where RamSQL opens dictionary files")
+    parser.add_argument("--cluster", action="store_true",
+                        help="run a database cluster (CREATE DATABASE works) and the suite in its database regression")
     parser.add_argument("--report", help="write the JSON report here")
     parser.add_argument("--compare-only", action="store_true", help="re-compare an existing run in --work")
     args = parser.parse_args()
@@ -251,8 +253,11 @@ def main():
             shutil.copytree(args.tsearch_data, work / "tsearch_data")
         port = free_port()
         log = (work / "ramsql.log").open("wb")
+        # A cluster serves PostgreSQL's protocol only.
+        mode = (["--database-cluster", "--auth-user", "ramsql"] if args.cluster
+                else ["--mysql-port", "0", "--mssql-port", "0"])
         server = subprocess.Popen([str(Path(args.binary).resolve()), "--serve", "--data", str(work / "ramsql.wal"),
-                                   "--create-data", "--port", str(port), "--mysql-port", "0", "--mssql-port", "0",
+                                   "--create-data", "--port", str(port), *mode,
                                    "--insecure-local", "--capacity", "auto", *args.ramsql_arg],
                                   stdout=log, stderr=subprocess.STDOUT, cwd=work)
         try:
@@ -268,11 +273,15 @@ def main():
                         sys.exit("RamSQL did not accept connections")
                     time.sleep(0.1)
             env = dict(os.environ, PGTZ="UTC")
+            if args.cluster:
+                subprocess.run([str(Path(args.pg_bin) / "psql"), "-X", "-h", "127.0.0.1", "-p", str(port), "-U", "ramsql",
+                                "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE regression"],
+                               env=env, check=True, timeout=60)
             regress_helpers = probe_regress_helpers(args.pg_bin, port, work / "lib", env)
             if not regress_helpers:
                 print("warning: this RamSQL binary is not a -Dregress-helpers=true test build; "
                       "files that load regress.so will fail", file=sys.stderr)
-            # RamSQL serves one database: pg_regress uses it instead of creating "regression".
+            # The database exists already: pg_regress uses it instead of creating "regression".
             with (work / "pg_regress.log").open("wb") as output:
                 subprocess.run([args.pg_regress, "--use-existing", "--host=127.0.0.1", f"--port={port}",
                                 "--user=ramsql", f"--bindir={args.pg_bin}", f"--inputdir={regress_dir}",
