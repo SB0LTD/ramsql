@@ -80,9 +80,9 @@ pub fn Catalog(comptime capacity: usize, comptime name_capacity: usize) type {
                 .create => {
                     if (oid != self.pending or owner == 0 or name.len == 0 or name.len > name_capacity or
                         std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidDatabaseCatalog;
-                    for (&self.entries) |*entry| {
-                        if (entry.oid != 0 and std.mem.eql(u8, entry.slice(), name)) return error.InvalidDatabaseCatalog;
-                    }
+                    // An older entry may have this name: ALTER DATABASE
+                    // renames in the databases' shared objects, and the
+                    // journal keeps the name a database was created with.
                     const index = self.find(0) orelse return error.DatabaseCapacity;
                     if (!mutate) return;
                     const entry = &self.entries[index];

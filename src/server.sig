@@ -510,7 +510,7 @@ fn activitySignal(_: *anyopaque, pid: i32, request: Raw.ActivitySignal) bool {
     const key = target.cancel_key.load(.acquire);
     switch (request) {
         .cancel => {
-            const own = if (parallel) store.interrupt_context == @as(?*anyopaque, @ptrCast(target)) else running_control == &target.connection.execution;
+            const own = if (parallel) target.connection.store.interrupt_context == @as(?*anyopaque, @ptrCast(target)) else running_control == &target.connection.execution;
             if (parallel) target.cancel_request.store(key, .release);
             // This statement's own session (its thread holds the lane), or
             // any session of the single reactor: set the flag now. Its own
@@ -1109,6 +1109,12 @@ const Client = struct {
     local_direct_seen: u64 = 0,
     backend_start_us: ?i64 = null,
 
+    /// The published NOTIFY sequence of this client's database.
+    fn notifications(self: *const Client) *std.atomic.Value(u64) {
+        const binding = self.database_binding orelse return &notification_sequence;
+        return &cluster_notifications[binding.database.index];
+    }
+
     /// PostgreSQL sends NotificationResponse to an idle LISTEN session
     /// without waiting for its next query. A statement that commits NOTIFY
     /// moves notification_sequence; only then does an idle client take the
@@ -1118,7 +1124,7 @@ const Client = struct {
         if (self.commit_wait != 0) return;
         if (self.protocol != .postgres or self.blocked or self.closing or self.output_len != 0 or self.input_len != 0) return;
         if (cluster_options.database_cluster and self.database_binding == null) return;
-        if (!cluster_options.database_cluster and notification_sequence.load(.acquire) == self.notify_seen) return;
+        if (self.notifications().load(.acquire) == self.notify_seen) return;
         lockStore();
         defer unlockStore();
         const sequence = self.connection.store.database.notificationSequence();
@@ -1385,7 +1391,7 @@ const Client = struct {
             lane_held = true;
         };
         if (parallel) {
-            store.interrupt_context = self;
+            self.connection.store.interrupt_context = self;
             pollWorkerInterrupts(self, self.connection.id);
         }
         running_control = &self.connection.execution;
@@ -1420,7 +1426,7 @@ const Client = struct {
                 break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .start_tls = r.start_tls };
             },
         };
-        notification_sequence.store(store.database.notificationSequence(), .release);
+        self.notifications().store(self.connection.store.database.notificationSequence(), .release);
         if (self.connection.stagedSequence() != 0) {
             // Group commit: the record is appended but not flushed, and the
             // transaction stays invisible with its locks held. Flush outside
@@ -1698,7 +1704,7 @@ const Client = struct {
         const input=self.input[self.input_start..][0..self.input_len];
         // Autocommit or a lazy block (its fused read takes the block's
         // snapshot and records the table for ACCESS SHARE).
-        const key_exchange = if (store.max_query_work == 0 and self.connection.settings.statement_timeout_ms == 0 and
+        const key_exchange = if (self.connection.store.max_query_work == 0 and self.connection.settings.statement_timeout_ms == 0 and
             (self.connection.transactionStatus() == 'I' or self.connection.lazyReadable()))
             session.detachedKeyExchange(input)
         else
@@ -1738,7 +1744,7 @@ const Client = struct {
             data_gate.lockRead(reader.slot);
         }
         defer data_gate.unlockRead(reader.slot);
-        if (store.database.detachedReadsBlocked()) return false;
+        if (self.connection.store.database.detachedReadsBlocked()) return false;
         if (self.connection.transactionStatus() != 'I') {
             // Re-checked under the gate: a writer may have materialized the
             // block meanwhile. While a writer statement is in progress (it
@@ -1760,7 +1766,7 @@ const Client = struct {
         defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();reader.settleWork();
             if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = null;}
         self.cancel_request.store(0,.release);
-        self.connection.execution.reset(store.max_query_work);
+        self.connection.execution.reset(self.connection.store.max_query_work);
         self.connection.execution.context=self;self.connection.execution.poll=pollRead;
         running_control = &self.connection.execution;
         self.read_deadline=if(self.connection.settings.statement_timeout_ms==0) null else monotonicClock()+@as(i64,self.connection.settings.statement_timeout_ms)*1000000;
@@ -1771,19 +1777,19 @@ const Client = struct {
         context.session=self.connection.detachedReadSession(&self.connection.execution,statement_us);
         context.dialect=.postgres;
         // A lazy REPEATABLE READ block reads at its first statement's csn.
-        const snapshot: Raw.Snapshot = .{.csn=self.connection.detachedReadCsn(store.database.csn)};
+        const snapshot: Raw.Snapshot = .{.csn=self.connection.detachedReadCsn(self.connection.store.database.csn)};
         var prepared_primary_key = false;
         if (comptime @hasDecl(PG, "detachedPrimaryKey") and @hasDecl(Raw.ReadContext, "preparePrimaryKey")) {
             // A failed hint must not spend a second parse budget on queries
             // running under an explicit work limit. The normal lane owns them.
-            if (store.max_query_work == 0) if (session.detachedPrimaryKey(input)) |key| {
+            if (self.connection.store.max_query_work == 0) if (session.detachedPrimaryKey(input)) |key| {
                 const data_type: ?sql.DataType = switch (key.oid) {
                     20 => .integer,
                     21 => .smallint,
                     23 => .integer32,
                     else => null,
                 };
-                if (data_type) |ty| prepared_primary_key = context.preparePrimaryKey(&store.database,key.source,snapshot,ty) catch false;
+                if (data_type) |ty| prepared_primary_key = context.preparePrimaryKey(&self.connection.store.database,key.source,snapshot,ty) catch false;
             };
         }
         var prepared=true;
@@ -1815,7 +1821,7 @@ const Client = struct {
                 23 => .integer32,
                 else => return false,
             };
-            if (!(context.preparePrimaryKey(&store.database, exchange.key.source, snapshot, parameter) catch false))
+            if (!(context.preparePrimaryKey(&self.connection.store.database, exchange.key.source, snapshot, parameter) catch false))
                 return false;
             fused_reply = try session.handleDetachedKeyExchange(&self.connection, exchange, output);
         }
@@ -1872,7 +1878,7 @@ const Client = struct {
         const epoch = (mapped_table_epoch orelse return).observe() orelse return;
         const port = self.peer_port orelse return;
         const cookie = tcp.socketCookie(self.socket) orelse return;
-        const view = context.cachedPackedPrimaryKeyView(&store.database, exchange.key.source, snapshot, .integer32) orelse return;
+        const view = context.cachedPackedPrimaryKeyView(&self.connection.store.database, exchange.key.source, snapshot, .integer32) orelse return;
         if (view.columns.len == 0 or view.columns.len > pg.local_key.columns_max) return;
         const key = view.bank.field(view.bank.primary_column) orelse return;
         if (key.encoding != .integer or key.encoding.integer != 4) return;
@@ -2746,6 +2752,7 @@ const cluster_capacity = 4;
 const cluster_entries_capacity = cluster_capacity + 1;
 const primary_database = "postgres";
 const cluster_owner: u32 = 10;
+const default_tablespace: u32 = 1663;
 // The pristine template has fixed engine catalogs and no mutable database or WAL.
 const pristine_template: sql.DatabaseCatalogRow = .{
     .oid = 4, .owner = cluster_owner, .name = "template0",
@@ -2763,10 +2770,18 @@ const ClusterSlot = struct {
     backing: owned_pages.Region = .{},
     workspace: owned_pages.Region = .{},
     log_buffer: owned_pages.Region = .{},
+    facts: ?pages.Region = null,
+    fact_grant: Surplus = .{},
     database: ?*ClusterStore = null,
 
     fn close(self: *ClusterSlot) void {
-        if (self.database) |database| database.persistence.close();
+        if (self.database) |database| {
+            database.persistence.close();
+            if (self.facts != null) database.store.database.unbindFactSummaries();
+        }
+        self.fact_grant.drop();
+        if (self.facts) |*region| region.close();
+        self.facts = null;
         self.database = null;
         self.log_buffer.close() catch @panic("lost cluster log memory");
         self.workspace.close() catch @panic("lost cluster workspace");
@@ -2781,6 +2796,14 @@ var cluster_leases: [capacity]ClusterRegistry.LeaseEntry = undefined;
 var cluster_catalog: ClusterCatalog = .{};
 var cluster_slots: [cluster_entries_capacity]ClusterSlot = @splat(.{});
 var writable_template_id: ?ClusterRegistry.Id = null;
+/// template0 is listed, unless an older catalog has a database of that name.
+var pristine_template_listed = false;
+/// The databases share their roles, settings, tablespaces and attributes
+/// (ZPM Store.Cluster). False only for a cluster written before they did
+/// whose databases have different roles: each keeps its own.
+var cluster_shared = false;
+/// openCluster is done: a store opened later joins the others at once.
+var cluster_ready = false;
 // StoragePlan.transaction_bytes (--transaction-bytes) sizes this recovery
 // buffer, which Persistence also hands to the store as the change-record
 // encode buffer: any record written is recoverable. Reserved once by
@@ -2792,8 +2815,8 @@ var catalog_verifiers: [config.catalog_objects]scram.Verifier = undefined;
 var catalog_credentials: ?scram.Credentials = null;
 var bind_catalog_role = false;
 /// Role logins also use SQL-set role passwords (pg_authid.rolpassword):
-/// on with role binding. In a database cluster every database has its own
-/// role catalog: a login uses the catalog of the database it names.
+/// on with role binding. In a database cluster a login uses the catalog of
+/// the database it names.
 var catalog_passwords = false;
 /// Verifiers for MySQL and TDS password logins (the PostgreSQL credentials).
 var password_source: ?scram.Source = null;
@@ -2977,7 +3000,12 @@ var lazy_flushes: u64 = 0;
 /// ACCESS SHARE, exactly as if it had begun on this lane. A block whose
 /// slot cannot be reserved (transaction capacity) is aborted instead.
 fn flushLazyBlocks() void {
-    if (store.lazyPending() == 0) return;
+    var pending = store.lazyPending();
+    if (cluster_options.database_cluster) for (0..cluster_entries_capacity) |index| {
+        const peer = cluster_registry.readyStoreAt(index) orelse continue;
+        pending += peer.lazyPending();
+    };
+    if (pending == 0) return;
     lazy_flushes +%= 1;
     for (clients) |*client| {
         if (client.protocol != .postgres or !client.connection.lazyNeedsMaterializing()) continue;
@@ -3714,6 +3742,8 @@ var reactor_count: usize = 0;
 var reactor_stop: std.atomic.Value(bool) = .init(false);
 /// Committed NOTIFY count as last read under the store lock (any reactor).
 var notification_sequence: std.atomic.Value(u64) = .init(0);
+/// The same for each database of a cluster, by registry index.
+var cluster_notifications: [cluster_entries_capacity]std.atomic.Value(u64) = @splat(.init(0));
 var reactor_failed: std.atomic.Value(bool) = .init(false);
 var reactors: [max_reactors]Reactor = @splat(.{});
 
@@ -3784,7 +3814,6 @@ fn drainReactors() void {
 
 fn validateWorkers(options: Options) !void {
     if (options.workers == 0 or options.workers > max_reactors or options.workers > options.max_clients) return error.InvalidServerOptions;
-    if (options.database_cluster and options.workers != 1) return error.InvalidServerOptions;
     if (options.read_cache_bytes != 0 and options.workers < 2) return error.InvalidServerOptions;
     if (options.workers > 1 and !threads.available) return error.WorkersUnsupportedOnPlatform;
     if (options.reactor_cpu_locality and (!locality_available or options.workers < 2))
@@ -4091,7 +4120,9 @@ const Reactor = struct {
                         if (client.state.load(.acquire) != 2) continue;
                         if (client.cancel_request.load(.acquire) != 0)
                             pollWorkerInterrupts(client, client.connection.id);
-                        if (!client.blocked or !client.connection.wakeReady()) continue;
+                        if (!client.blocked) continue;
+                        if (cluster_options.database_cluster) client.connection.store.now_ns = now;
+                        if (!client.connection.wakeReady()) continue;
                         var position = woken_count;
                         while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1)
                             woken[position] = woken[position - 1];
@@ -4916,7 +4947,7 @@ fn expandedClientCharge(options: Options, plan: *const StoragePlan, startup: mac
 
 fn chooseWorkers(options: Options, plan: *const StoragePlan, observed: machine_capacity.Sample) !usize {
     if (options.workers != 0) return options.workers;
-    if (!threads.available or options.protocol != .postgres or options.database_cluster) return 1;
+    if (!threads.available or options.protocol != .postgres) return 1;
     const max_cpu = @min(options.max_clients, max_reactors, @as(usize, observed.plan.cpu_workers));
     if (max_cpu <= 1) return 1;
     const fixed = try storageCharges(options, plan, 0);
@@ -5018,13 +5049,13 @@ const minimum_headroom: u64 = 256 * 1024 * 1024;
 /// the configured pairs; each pair is charged to the memory ledger the first
 /// time a reader builds it (ZPM Config.external_fact_summaries). A refused
 /// charge leaves the query on its ordinary scan.
-fn bindFactSummaries(options: Options) !?pages.Region {
+fn bindFactSummaries(options: Options, target: *Store, admit: *const fn (u64) bool) !?pages.Region {
     const count = options.fact_summaries orelse profile.fact_summaries;
     const bytes = Raw.factSummaryBytes(count);
     if (bytes == 0) return null;
     var region = try pages.reserve(bytes);
     errdefer region.close();
-    _ = store.database.bindFactSummaryMemory(region.bytes, &admitFactSummaries);
+    _ = target.database.bindFactSummaryMemory(region.bytes, admit);
     return region;
 }
 var fact_summary_grant: Surplus = .{};
@@ -5196,6 +5227,17 @@ fn releaseRowArena(_: *anyopaque, words: []u64) void {
 fn admitFactSummaries(total_bytes: u64) bool {
     return fact_summary_grant.cover(total_bytes);
 }
+/// The same hook for the store of each cluster slot, with its own grant.
+const cluster_fact_admission = blk: {
+    var hooks: [cluster_entries_capacity]*const fn (u64) bool = undefined;
+    for (&hooks, 0..) |*hook, index| hook.* = &(struct {
+        fn admit(total_bytes: u64) bool {
+            return cluster_slots[index].fact_grant.cover(total_bytes);
+        }
+    }).admit;
+    const done = hooks;
+    break :blk done;
+};
 
 fn ensureStartupFits(options: Options, plan: *const StoragePlan, observed: machine_capacity.Sample) !void {
     const startup = (try storageCharges(options, plan, threadBytes(options.workers))).rounded;
@@ -5270,7 +5312,7 @@ pub fn applyAutoCapacity(options: *Options, explicit: AutoExplicit) !AutoReport 
     }
     const workers_explicit = options.workers != 0;
     var workers: usize = if (workers_explicit) options.workers else blk: {
-        if (!threads.available or options.protocol != .postgres or options.database_cluster) break :blk 1;
+        if (!threads.available or options.protocol != .postgres) break :blk 1;
         break :blk @max(1, @min(@as(usize, observed.plan.cpu_workers), @min(options.max_clients, max_reactors)));
     };
     const small_rows = if (explicit.rows) options.storage_rows else profile.rows;
@@ -5321,7 +5363,10 @@ fn autoClientCeiling(options: Options) usize {
 
 /// The expanded peak (expandedClientCharge) for any client count.
 fn autoPeak(options: Options, plan: *const StoragePlan, startup: machine_capacity.StartupCharges) !u64 {
-    const peak = try expandedClientCharge(options, plan, startup);
+    var peak = try expandedClientCharge(options, plan, startup);
+    // Every database of a cluster has storage of its own of this size.
+    const databases: u64 = if (options.database_cluster) cluster_entries_capacity else 1;
+    peak = try std.math.add(u64, peak, try std.math.mul(u64, databases - 1, @as(u64, plan.bytes) + plan.workspace_bytes + plan.transaction_bytes));
     if (!plan.typed_rows) return peak;
     // Typed rows are charged at CREATE TABLE: keep room for every slot
     // (table banks: for the tables the default --table-memory holds).
@@ -5329,7 +5374,7 @@ fn autoPeak(options: Options, plan: *const StoragePlan, startup: machine_capacit
     if (comptime table_banks) {
         rows_bytes = try std.math.mul(u64, try std.math.mul(u64, default_bank_tables, plan.versions), auto_typed_row_bytes);
     } else for (plan.budgets) |budget| rows_bytes = try std.math.add(u64, rows_bytes, try std.math.mul(u64, budget.versions, auto_typed_row_bytes));
-    return std.math.add(u64, peak, rows_bytes);
+    return std.math.add(u64, peak, try std.math.mul(u64, databases, rows_bytes));
 }
 
 fn autoPeakFor(base: Options, rows: usize, work_rows: usize, workers: usize) ?u64 {
@@ -5547,13 +5592,50 @@ fn clusterWalPath(oid: u32, buffer: []u8) ![]const u8 {
     return sig.fmt.bufPrint(buffer, "{s}.db-{d}.wal", .{ cluster_options.data, oid });
 }
 
-fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: bool, template: ?*Persistence) !*Store {
+/// The provider and peers of an open store: every database lists the same
+/// rows, and finds its own by OID.
+fn joinCluster(target: *Store) void {
+    target.database.setDatabaseCatalog(.{ .capacity = cluster_entries_capacity + 1, .row = &databaseCatalogRow,
+        .oid = target.database_oid, .peer = if (cluster_shared) &clusterEngine else null });
+    target.cluster = if (cluster_shared) .{ .capacity = cluster_entries_capacity, .at = &clusterStore, .changed = &describeDatabases } else null;
+}
+
+fn clusterStore(_: ?*const anyopaque, index: usize) ?*Store {
+    return cluster_registry.readyStoreAt(index);
+}
+
+fn clusterEngine(_: ?*const anyopaque, index: usize) ?*anyopaque {
+    return &(cluster_registry.readyStoreAt(index) orelse return null).database;
+}
+
+/// The names and owners the databases' shared objects give them.
+fn describeDatabases(_: ?*const anyopaque) void {
+    for (0..cluster_entries_capacity) |index| {
+        const entry = cluster_registry.metadataAt(index) orelse continue;
+        const given = if (cluster_shared) store.database.databaseAttributes(entry.oid) else null;
+        const created: ?*const ClusterCatalog.Entry = for (&cluster_catalog.entries) |*known| {
+            if (known.oid == entry.oid) break known;
+        } else null;
+        const name = if (given != null and given.?.name.len != 0) given.?.name else if (created) |known| known.slice() else writable_template.name;
+        cluster_registry.describe(entry.id, name, if (given) |attributes| attributes.owner else cluster_owner) catch @panic("database lost its name");
+    }
+}
+
+/// Whether the cluster has database `oid` (ZPM Store.forgetDatabases).
+fn databaseListed(_: ?*const anyopaque, oid: u32) bool {
+    if (oid == pristine_template.oid or oid == writable_template.oid) return true;
+    for (&cluster_catalog.entries) |*entry| if (entry.oid == oid) return true;
+    return false;
+}
+
+fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, primary: bool, create: bool, template: ?*Persistence) !*Store {
     var path_buffer: [4096]u8 = undefined;
     const path = try clusterWalPath(oid, &path_buffer);
     const identity: @import("persistence.sig").DatabaseIdentity = .{ .cluster = cluster_catalog.identity orelse return error.InvalidDatabaseCatalog, .oid = oid };
-    if (std.mem.eql(u8, name, primary_database)) {
+    if (primary) {
         store.database_oid = oid;
         _ = try persistence.initDatabase(path, store, recovery_buffer, identity, create);
+        joinCluster(store);
         return store;
     }
     const slot = &cluster_slots[id.index];
@@ -5571,25 +5653,41 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, name: []const u8, create: 
     try bindStoragePlan(&database.store.database, &database.persistence.replay_scratch, &plan, slot.backing.memory.bytes, null);
     try slot.workspace.reserve(&memory_ledger, plan.workspace_bytes);
     try database.store.database.bindWorkspaceMemory(slot.workspace.memory.bytes, cluster_options.work_rows);
+    slot.facts = try bindFactSummaries(cluster_options, &database.store, cluster_fact_admission[id.index]);
     try slot.log_buffer.reserve(&memory_ledger, plan.transaction_bytes);
     configureStore(&database.store, cluster_options);
     database.store.database_oid = oid;
     const log_buffer = slot.log_buffer.memory.bytes[0..plan.transaction_bytes];
     if (template) |source| try source.forkDatabase(path, identity, log_buffer);
     _ = try database.persistence.initDatabase(path, &database.store, log_buffer, identity, create and template == null);
+    joinCluster(&database.store);
     return &database.store;
 }
 
-fn createClusterDatabase(name: []const u8, template: ?*Persistence) !void {
+/// CREATE DATABASE, in crash-safe order: the OID is reserved, the shared
+/// objects learn the attributes (a row nobody sees while the database is not
+/// listed, and that the next start removes), the store is written with the
+/// cluster's shared objects, and the journal lists it.
+fn createClusterDatabase(name: []const u8, template: ?*Persistence, attributes: ?*const Raw.DatabaseAttributes) !void {
     if (!cluster_catalog.canCreate()) return error.DatabaseCapacity;
+    const primary = attributes == null;
+    const plain = primary or (attributes.?.owner == cluster_owner and !attributes.?.is_template and attributes.?.allow_connections and
+        attributes.?.connection_limit == -1 and attributes.?.tablespace == default_tablespace);
+    // Roles of one database own nothing outside it.
+    if (!plain and !cluster_shared) return error.UnsupportedStatement;
     const oid = std.math.add(u32, @max(pristine_template.oid, cluster_catalog.high_water), 1) catch return error.DatabaseCapacity;
-    const id = try cluster_registry.reserve(name, oid, cluster_owner);
+    const id = try cluster_registry.reserve(name, oid, if (attributes) |given| given.owner else cluster_owner);
     errdefer _ = cluster_registry.abortReservation(id) catch @panic("lost database reservation");
     try cluster_catalog.reserve(oid);
-    const opened = try clusterStoreOpen(id, oid, name, true, template);
+    // Not when the journal's own write is in doubt: the next start knows
+    // whether it lists the database.
+    errdefer if (!plain and !cluster_catalog.failed) store.forgetDatabases(null, &databaseListed) catch {};
+    if (!plain) try store.storeDatabaseAttributes(oid, attributes.?);
+    const opened = try clusterStoreOpen(id, oid, primary, true, template);
     errdefer {
         if (opened == store) persistence.close() else cluster_slots[id.index].close();
     }
+    if (!primary and cluster_shared) try opened.adoptShared(store);
     try cluster_registry.stageStore(id, opened);
     try cluster_catalog.publish(oid, cluster_owner, name);
     cluster_registry.publish(id) catch @panic("durable database publication lost");
@@ -5606,11 +5704,17 @@ fn openCluster() !void {
         try entropy.fill(&identity);
         try cluster_catalog.initializeIdentity(identity);
     }
+    cluster_shared = true;
+    cluster_ready = false;
+    pristine_template_listed = for (&cluster_catalog.entries) |*entry| {
+        if (entry.oid != 0 and std.mem.eql(u8, entry.slice(), pristine_template.name)) break false;
+    } else true;
     writable_template_id = for (&cluster_catalog.entries) |*entry| {
         if (entry.oid != 0 and std.mem.eql(u8, entry.slice(), writable_template.name)) break null;
     } else try cluster_registry.reserve(writable_template.name, writable_template.oid, writable_template.owner);
     if (cluster_catalog.writable_template) try ensureWritableTemplate();
     var previous: u32 = 0;
+    var primary_open = false;
     while (true) {
         var next: ?*const ClusterCatalog.Entry = null;
         for (&cluster_catalog.entries) |*entry| {
@@ -5618,22 +5722,38 @@ fn openCluster() !void {
         }
         const entry = next orelse break;
         if (entry.owner != cluster_owner) return error.InvalidDatabaseCatalog;
-        const id = try cluster_registry.reserve(entry.slice(), entry.oid, entry.owner);
-        try cluster_registry.stageStore(id, try clusterStoreOpen(id, entry.oid, entry.slice(), false, null));
+        // A renamed database's old name may be another's now: each has a
+        // name of its own until all are open and describeDatabases knows.
+        var opening: [16]u8 = undefined;
+        const id = try cluster_registry.reserve(try sig.fmt.bufPrint(&opening, "\x01{d}", .{entry.oid}), entry.oid, entry.owner);
+        // The first database created is the server's own store.
+        const primary = !primary_open and std.mem.eql(u8, entry.slice(), primary_database);
+        try cluster_registry.stageStore(id, try clusterStoreOpen(id, entry.oid, primary, false, null));
         try cluster_registry.publish(id);
+        primary_open = primary_open or primary;
         previous = entry.oid;
     }
     cluster_registry.raiseOidHighWater(cluster_catalog.high_water);
-    if (cluster_registry.lookup(primary_database) == null) {
+    if (!primary_open) {
         if (!cluster_options.create_data or previous != 0) return error.InvalidDatabaseCatalog;
-        try createClusterDatabase(primary_database, null);
+        try createClusterDatabase(primary_database, null, null);
     }
+    // Before any session: a crash may have left a store behind the others,
+    // or attributes of a database that was not created or is gone.
+    cluster_shared = try store.syncCluster();
+    for (0..cluster_entries_capacity) |index| joinCluster(cluster_registry.readyStoreAt(index) orelse continue);
+    if (cluster_shared) try store.forgetDatabases(null, &databaseListed) else
+        dataNotice(cluster_options.data, " (databases with different roles: roles stay separate in each database)\n");
+    describeDatabases(null);
+    if (!cluster_registry.unique()) return error.InvalidDatabaseCatalog;
+    cluster_ready = true;
     try validateClusterPrepared();
 }
 
 fn ensureWritableTemplate() !void {
     const id = writable_template_id orelse return error.InvalidDatabaseCatalog;
     if (cluster_registry.metadataAt(id.index) != null) return;
+    drainReaders();
     if (!cluster_catalog.writable_template) {
         var path_buffer: [4096]u8 = undefined;
         const path = try clusterWalPath(writable_template.oid, &path_buffer);
@@ -5646,15 +5766,17 @@ fn ensureWritableTemplate() !void {
             .oid = writable_template.oid,
         });
     }
-    const opened = try clusterStoreOpen(id, writable_template.oid, writable_template.name, false, null);
+    const opened = try clusterStoreOpen(id, writable_template.oid, false, false, null);
     errdefer cluster_slots[id.index].close();
     if (!cluster_catalog.writable_template) {
         const staged = &cluster_slots[id.index].database.?.persistence;
         if (staged.sequence != 1) return error.InvalidDatabaseIdentity;
         try cluster_catalog.markWritableTemplate();
     }
+    if (cluster_ready and cluster_shared) try opened.adoptShared(store);
     cluster_registry.stageStore(id, opened) catch @panic("lost writable template store");
     cluster_registry.publish(id) catch @panic("lost writable template");
+    if (cluster_ready) describeDatabases(null);
 }
 
 fn validateClusterPrepared() !void {
@@ -5688,20 +5810,22 @@ fn checkClusterPrepared(current: *const Store, gid: *const Raw.PreparedWal.Gid, 
     if (operation == .prepare and count >= current.prepared_limit) return error.TransactionCapacity;
 }
 
-fn clusterAcl(_: ?*anyopaque, principal: u32, metadata: ClusterRegistry.Metadata) bool {
-    return principal == metadata.owner;
+/// The database's own CONNECT privilege and limits decide, once the store is
+/// known (Connection.bindAuthenticatedRole).
+fn clusterAcl(_: ?*anyopaque, _: u32, _: ClusterRegistry.Metadata) bool {
+    return true;
 }
 
 fn databaseCatalogRow(_: ?*const anyopaque, index: usize) ?sql.DatabaseCatalogRow {
     if (index == cluster_entries_capacity) return if (pristineTemplateAvailable()) pristine_template else null;
     if (writable_template_id) |id| if (index == id.index) return writable_template;
     const entry = cluster_registry.metadataAt(index) orelse return null;
-    return .{ .oid = entry.oid, .owner = entry.owner, .name = entry.name };
+    return .{ .oid = entry.oid, .owner = entry.owner, .name = entry.name, .clients = @intCast(entry.clients) };
 }
 
 fn pristineTemplateAvailable() bool {
     // Preserve catalogs created before the template name was reserved.
-    return cluster_registry.lookup(pristine_template.name) == null;
+    return pristine_template_listed;
 }
 
 /// pg_database of the standalone store: the store's own database (listed
@@ -5724,14 +5848,12 @@ fn standaloneDatabaseCatalogRow(_: ?*const anyopaque, index: usize) ?sql.Databas
 /// login role is the bootstrap superuser without a SQL-set password).
 fn clusterDatabaseStore(name: []const u8) ?struct { store: *Store, oid: u32 } {
     const entry = cluster_registry.lookup(name) orelse return null;
-    const selected = if (std.mem.eql(u8, entry.name, primary_database)) store else
-        &(cluster_slots[entry.id.index].database orelse return null).store;
-    return .{ .store = selected, .oid = entry.oid };
+    return .{ .store = cluster_registry.readyStoreAt(entry.id.index) orelse return null, .oid = entry.oid };
 }
 
-/// Cluster role logins (pg.AdmissionHook.lookup): roles are per database
-/// (each database's store has its own pg_authid), so the startup user's
-/// verifier comes from the database the client names. A role with a
+/// Cluster role logins (pg.AdmissionHook.lookup): every database's store has
+/// the cluster's pg_authid (or its own, see cluster_shared), so the startup
+/// user's verifier comes from the database the client names. A role with a
 /// SQL-set SCRAM password uses it; a role without one uses the configured
 /// credentials. A user that is not a role of that database gets the
 /// configured stand-in with `found` false: the proof fails as 28P01 after
@@ -5764,15 +5886,18 @@ fn clusterAdmit(context: *anyopaque, connection: *DB, request: pg.StartupAdmissi
     if (request.bind_role != bind_catalog_role) return error.AdmissionDenied;
     if (!request.bind_role and !std.mem.eql(u8, request.user, cluster_options.auth_user orelse "postgres")) return error.AdmissionDenied;
     if (request.method == .trusted and !cluster_options.insecure_local) return error.AdmissionDenied;
-    if (std.mem.eql(u8, request.database, pristine_template.name) and pristineTemplateAvailable())
-        return error.DatabaseConnectionsDisabled;
+    if (isPristineTemplate(request.database)) return error.DatabaseConnectionsDisabled;
     if (isWritableTemplate(request.database)) try ensureWritableTemplate();
     const binding = try cluster_registry.attach(request.database, .{ .principal = cluster_owner, .allowed = &clusterAcl });
     errdefer cluster_registry.release(binding.lease) catch @panic("lost provisional database lease");
     const former = connection.store;
     connection.store = binding.store;
     errdefer connection.store = former;
-    if (request.bind_role) {
+    if (!request.bind_role) {
+        if (binding.store.database.databaseAttributes(binding.store.database_oid)) |attributes| {
+            if (!attributes.allow_connections) return error.DatabaseConnectionsDisabled;
+        }
+    } else {
         // The verifier came from this database's catalog: the login runs
         // as that role here (NOLOGIN, CONNECTION LIMIT and CONNECT checked
         // by the store) before any startup option applies.
@@ -5789,142 +5914,88 @@ fn clusterAdmit(context: *anyopaque, connection: *DB, request: pg.StartupAdmissi
 }
 
 fn resolveDatabaseTemplate(name: []const u8, caller: ClusterRegistry.Id) !?*Persistence {
-    if (std.mem.eql(u8, name, pristine_template.name)) {
-        if (!pristineTemplateAvailable()) return error.UnsupportedStatement;
-        return null;
-    }
+    if (isPristineTemplate(name)) return null;
+    if (!pristineTemplateAvailable() and std.mem.eql(u8, name, pristine_template.name)) return error.UnsupportedStatement;
     if (isWritableTemplate(name) and !cluster_catalog.writable_template) return null;
     const source = cluster_registry.lookup(name) orelse return error.DatabaseNotFound;
     const own_client: usize = @intFromBool(source.id.index == caller.index);
     if (source.clients > own_client) return error.DatabaseBusy;
-    const selected = if (std.mem.eql(u8, source.name, primary_database)) persistence else
+    const selected = if (cluster_registry.readyStoreAt(source.id.index) == store) persistence else
         &cluster_slots[source.id.index].database.?.persistence;
     if (selected.store.?.preparedCount() != 0) return error.DatabaseBusy;
     return selected;
 }
 
-fn isWritableTemplate(name: []const u8) bool {
-    return writable_template_id != null and std.mem.eql(u8, name, writable_template.name);
+/// The name ALTER DATABASE gave a template, which the registry lists only
+/// once it is open.
+fn templateName(template: *const sql.DatabaseCatalogRow) []const u8 {
+    const given = store.database.databaseAttributes(template.oid) orelse return template.name;
+    return if (given.name.len != 0) given.name else template.name;
 }
 
-/// The role a cluster utility statement runs as, in its database's role
-/// catalog (roles are per database store), with PostgreSQL's checks.
-const ClusterActor = struct {
-    database: *Raw,
-    user: u32,
-    flags: u32,
+fn isWritableTemplate(name: []const u8) bool {
+    return writable_template_id != null and std.mem.eql(u8, name, templateName(&writable_template));
+}
 
-    // zpm catalog_objects' pg_authid attribute bits.
-    const role_superuser: u32 = 1;
-    const role_createdb: u32 = 8;
+fn isPristineTemplate(name: []const u8) bool {
+    return pristineTemplateAvailable() and std.mem.eql(u8, name, templateName(&pristine_template));
+}
 
-    fn of(connection: *DB) ClusterActor {
-        const session = &connection.engine_session;
-        const user = if (session.values.role != 0) session.values.role else session.sessionUser();
-        const database = &connection.store.database;
-        return .{ .database = database, .user = user, .flags = database.catalog_objects.roleFlags(user, .{ .csn = database.csn }) orelse 0 };
+/// The plans the reactors' read contexts keep between requests name their
+/// database by address and commit number, and the next database in this slot
+/// has the same address. Readers are out (drainReaders).
+fn forgetReaderPlans(database: *const Raw) void {
+    for (&reactors) |*reactor| {
+        const context = reactor.reader.context orelse continue;
+        if (context.retained) |*plan| if (plan.database == database) {
+            context.retained = null;
+        };
+        context.own_primary_keys = .{};
     }
+}
 
-    /// superuser()
-    fn superuser(self: ClusterActor) bool {
-        return self.flags & role_superuser != 0;
-    }
-
-    /// have_createdb_privilege()
-    fn createdb(self: ClusterActor) bool {
-        return self.superuser() or self.flags & role_createdb != 0;
-    }
-
-    /// object_ownercheck: a superuser, or has_privs_of_role(user, owner).
-    fn owns(self: ClusterActor, owner: u32) bool {
-        return self.superuser() or self.database.catalog_objects.memberOf(self.user, owner, true, .{ .csn = self.database.csn });
-    }
-
-    /// check_can_set_role's test (member_can_set_role).
-    fn canSetRole(self: ClusterActor, role: u32) bool {
-        return self.superuser() or self.database.catalog_objects.membershipPath(self.user, role, .set, .{ .csn = self.database.csn });
-    }
-
-    fn roleNamed(self: ClusterActor, name: []const u8) ?u32 {
-        return self.database.catalog_objects.roleByName(name, .{ .csn = self.database.csn });
-    }
-
-    /// `err` described with PostgreSQL's text for the client.
-    fn raise(self: ClusterActor, comptime err: anytype, comptime format: []const u8, args: anytype) @TypeOf(err) {
-        _ = self.database.raiseWith(err).message(format, args);
-        return err;
-    }
-
-    fn denied(self: ClusterActor, comptime format: []const u8, args: anytype) @TypeOf(error.InsufficientPrivilege) {
-        return self.raise(error.InsufficientPrivilege, format, args);
-    }
-};
-
+/// CREATE DATABASE and DROP DATABASE. The engine makes PostgreSQL's checks
+/// (dbcommands.c) in the session's role; everything else about databases,
+/// ALTER DATABASE included, is an ordinary statement of the engine.
 fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anyerror!?[]const u8 {
     const command = (try Raw.parseDatabaseCommand(source, .{})) orelse return null;
     const client: *Client = @ptrCast(@alignCast(context));
     const binding = client.database_binding orelse return error.AdmissionDenied;
     if (connection.transactionStatus() != 'I') return error.ActiveSqlTransaction;
     if (cluster_catalog.failed) return error.WriterPoisoned;
-    // PostgreSQL's dbcommands.c checks, against GetUserId() (SET ROLE's
-    // role, else the session user) in this database's role catalog. The
-    // cluster's databases all belong to the bootstrap superuser and it
-    // stores no other owner: what PostgreSQL would let another role own
-    // stays 0A000 once its privilege checks pass.
-    const actor = ClusterActor.of(connection);
+    // The registry, and stores readers use, change below.
+    drainReaders();
+    connection.installSession();
+    const engine = &connection.store.database;
     switch (command) {
-        .create => |create| {
-            // createdb: have_createdb_privilege, then check_can_set_role
-            // with the caller as the new database's owner.
-            if (!actor.createdb()) return actor.denied("permission denied to create database", .{});
-            if (actor.user != cluster_owner) return error.UnsupportedStatement;
-            const name = create.name.slice();
-            if (std.mem.eql(u8, name, pristine_template.name) or isWritableTemplate(name) or cluster_registry.lookup(name) != null)
-                return error.DuplicateDatabase;
-            const template = if (create.template) |selected| try resolveDatabaseTemplate(selected.slice(), binding.database) else
-                if (writable_template_id != null) try resolveDatabaseTemplate(writable_template.name, binding.database) else null;
-            try createClusterDatabase(name, template);
+        .create => |*create| {
+            const attributes = try engine.checkCreateDatabase(create);
+            const template_name = if (create.template) |*selected| selected.slice() else templateName(&writable_template);
+            const template = if (create.template != null or writable_template_id != null) try resolveDatabaseTemplate(template_name, binding.database) else null;
+            try createClusterDatabase(create.name.slice(), template, &attributes);
             return "CREATE DATABASE";
         },
-        .alter_owner => |change| {
-            // ExecAlterOwnerStmt resolves the new owner (42704) before
-            // AlterDatabaseOwner looks up the database.
-            const new_owner = actor.roleNamed(change.owner.slice()) orelse
-                return actor.raise(error.UndefinedObject, "role \"{s}\" does not exist", .{change.owner.slice()});
-            const name = change.name.slice();
-            const owner = if (isWritableTemplate(name)) writable_template.owner else
-                if (std.mem.eql(u8, name, pristine_template.name) and pristineTemplateAvailable()) pristine_template.owner else
-                (cluster_registry.lookup(name) orelse return actor.raise(error.DatabaseNotFound, "database \"{s}\" does not exist", .{name})).owner;
-            // The same owner succeeds without checks (an archive restates it).
-            if (owner == new_owner) return "ALTER DATABASE";
-            if (!actor.owns(owner)) return actor.denied("must be owner of database {s}", .{name});
-            if (!actor.canSetRole(new_owner)) return actor.denied("must be able to SET ROLE \"{s}\"", .{change.owner.slice()});
-            if (!actor.createdb()) return actor.denied("permission denied to change owner of database", .{});
-            // This cluster stores one owner.
-            return error.UnsupportedStatement;
-        },
-        .drop => |drop| {
-            const name = drop.name.slice();
-            const pristine = std.mem.eql(u8, name, pristine_template.name) and pristineTemplateAvailable();
-            const template = pristine or isWritableTemplate(name);
-            const found = if (template) null else cluster_registry.lookup(name);
-            if (!template and found == null) return if (drop.if_exists) "DROP DATABASE" else error.DatabaseNotFound;
-            // dropdb: object_ownercheck, then the template and busy checks.
-            const owner = if (found) |entry| entry.owner else cluster_owner;
-            if (!actor.owns(owner)) return actor.denied("must be owner of database {s}", .{name});
-            if (template) return error.DropTemplateDatabase;
-            const target = found.?;
-            if (std.mem.eql(u8, target.name, primary_database) or target.id.index == binding.database.index) return error.DatabaseBusy;
-            const slot = &cluster_slots[target.id.index];
-            if (slot.database.?.store.storage_failed or slot.database.?.store.preparedCount() != 0) return error.DatabaseBusy;
+        .drop => |*drop| {
+            const oid = (try engine.checkDropDatabase(drop.name.slice(), drop.if_exists)) orelse return null;
+            const target = cluster_registry.lookup(drop.name.slice()) orelse return error.DropTemplateDatabase;
+            if (target.oid != oid or target.oid == writable_template.oid) return error.DropTemplateDatabase;
+            const dropped = cluster_registry.readyStoreAt(target.id.index) orelse return error.DatabaseBusy;
+            if (dropped == store or dropped == connection.store) return error.DatabaseBusy;
+            if (dropped.storage_failed or dropped.preparedCount() != 0) return error.DatabaseBusy;
             try cluster_registry.beginDrop(target.id);
             // On an uncertain sync outcome, keep the database fenced until
             // restart resolves the durable tombstone.
             try cluster_catalog.drop(target.oid);
             _ = cluster_registry.finishDrop(target.id) catch @panic("durable database tombstone lost");
-            slot.close();
+            cluster_notifications[target.id.index].store(0, .release);
+            forgetReaderPlans(&dropped.database);
+            cluster_slots[target.id.index].close();
             var path_buffer: [4096]u8 = undefined;
             if (clusterWalPath(target.oid, &path_buffer)) |path| disk.remove(path) catch {} else |_| {}
+            // The database is gone: its attributes, grants and settings go
+            // now, or at the next start.
+            if (cluster_shared) connection.store.forgetDatabases(null, &databaseListed) catch |err|
+                dataNotice(@errorName(err), " (a dropped database's attributes go at the next start)\n");
             return "DROP DATABASE";
         },
     }
@@ -5935,15 +6006,16 @@ fn configureStore(target: *Store, options: Options) void {
     target.monotonic_clock = &monotonicClock;
     target.max_query_work = options.max_query_work;
     // Lazy transaction blocks: lockStore gives every lazy block with a
-    // pending read its slot before a writer runs (flushLazyBlocks), which
-    // covers the standalone store, not a cluster's databases.
-    if (comptime @hasField(Store, "lazy_blocks_enabled")) target.lazy_blocks_enabled = !options.database_cluster;
+    // pending read its slot before a writer runs, whichever database either
+    // uses (flushLazyBlocks).
+    if (comptime @hasField(Store, "lazy_blocks_enabled")) target.lazy_blocks_enabled = true;
     target.prepared_limit = options.max_prepared_transactions;
     target.interrupt_poll = if (parallel) &pollWorkerExecution else &pollInterrupts;
     target.zone_provider = .{ .context = @ptrCast(&zones), .lookup = &Zones.lookup };
     target.entropy = &entropySource;
     target.sleep = &sleepMicroseconds;
     target.role_sessions = &roleSessions;
+    target.database_sessions = &databaseSessions;
     target.database.setLargeObjectFiles(sql.LargeObjectFiles.native(disk.StreamFile));
     if (options.database_cluster) {
         target.prepared_check = &checkClusterPrepared;
@@ -5973,9 +6045,20 @@ fn roleSessions(target: *const Store, role: u32) usize {
     var count: usize = 0;
     for (clients) |*client| {
         if (client.state.load(.acquire) != 2) continue;
-        // Role OIDs are per store (each cluster database has its own catalog).
-        if (client.connection.store != target) continue;
+        // Shared roles: every database's sessions count.
+        if (!cluster_shared and client.connection.store != target) continue;
         if (client.connection.engine_session.session_role == role) count += 1;
+    }
+    return count;
+}
+
+/// Store.database_sessions: published role logins in `target`'s database.
+fn databaseSessions(target: *const Store) usize {
+    var count: usize = 0;
+    for (clients) |*client| {
+        if (client.state.load(.acquire) != 2 or client.connection.store != target) continue;
+        // The one being bound has no role yet.
+        if (client.connection.engine_session.session_role != 0) count += 1;
     }
     return count;
 }
@@ -6180,7 +6263,7 @@ fn runServer(requested: Options) !void {
     try workspace.reserve(&memory_ledger,plan.workspace_bytes);
     defer workspace.close() catch @panic("lost query workspace ownership");
     try store.database.bindWorkspaceMemory(workspace.memory.bytes, options.work_rows);
-    var fact_memory: ?pages.Region = try bindFactSummaries(options);
+    var fact_memory: ?pages.Region = try bindFactSummaries(options, store, &admitFactSummaries);
     defer if (fact_memory) |*region| {
         store.database.unbindFactSummaries();
         fact_summary_grant.drop();

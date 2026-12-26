@@ -172,13 +172,14 @@ Use `--database-cluster` to serve independent PostgreSQL databases. Start with
 `--create-data` and a new data path prefix, then connect to `dbname=postgres`
 with the configured SCRAM login. The mode supports `CREATE DATABASE`,
 `DROP DATABASE`, database creation from a template, and discovery through
-`pg_database`. The four ordinary databases share one reactor and have
-independent WAL and storage budgets. The built-in `template1` has its own
+`pg_database`. `ALTER DATABASE` changes a database's name, owner, limits,
+tablespace and settings. The four ordinary databases share their roles and
+the server's reactors, and have independent WAL and storage budgets. The built-in `template1` has its own
 WAL once opened. Use `TEMPLATE template0` to create a pristine database.
 The single-WAL offline backup command is unavailable in cluster mode.
 Restarted with `--auth-credentials-file` (or `--auth-catalog-role`), each
-login binds a role of the database it names; roles and their passwords are
-per database ([roles in a database cluster](MYSQL_TDS_AUTHENTICATION.md#roles-in-a-database-cluster)).
+login binds a role; roles and their passwords belong to the whole cluster
+([roles in a database cluster](MYSQL_TDS_AUTHENTICATION.md#roles-in-a-database-cluster)).
 [PostgreSQL cluster operations](../POSTGRES_CLUSTER.md)
 
 Listeners bind to 127.0.0.1 by default; `--listen-addresses` (for example

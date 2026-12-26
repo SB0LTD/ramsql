@@ -145,7 +145,7 @@ without a password:
   wall clock.
 - Changes take effect at the next login, without a restart, and survive a
   restart with the WAL. In a database cluster (`--database-cluster`) roles
-  belong to one database: see [roles in a database cluster](#roles-in-a-database-cluster).
+  belong to the whole cluster: see [roles in a database cluster](#roles-in-a-database-cluster).
 - A PostgreSQL SCRAM challenge carries the salt and iteration count of the
   password it checks. SQL-set secrets use PostgreSQL's 16-byte salt and 4096
   rounds; unknown users get the credentials' stand-in, whose profile is the
@@ -184,35 +184,30 @@ does the cache.
 `--database-cluster` (PostgreSQL only) accepts the same role binding:
 `--auth-credentials-file`, or `--auth-catalog-role` with `--auth-user` and
 `--auth-verifier-file`, on an existing cluster (not with `--create-data`).
-Unlike PostgreSQL, where `pg_authid` is shared by the whole cluster, every
-RAMSQL cluster database has its own role catalog: `CREATE ROLE`, `ALTER
-ROLE ... PASSWORD`, grants and policies run in one database's store and
-change only that database. A login therefore uses the database it names:
+As in PostgreSQL, roles belong to the cluster: `CREATE ROLE`, `ALTER ROLE`,
+memberships and passwords count in every database, whichever one the
+statement ran in. Table grants and policies belong to their database.
 
-- The startup user must be a role of that database. Its SQL-set SCRAM
-  password there, or else the credentials (file or verifier), is checked
-  once, during SCRAM. A role that exists only in another database, and an
-  unknown user, fail with `28P01` after the same work as a wrong password
-  (the credentials' stand-in salt and rounds).
-- `ALTER ROLE alice PASSWORD ...` run in `sales` changes `alice` in `sales`
-  only; an `alice` of `postgres` keeps its own password. Run the statement
-  in every database where the role should change. Passwords survive a
-  restart with each database's WAL.
-- After the password, the role's `NOLOGIN` (`28000`), `CONNECTION LIMIT`
-  (`53300`; it counts the role's sessions in that database) and `CONNECT`
-  on that database (`42501`; `REVOKE CONNECT ON DATABASE name FROM PUBLIC`
-  in the database itself) are checked as in the table above. The session
-  then runs as the role there: grants and row security apply.
+- The startup user must be a role of the cluster. Its SQL-set SCRAM
+  password, or else the credentials (file or verifier), is checked once,
+  during SCRAM. An unknown user fails with `28P01` after the same work as a
+  wrong password (the credentials' stand-in salt and rounds).
+- After the password, the database's `ALLOW_CONNECTIONS` (`55000`) and
+  `CONNECTION LIMIT` (`53300`; superusers are exempt), the role's `NOLOGIN`
+  (`28000`) and `CONNECTION LIMIT` (`53300`; its sessions in every
+  database) and `CONNECT` on that database (`42501`) are checked. The
+  session then runs as the role: grants and row security apply.
 - A database that does not exist answers `3D000` only after a valid
-  password from the credentials; SQL-set passwords belong to a database, so
-  they cannot authenticate there (`28P01`).
-- The credentials are not checked against any catalog at startup: a file
-  entry whose role a database lacks only fails there at login.
-- `CREATE DATABASE`, `DROP DATABASE` and `ALTER DATABASE ... OWNER` stay
-  with the bootstrap superuser (`ramsql`, which owns every database of the
-  cluster): other roles, superusers included, get `42501`. `template1`
-  starts with the bootstrap catalog only, and a database created from a
-  template copies its roles and their passwords.
+  password from the credentials; SQL-set passwords are read from the
+  database a login names, so they cannot authenticate there (`28P01`).
+- The credentials are not checked against the catalog at startup: a file
+  entry without a role only fails at login.
+- `CREATE DATABASE` needs a superuser or `CREATEDB`; `DROP DATABASE` and
+  `ALTER DATABASE` need the database's owner or a superuser (`42501`).
+- A cluster written by 0.5.0 or older kept roles per database. It opens
+  with shared roles when its databases have the same ones. When they differ,
+  the server says so at startup and every database keeps its own, with the
+  old rules: make the roles equal in each database and restart.
 - `--tls-cert-der` and `--tls-key-raw` work in cluster mode (TLS 1.3 with
   SCRAM-SHA-256-PLUS), as for a single database.
 
