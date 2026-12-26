@@ -390,6 +390,42 @@ def test_catalog_read_routing(server):
         pg.ok("DROP TABLE wire_catalog")
 
 
+def test_routine_queries_extended(server):
+    """Functions, triggers and rules that run queries, called from
+    extended-protocol statements. The server parses a bound statement
+    before its writer section: a nested query must leave it intact, on
+    the second and later executions too.
+    """
+    def run(pg, statement, query, argument, parse=True):
+        bind = packet(b"B", b"\0" + statement + struct.pack("!HHI", 0, 1, len(argument)) + argument + b"\0\0")
+        message = packet(b"P", statement + query + b"\0" + struct.pack("!H", 0)) if parse else b""
+        pg.sock.sendall(message + bind + packet(b"D", b"P\0") + packet(b"E", b"\0" + U32.pack(0)) + packet(b"S"))
+        messages = pg.ready()
+        check(not errors(messages), f"{query!r}: {errors(messages)!r}")
+        return rows(messages)
+
+    with connection(server) as pg:
+        pg.ok("CREATE TABLE wire_nest (a INTEGER)")
+        pg.ok("CREATE TABLE wire_nest_log (a INTEGER, seen BIGINT)")
+        pg.ok("INSERT INTO wire_nest SELECT generate_series(0, 19)")
+        pg.ok("CREATE FUNCTION wire_nested(INTEGER) RETURNS INTEGER LANGUAGE plpgsql STABLE AS "
+              "'BEGIN RETURN (SELECT count(*) FROM wire_nest) * 0 + $1; END'")
+        pg.ok("CREATE FUNCTION wire_logged() RETURNS trigger LANGUAGE plpgsql AS "
+              "'BEGIN INSERT INTO wire_nest_log SELECT NEW.a, count(*) FROM wire_nest; RETURN NEW; END'")
+        read = b"SELECT count(*), 'after' FROM wire_nest WHERE a < wire_nested(1) + $1"
+        for statement in (b"\0", b"nested\0"):
+            for turn in range(5):
+                parse = statement == b"\0" or turn == 0
+                check(run(pg, statement, read, b"5", parse) == [["6", "after"]], f"nested read {statement!r}, turn {turn}")
+        pg.ok("CREATE TRIGGER wire_nest_t BEFORE UPDATE ON wire_nest FOR EACH ROW EXECUTE FUNCTION wire_logged()")
+        for turn in range(1, 6):
+            check(run(pg, b"\0", b"UPDATE wire_nest SET a = a + 0 WHERE a < wire_nested(1) + $1 RETURNING a, 'kept'", b"2")
+                  == [["0", "kept"], ["1", "kept"], ["2", "kept"]], f"nested update, turn {turn}")
+            pg.ok("SELECT count(*), min(seen), max(a) FROM wire_nest_log", [[str(3 * turn), "20", "2"]])
+        pg.ok("DROP TABLE wire_nest, wire_nest_log")
+        pg.ok("DROP FUNCTION wire_nested(INTEGER), wire_logged()")
+
+
 def test_temporal_read_routing(binary):
     facts = json.loads(subprocess.check_output([str(binary), "--capabilities"]))
     workers = "2" if facts["native_workers_available"] else "1"
@@ -1306,6 +1342,7 @@ def main():
     started = time.monotonic()
     with Server(binary) as server:
         for test in (test_crud_shared, test_parameterized_primary_key, test_read_error_reports, test_catalog_read_routing,
+                     test_routine_queries_extended,
                      test_detached_relation_locks,
                      test_fragmented_and_coalesced, test_ssl_negotiation,
                      test_half_close_and_partial_reads,
