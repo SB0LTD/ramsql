@@ -5,6 +5,10 @@ then requires every in-scope file (compatibility/regress-scope.json) to match on
 of PostgreSQL's expected outputs exactly, after the scope file's masks are applied
 to both sides (EXPLAIN output; row order of results without a top-level ORDER BY).
 Out-of-scope files still run, because later files use what they create.
+Files under the scope file's `cluster_files` need several databases: they run again,
+after test_setup, on a small `--database-cluster` server of their own, and that output
+is the one compared (each database reserves its own memory, so the whole suite's
+capacity would be reserved once per database).
 
     sig build -Dregress-helpers=true -Doptimize=ReleaseSafe
     python tools/regress/run_regress.py --binary sig-out/bin/ramsql \
@@ -309,6 +313,60 @@ def schedule_tests(regress_dir):
     return names
 
 
+CLUSTER_CAPACITY = ["--rows", "20480", "--versions", "40960", "--work-rows", "20480"]
+
+
+def create_database(pg_bin, port, env, name):
+    subprocess.run([str(Path(pg_bin) / "psql"), "-X", "-h", "127.0.0.1", "-p", str(port), "-U", "ramsql",
+                    "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", f"CREATE DATABASE {name}"],
+                   env=env, check=True, timeout=60)
+
+
+def run_cluster_files(args, names, work, regress_dir):
+    """Run test_setup and `names` on a small cluster server; their results replace the first run's.
+
+    Returns "same" when the cluster reopens, after a kill, to the same catalogs and rows."""
+    own = work / "cluster"
+    (own / "lib").mkdir(parents=True)
+    port, env = free_port(), dict(os.environ, PGTZ="UTC")
+    command = [str(Path(args.binary).resolve()), "--serve", "--data", str(own / "ramsql.wal"), "--port", str(port),
+               "--database-cluster", "--auth-user", "ramsql", "--insecure-local", "--capacity", "auto", *CLUSTER_CAPACITY]
+    with (own / "ramsql.log").open("wb") as log, (own / "pg_regress.log").open("wb") as output:
+        server = subprocess.Popen([*command, "--create-data"], stdout=log, stderr=subprocess.STDOUT, cwd=own)
+        try:
+            failure = await_server(server, port, 60)
+            if failure:
+                return failure
+            create_database(args.pg_bin, port, env, "regression")
+            probe_regress_helpers(args.pg_bin, port, own / "lib", env)
+            subprocess.run([args.pg_regress, "--use-existing", "--host=127.0.0.1", f"--port={port}", "--user=ramsql",
+                            f"--bindir={args.pg_bin}", f"--inputdir={regress_dir}", f"--outputdir={own}",
+                            f"--dlpath={own / 'lib'}", "test_setup", *names],
+                           env=env, stdout=output, stderr=subprocess.STDOUT, timeout=1200)
+            for name in names:
+                (work / "results" / f"{name}.out").unlink(missing_ok=True)
+                if (own / "results" / f"{name}.out").exists():
+                    shutil.copy(own / "results" / f"{name}.out", work / "results" / f"{name}.out")
+            if server.poll() is not None:
+                return "server exited"
+            before = catalog_state(args.pg_bin, port, env)
+            server.kill()
+            server.wait()
+            server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=own)
+            failure = await_server(server, port, 60)
+            if failure:
+                return failure
+            after = catalog_state(args.pg_bin, port, env)
+            changed = sorted(key for key in before if before[key] != after[key])
+            return "same" if not changed else "differs: " + ", ".join(changed)
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                server.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", default="sig-out/bin/ramsql")
@@ -329,7 +387,8 @@ def main():
     work = Path(args.work).resolve()
     regress_dir = Path(args.regress_dir).resolve()
     tests = schedule_tests(regress_dir)
-    unknown = sorted(set(out_of_scope) - set(tests))
+    cluster_files = list(scope.get("cluster_files", {}))
+    unknown = sorted((set(out_of_scope) | set(cluster_files)) - set(tests))
     if unknown:
         sys.exit(f"regress-scope.json names files the schedule does not have: {unknown}")
 
@@ -353,9 +412,7 @@ def main():
                 sys.exit(f"RamSQL {failure}")
             env = dict(os.environ, PGTZ="UTC")
             if args.cluster:
-                subprocess.run([str(Path(args.pg_bin) / "psql"), "-X", "-h", "127.0.0.1", "-p", str(port), "-U", "ramsql",
-                                "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE regression"],
-                               env=env, check=True, timeout=60)
+                create_database(args.pg_bin, port, env, "regression")
             regress_helpers = probe_regress_helpers(args.pg_bin, port, work / "lib", env)
             if not regress_helpers:
                 print("warning: this RamSQL binary is not a -Dregress-helpers=true test build; "
@@ -397,9 +454,15 @@ def main():
         elif restart != "same":
             print(f"restart on the suite's own log: {restart} (see ramsql.log and restart.diffs)")
 
+        cluster_restart = "not run"
+        if cluster_files and not args.cluster:
+            cluster_restart = run_cluster_files(args, cluster_files, work, regress_dir)
+            if cluster_restart != "same":
+                print(f"restart of the cluster server: {cluster_restart} (see cluster/ramsql.log)")
+
     if args.compare_only:
         regress_helpers = None
-        restart = "not run"
+        restart = cluster_restart = "not run"
     files, matched_in_scope, in_scope = {}, 0, 0
     total_share, reordered_tables = 0.0, 0
     statement_notes = {}
@@ -421,9 +484,9 @@ def main():
             matched_in_scope += status == "match"
             reordered_tables += reordered
     report = dict(suite=scope["suite"], regress_helpers=regress_helpers, in_scope=in_scope, out_of_scope=len(out_of_scope),
-                  in_scope_matching=matched_in_scope, in_scope_line_share=round(total_share / max(1, in_scope), 4), restart=restart,
+                  in_scope_matching=matched_in_scope, in_scope_line_share=round(total_share / max(1, in_scope), 4), restart=restart, cluster_restart=cluster_restart,
                   row_order_masked_tables=reordered_tables,
-                  statement_notes=sum(name not in out_of_scope for name, notes in statement_notes.items() for _ in notes), passed=matched_in_scope == in_scope and restart in ("same", "not run"), files=files)
+                  statement_notes=sum(name not in out_of_scope for name, notes in statement_notes.items() for _ in notes), passed=matched_in_scope == in_scope and restart in ("same", "not run") and cluster_restart in ("same", "not run"), files=files)
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
     print(json.dumps({key: value for key, value in report.items() if key != "files"}))
