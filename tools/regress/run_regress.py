@@ -39,6 +39,8 @@ ROWS = re.compile(r"^\(\d+ rows?\)$")
 EXPLAIN = re.compile(r"^\s*explain\b", re.IGNORECASE)
 # The suite's helper functions that run EXPLAIN and return (filtered) plan text or planner row estimates.
 PLAN_WRAPPER = re.compile(r"^\s*\(?\s*select\b.*\b(check_estimated_rows|explain_[a-z_]+)\s*\(", re.IGNORECASE)
+# A statement's last echoed line: it ends with ';', maybe with a comment after it.
+STATEMENT_END = re.compile(r";\s*(--.*)?$")
 ERROR_TAIL = re.compile(r"^(DETAIL|HINT|CONTEXT|LINE \d+|QUERY|WHERE):?|^\s*\^$")
 
 
@@ -69,8 +71,8 @@ def mask_explain(lines):
         index += 1
         if not (EXPLAIN.match(line) or PLAN_WRAPPER.match(line)):
             continue
-        # The echoed statement continues until a line ending with ';'.
-        while not line.rstrip().endswith(";") and index < len(lines):
+        # The echoed statement continues until the line that ends it.
+        while not STATEMENT_END.search(line) and index < len(lines):
             line = lines[index]
             out.append(line)
             index += 1
