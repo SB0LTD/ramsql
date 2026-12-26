@@ -313,7 +313,10 @@ def schedule_tests(regress_dir):
     return names
 
 
-CLUSTER_CAPACITY = ["--rows", "20480", "--versions", "40960", "--work-rows", "20480"]
+# database.sql gives one database a privilege list of 500,000 entries, a value
+# of about 10 MB.
+CLUSTER_CAPACITY = ["--rows", "20480", "--versions", "40960", "--work-rows", "20480",
+                    "--max-value-bytes", "16777216", "--value-scratch-bytes", "50331648", "--max-clients", "8", "--workers", "2"]
 
 
 def create_database(pg_bin, port, env, name):
