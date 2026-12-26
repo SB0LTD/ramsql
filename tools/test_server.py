@@ -1357,6 +1357,12 @@ def main():
         test_pool_exhaustion(pool_server)
         check(pool_server.process.poll() is None, f"pool server exited: {list(pool_server.errors)!r}")
         cases += 1
+    # Only a server with several workers parses ahead of its writer section.
+    if args.workers == 1:
+        with Server(binary, extra_arguments=("--workers", "4")) as worker_server:
+            test_routine_queries_extended(worker_server)
+            check(worker_server.process.poll() is None, f"worker server exited: {list(worker_server.errors)!r}")
+            cases += 1
     test_idle_expiry(binary)
     cases += 1
     test_idle_after_held_reactor(binary)
