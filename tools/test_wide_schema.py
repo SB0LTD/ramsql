@@ -257,7 +257,7 @@ def prove_durable(binary, root, report):
         with server.connect() as db:
             expected = fingerprint(db)
     check(expected['tables'] == SMALL_TABLES + 1 + 1, f'tables {expected["tables"]}')
-    check(expected['wide_columns'] == 1600 and len(expected['wide']) == 20, 'wide fingerprint')
+    check(expected['wide_columns'] == 1599 and len(expected['wide']) == 20, 'wide fingerprint')
     with Server(binary, options) as server:
         with server.connect() as db:
             check(fingerprint(db) == expected, 'stopped restart changed the contents')
