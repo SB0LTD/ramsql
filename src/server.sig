@@ -5697,6 +5697,11 @@ fn clusterStoreOpen(id: ClusterRegistry.Id, oid: u32, primary: bool, create: boo
     return &database.store;
 }
 
+fn removeDatabaseLog(oid: u32) void {
+    var path_buffer: [4096]u8 = undefined;
+    if (clusterWalPath(oid, &path_buffer)) |path| disk.remove(path) catch {} else |_| {}
+}
+
 /// CREATE DATABASE, in crash-safe order: the OID is reserved, the shared
 /// objects learn the attributes (a row nobody sees while the database is not
 /// listed, and that the next start removes), the store is written with the
@@ -5716,6 +5721,9 @@ fn createClusterDatabase(name: []const u8, template: ?*Persistence, attributes: 
     // whether it lists the database.
     errdefer if (!plain and !cluster_catalog.failed) store.forgetDatabases(null, &databaseListed) catch {};
     if (!plain) try store.storeDatabaseAttributes(oid, attributes.?);
+    // A database that was not created leaves no file (nothing reads it: its
+    // OID is never used again).
+    errdefer if (!primary and !cluster_catalog.failed) removeDatabaseLog(oid);
     const opened = try clusterStoreOpen(id, oid, primary, true, template);
     errdefer {
         if (opened == store) persistence.close() else cluster_slots[id.index].close();
@@ -6005,7 +6013,12 @@ fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anye
             const attributes = try engine.checkCreateDatabase(create);
             const template_name = if (create.template) |*selected| selected.slice() else templateName(&writable_template);
             const template = if (create.template != null or writable_template_id != null) try resolveDatabaseTemplate(template_name, binding.database) else null;
-            try createClusterDatabase(create.name.slice(), template, &attributes);
+            createClusterDatabase(create.name.slice(), template, &attributes) catch |err| switch (err) {
+                error.BudgetExceeded, error.MemoryReservationFailed => return engine.raiseWith(error.CatalogCapacity).message("out of memory", .{}).state("53200")
+                    .detail("Every database reserves its full configured capacity when it is created, and this one does not fit in the memory left.", .{})
+                    .hint("Start the server with smaller capacities (--rows, --tables) or a larger --memory-budget.", .{}).raise(),
+                else => return err,
+            };
             return "CREATE DATABASE";
         },
         .drop => |*drop| {
@@ -6023,8 +6036,7 @@ fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anye
             cluster_notifications[target.id.index].store(0, .release);
             forgetReaderPlans(&dropped.database);
             cluster_slots[target.id.index].close();
-            var path_buffer: [4096]u8 = undefined;
-            if (clusterWalPath(target.oid, &path_buffer)) |path| disk.remove(path) catch {} else |_| {}
+            removeDatabaseLog(target.oid);
             // The database is gone: its attributes, grants and settings go
             // now, or at the next start.
             if (cluster_shared) connection.store.forgetDatabases(null, &databaseListed) catch |err|
