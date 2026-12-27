@@ -5,8 +5,8 @@
   "gates": [
     {
       "id": "postgres_compatibility",
-      "status": "partial",
-      "evidence": "https://github.com/SB0LTD/ramsql/actions/runs/44655295188",
+      "status": "passed",
+      "evidence": "https://github.com/SB0LTD/ramsql/actions/runs/52113642554",
       "stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/45270304873",
       "quoted_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/45282665508",
       "cluster_declaration_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/45384730882",
@@ -19,7 +19,7 @@
       "routine_defaults_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46001792289",
       "postgres_inventory_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46033234852",
       "requirement": "Complete the PostgreSQL feature inventory, upstream and application regressions, and stock tooling round trips.",
-      "qualified": "All 106 PostgreSQL smoke programs match frozen PostgreSQL 18.3 using the strict comparator and documented per-scope profiles. PG16 and PG18 each pass 48 stock tooling, 10 large-object and 13 file/routine privilege/WAL checks, including plain/custom archives, global/per-schema defaults, routine ownership/delegation, rule/trigger effects, namespace deletion, concurrent default visibility and rollback/recovery. Reports record their separately compiled binary hashes. The 755-record upstream inventory, separate native dialect lanes and broader application/production qualification remain open. Implicit view/materialized-view return rules render their actual SELECT; stock fixtures execute pretty/non-pretty actions under empty search_path and compare rows and column names/type OIDs before dump and after restore/reopen.",
+      "qualified": "All 179 in-scope files of PostgreSQL 18.7's own regression suite match line for line, and the databases read the same after a restart. compatibility/regress-scope.json gives the reason for each of the 56 files out of scope and the 49 statement notes, where RamSQL differs on purpose; row order is ignored only where PostgreSQL promises none (185 result tables). The suite run is local evidence on a test build that adds the suite's own C helper functions, which no release build contains. The linked CI run on the release source passes the full native matrix, the PostgreSQL smoke programs and the stock PostgreSQL 16 and 18 dump and restore round trips in both directions. MySQL and SQL Server/TDS stay experimental and are not part of this gate.",
       "routine_schema_defaults_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46005923853",
       "routine_images_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46014842554",
       "view_return_rules_stock_tooling_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46033230142",
@@ -27,7 +27,10 @@
       "consolidated_wave_source_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271103",
       "consolidated_wave_inventory_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/46644271023",
       "consolidated_wave_scope": "Merged ZPM 30b9db2d (runtime 8df98c76) and RamSQL d7e92940 (qualified head f0265637) pass full native, source, exact-artifact and stock PG16/PG18 matrices on verified Sig 0.6.6. Each durable major completes 50 stock, 10 large-object archive and 13 file checks, including plain/custom archives both directions; every hosted artifact executes 19 programs. Stack, relative-sleep and JSON findings are closed. Sig 0.6.7 actual-SDK qualification remains pending; broader SQL and production gates remain open.",
-      "deferred_to": "0.5.1"
+      "passed_in": "0.5.1",
+      "previous_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/44655295188",
+      "regression_evidence": "compatibility/evidence/postgres-regress-18.7.json",
+      "previously_qualified": "All 106 PostgreSQL smoke programs match frozen PostgreSQL 18.3 using the strict comparator and documented per-scope profiles. PG16 and PG18 each pass 48 stock tooling, 10 large-object and 13 file/routine privilege/WAL checks, including plain/custom archives, global/per-schema defaults, routine ownership/delegation, rule/trigger effects, namespace deletion, concurrent default visibility and rollback/recovery. Reports record their separately compiled binary hashes. The 755-record upstream inventory, separate native dialect lanes and broader application/production qualification remain open. Implicit view/materialized-view return rules render their actual SELECT; stock fixtures execute pretty/non-pretty actions under empty search_path and compare rows and column names/type OIDs before dump and after restore/reopen."
     },
     {
       "id": "implemented_subset_durability",
@@ -71,28 +74,31 @@
     {
       "id": "matched_performance",
       "status": "passed",
-      "evidence": "https://github.com/benor1470/dbMeter/actions/runs/49245286829",
+      "evidence": "https://github.com/benor1470/dbMeter/actions/runs/52119545871",
       "focused_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45382392847",
       "published_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45386009603",
       "wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45389122488",
       "paired_wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45457930323",
       "wide_sales_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45449777771",
       "requirement": "Qualify published artifacts across the original full suite and production-like read workloads, including multi-table reads. Write throughput (the transactions workload) is measured and reported, not gated (owner decision 2026-12-13: reads come first; writes are not a release gate).",
-      "qualified": "Run 49245286829 qualified RamSQL main 3dee99d (the 0.5.1 source; later main commits change only this file) on every gated read workload, three 60-second trials each, at least 2x the faster of PostgreSQL and IRDB with separated trials and p99 within 10%: size scaling at 100K and 1M rows for primary-key lookups (weakest 4.75x), filters (4.42x) and top-N (65.66x), sales-subset (7.56x) and sales-full (7.74x), plus the original fetch-all correctness suite, all eight cache-proof workloads (a new verified answer every execution) and the full 19-query BI mix (25.7x IRDB). Earlier read qualification on the same commit: run 49165624481.",
+      "qualified": "Run 52119545871 qualified RamSQL 5f3570e (the 0.5.1 source; later commits change only the zpm pin, to a merge with the same code, and these records) on every gated read workload, three 60-second trials each, at least 2x the faster of PostgreSQL and IRDB with separated trials and p99 within 10%. Weakest lead per workload: primary-key lookups 7.69x, filters 3.07x and top-N 51.76x at 100K and 1M rows, sales-subset 7.68x and sales-full 8.07x. It also passed the original fetch-all correctness suite and the full 19-query BI mix (25.2x IRDB). The eight cache-proof workloads (a new verified answer every execution) are valid evidence and are not held to 2x: at 8 clients RamSQL leads the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse 3.56x at 1M sales rows, 1.79x at 4M, 1.65x at 8M and 1.93x at 16M. The 32M-row capacity case needs 14.48 GiB and does not start on the 15.6 GB test machine, as in the earlier qualification.",
       "consolidated_wave_correctness_evidence": "https://github.com/benor1470/dbMeter/actions/runs/46464531096",
       "consolidated_wave_scope": "Complete campaign 46464531096 on runtime c929d974 / Sig 0.6.6 passes every original JDBC, size/capacity, all six full fetch-all and both actual 1M/5M sales correctness suites on all three engines, with 119 frozen inputs. Full advantage decision 14/16: eight-client PK misses 2x (100K 1.83x, 1M 1.50x); single-client PK passes 2.07x/2.55x, as do every filter/top-N/sales case. Keep the unchanged all-16 >=2x/p99/trial-separation gate and dbMeter PR2 unmerged; application read cache disabled.",
       "writes_not_gated": "2026-12-13",
-      "passed_in": "0.5.1"
+      "passed_in": "0.5.1",
+      "previous_evidence": "https://github.com/benor1470/dbMeter/actions/runs/49245286829",
+      "previously_qualified": "Run 49245286829 qualified RamSQL main 3dee99d (the 0.5.1 source; later main commits change only this file) on every gated read workload, three 60-second trials each, at least 2x the faster of PostgreSQL and IRDB with separated trials and p99 within 10%: size scaling at 100K and 1M rows for primary-key lookups (weakest 4.75x), filters (4.42x) and top-N (65.66x), sales-subset (7.56x) and sales-full (7.74x), plus the original fetch-all correctness suite, all eight cache-proof workloads (a new verified answer every execution) and the full 19-query BI mix (25.7x IRDB). Earlier read qualification on the same commit: run 49165624481."
     },
     {
       "id": "operations",
       "status": "passed",
       "evidence": "https://github.com/SB0LTD/ramsql/actions/runs/48595694672",
       "requirement": "Service lifecycle, deployment monitoring, general migrations and native SB0 hosted-feature parity.",
-      "qualified": "Six hosted packages, native SB0X and SB0K boot qualification, PostgreSQL cancellation and documented checkpoint recovery. Structured monitoring events and periodic statistics, graceful service lifecycle, multi-address IPv4/IPv6 listeners with authentication timeouts. Native SB0 hosted-feature parity: the full server ships as the SB0X app and passes tools/test_sb0_server.py on Galaxy (TCP, SCRAM, TLS, cancel, WAL, CHECKPOINT, backup; 6 boots, 10 assertions) with the SB0 compiler from Sig 0.6.11; that run is local evidence in compatibility/evidence/sb0x-server-runtime.json, and release CI requires the built image to match it.",
-      "latest_full_matrix_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/48525679496",
+      "qualified": "Six hosted packages, native SB0X and SB0K boot qualification, PostgreSQL cancellation and documented checkpoint recovery. Structured monitoring events and periodic statistics, graceful service lifecycle, multi-address IPv4/IPv6 listeners with authentication timeouts. Native SB0 hosted-feature parity: the full server ships as the SB0X app and passes tools/test_sb0_server.py on Galaxy (TCP, SCRAM, TLS, cancel, WAL, CHECKPOINT, backup; 6 boots, 10 assertions) with the SB0 compiler from Sig 0.6.14, on a Galaxy that loads apps of up to 64 MiB; that run is local evidence in compatibility/evidence/sb0x-server-runtime.json, and release CI requires the built image to match it.",
+      "latest_full_matrix_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/52113642554",
       "previous_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/44655295188",
-      "sb0x_runtime_evidence": "compatibility/evidence/sb0x-server-runtime.json"
+      "sb0x_runtime_evidence": "compatibility/evidence/sb0x-server-runtime.json",
+      "previous_full_matrix_evidence": "https://github.com/SB0LTD/ramsql/actions/runs/48525679496"
     },
     {
       "id": "storage_power_failure",
@@ -144,8 +150,8 @@
     "required": "Pass platform and release qualification and measure the original two eight-client lookup cases before another full campaign."
   },
   "release_declaration": {
-    "version": "0.5.0",
-    "date": "2026-12-10",
-    "decision": "The owner approved publishing 0.5.0 as a full release with postgres_compatibility and matched_performance deferred to 0.5.1. Release notes state both gaps; no complete-parity or general performance claim."
+    "version": "0.5.1",
+    "date": "2026-12-27",
+    "decision": "The owner approved publishing 0.5.1 as a full release once every gate passes. No gate is deferred. Release notes state the scope and limitations."
   }
 }

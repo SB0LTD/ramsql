@@ -1,11 +1,11 @@
 .{
     .name = .@"ramsql",
-    .version = "0.5.0",
+    .version = "0.5.1",
     .fingerprint = 0x0,
     .dependencies = .{
         .zpm = .{
-            .url = "https://github.com/SB0LTD/zpm/archive/8ddf30bd70e4a4c25c8ad15861e63238af1b3a1d.tar.gz",
-            .hash = "9e9f1416b87ab85f927bf10b8ef28113c4a9159b413ba8ae74258cbfba7f0e58",
+            .url = "https://github.com/SB0LTD/zpm/archive/77efedbc0303be1cc05422f500e68be79cd65768.tar.gz",
+            .hash = "b933a00ad711af36d161a25094babbbf50c2df05f3cecfe9fa2c624ae7c3ad57",
         },
     },
     .paths = .{

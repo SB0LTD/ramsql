@@ -33,7 +33,9 @@ def seed(db):
 # about 1.5x for other targets (aarch64 and Mach-O code is larger) and
 # growth, and still fails if the database's default image (20 MB) is
 # embedded again.
-LOADABLE_LIMIT = 24 * 1024 * 1024
+# Code and constants alone are about 30 MiB (0.5.1); a capacity table that
+# slipped into the image would add far more than the rest of this.
+LOADABLE_LIMIT = 40 * 1024 * 1024
 
 
 def loadable_bytes(binary):

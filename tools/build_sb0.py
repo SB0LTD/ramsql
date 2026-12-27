@@ -73,7 +73,9 @@ def resolve_zpm(override=None, unverified=None):
 # Named modules of the hosted `ramsql` compile step (build.sig), with the
 # named imports each one makes. ZPM paths are relative to the pinned archive.
 SERVER_MODULES = {
-    "sql": ("src/core/sql.sig", ()),
+    "sql": ("src/core/sql.sig", ("unicode", "sig_mem")),
+    # sql's normalize() tables.
+    "unicode": ("src/core/unicode/unicode.sig", ()),
     "postgres": ("src/db/postgres.sig", ("scram", "sql")),
     "mysql": ("src/db/mysql.sig", ("scram",)),
     "tds": ("src/db/tds.sig", ("scram",)),
@@ -203,7 +205,8 @@ def server_profile(overrides):
                f"pub const relations={g('relations', 16)}; pub const integral_version_banks={flag(integral_version_banks)}; "
                f"pub const compact_version_stamps={flag(g('compact-version-stamps', False))}; "
                f"pub const fact_summaries={g('fact-summaries', 32)}; pub const table_banks={flag(table_banks)}; "
-               f"pub const key_columns={key_columns}; pub const view_dependencies={view_dependencies};\n")
+               f"pub const key_columns={key_columns}; pub const view_dependencies={view_dependencies}; "
+               f"pub const regress_helpers=false;\n")
     # server.worker_stack_bytes: twice ZPM worker_thread's optimized default
     # stack (4 MiB) plus 5 stored rows per routine nesting level.
     stack = 2 * 4 * 1024 * 1024 + fields["routine_depth"] * 5 * columns * (text_bytes + 16)
@@ -274,7 +277,7 @@ def channel_command(args, zpm, cache, output):
     for name in ("sql", "db_store", "postgres", "stream_server", "sb0_stream", "sb0_options"):
         command += ["--dep", name]
     command += [f"-Mroot={ROOT / 'src/platform/sb0_app.sig'}",
-                f"-Msql={zpm / 'src/core/sql.sig'}", f"-Mdb_store={zpm / 'src/db/store.sig'}",
+                "--dep", "unicode", f"-Msql={zpm / 'src/core/sql.sig'}", f"-Municode={zpm / 'src/core/unicode/unicode.sig'}", f"-Mdb_store={zpm / 'src/db/store.sig'}",
                 f"-Mscram={zpm / 'src/db/scram.sig'}", "--dep", "scram", "--dep", "sql",
                 f"-Mpostgres={zpm / 'src/db/postgres.sig'}",
                 f"-Mstream_server={zpm / 'src/db/stream_server.sig'}",

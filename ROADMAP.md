@@ -6,23 +6,19 @@ requires executable evidence, not a version label. No dates are promised here.
 
 ## Releases
 
-**0.5.0: shipped.** A full release (not a prerelease), built with Sig 0.6.12.
-Seven of the nine [release gates](compatibility/release-gates.json) passed:
-implemented-subset durability, authentication, transport security,
-capacity and concurrency, backup and restore, operations (including native SB0
-hosted-feature parity: the full server ships as the SB0X Galaxy app) and
-storage power failure. [Downloads](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0).
+**0.5.1: shipped.** Built with Sig 0.6.14. All nine
+[release gates](compatibility/release-gates.json) passed, including the two
+deferred from 0.5.0: `postgres_compatibility` (all 179 in-scope files of
+PostgreSQL 18.7's regression suite match) and `matched_performance` (the gated
+read workloads; writes are measured, not gated).
+[Downloads](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1).
 
-**0.5.1: next.** The two gates deferred from 0.5.0:
-
-- `postgres_compatibility` (partial): complete the PostgreSQL feature inventory
-  (the 755-record upstream inventory), upstream and application regressions and
-  stock tooling round trips. Until then RamSQL is not a complete PostgreSQL
-  drop-in.
-- `matched_performance` (unproven): qualify published artifacts across the
-  original full dbMeter suite and production-like workloads, including
-  multi-table reads and durable concurrent writes. No general performance win
-  is claimed before then.
+**0.5.0: shipped.** The first full release (not a prerelease), built with Sig
+0.6.12. Seven of the nine gates passed: implemented-subset durability,
+authentication, transport security, capacity and concurrency, backup and
+restore, operations (including native SB0 hosted-feature parity: the full server
+ships as the SB0X Galaxy app) and storage power failure.
+[Downloads](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0).
 
 ## Stages
 

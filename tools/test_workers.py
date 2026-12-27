@@ -289,6 +289,31 @@ def reactor_cpu_handoffs(binary):
         os.sched_setaffinity(0, original_mask)
 
 
+def prepared_statements(binary):
+    """Named prepared statements on several workers: Parse and Sync alone, as
+    PQprepare sends them, for writes and for reads only the writer may run."""
+    import psycopg
+    with running_ramsql(binary,extra_arguments=('--workers','4','--max-clients','8')) as conn:
+        with psycopg.connect(**conn,prepare_threshold=0) as db:
+            db.execute('CREATE TABLE prepared_writes(id INT PRIMARY KEY,value INT)')
+            db.execute('CREATE SEQUENCE prepared_numbers')
+            db.execute('INSERT INTO prepared_writes VALUES (1,10),(2,20)')
+            db.execute('INSERT INTO prepared_writes SELECT 3,30')
+            db.execute('INSERT INTO prepared_writes VALUES (%s,%s)',(4,40))
+            db.execute('UPDATE prepared_writes SET value=11 WHERE id=1')
+            db.execute('DELETE FROM prepared_writes WHERE id=2')
+            assert db.execute('INSERT INTO prepared_writes VALUES (5,50) RETURNING value').fetchall()==[(50,)]
+            assert db.execute('WITH gone AS (DELETE FROM prepared_writes WHERE id=3 RETURNING value) SELECT * FROM gone').fetchall()==[(30,)]
+            assert db.execute("SELECT nextval('prepared_numbers')").fetchone()==(1,)
+            assert db.execute('SELECT value FROM prepared_writes WHERE id=1 FOR UPDATE').fetchone()==(11,)
+            for _ in range(3):
+                assert db.execute('SELECT id,value FROM prepared_writes ORDER BY id').fetchall()==[(1,11),(4,40),(5,50)]
+            try:db.execute('INSERT INTO prepared_missing VALUES (1)')
+            except psycopg.errors.UndefinedTable:pass
+            else:raise AssertionError('PREPARE accepted an unknown table')
+    return 13
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=ROOT/'sig-out/bin'/('ramsql.exe' if os.name=='nt' else 'ramsql'))
@@ -327,11 +352,12 @@ def main():
         with running_ramsql(binary,extra_arguments=options,data_path=wal) as conn:
             with psycopg.connect(**conn) as db:
                 assert db.execute('SELECT value FROM counter WHERE id=1').fetchone()==(800,)
+    prepared=prepared_statements(binary)
     if args.smoke:
         # Debug reactor frames are far larger than optimized ones; this is the
         # regression check that workers can run real queries in a Debug build.
         concurrent_join_and_aggregate_reads(binary)
-        print(json.dumps(dict(suite='workers-smoke',passed=True,reactors=4,shared_counter_updates=800,durable_restart=True,
+        print(json.dumps(dict(suite='workers-smoke',passed=True,reactors=4,shared_counter_updates=800,durable_restart=True,prepared_statements=prepared,
                              three_way_join_and_cte_queries=192)))
         return
     cancel_during_work(binary)

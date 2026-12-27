@@ -1,0 +1,1434 @@
+{
+  "suite": "PostgreSQL 18.7 src/test/regress (parallel_schedule)",
+  "regress_helpers": true,
+  "in_scope": 179,
+  "out_of_scope": 56,
+  "in_scope_matching": 179,
+  "in_scope_line_share": 1.0,
+  "restart": "same",
+  "cluster_restart": "same",
+  "row_order_masked_tables": 185,
+  "statement_notes": 49,
+  "passed": true,
+  "files": {
+    "test_setup": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "boolean": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "char": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "name": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "varchar": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "text": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "int2": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "int4": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "int8": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "oid": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "float4": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "float8": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "bit": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "numeric": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "txid": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "uuid": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "enum": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "money": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "rangetypes": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "pg_lsn": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "regproc": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "strings": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "md5": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "numerology": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "point": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "lseg": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "line": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "box": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "path": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "polygon": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "circle": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "date": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "time": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "timetz": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "timestamp": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "timestamptz": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "interval": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "inet": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 4
+    },
+    "macaddr": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "macaddr8": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "multirangetypes": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "geometry": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 2
+    },
+    "horology": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "tstypes": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "regex": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "type_sanity": {
+      "status": "differs",
+      "share": 0.8491,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "opr_sanity": {
+      "status": "differs",
+      "share": 0.8281,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "misc_sanity": {
+      "status": "differs",
+      "share": 0.8265,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "comments": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "expressions": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "unicode": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "xid": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "mvcc": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "database": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "stats_import": {
+      "status": "differs",
+      "share": 0.7079,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "encoding": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "euc_kr": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "copy": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "copyselect": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "copydml": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "copyencoding": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "insert": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 2
+    },
+    "insert_conflict": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 5
+    },
+    "create_function_c": {
+      "status": "differs",
+      "share": 0.8333,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "create_misc": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_operator": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_procedure": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_table": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_type": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_schema": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_index": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "create_index_spgist": {
+      "status": "differs",
+      "share": 0.9821,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "create_view": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "index_including": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "index_including_gist": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "create_aggregate": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_function_sql": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_cast": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "constraints": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 6
+    },
+    "triggers": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 5
+    },
+    "select": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 2
+    },
+    "inherit": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 4
+    },
+    "typed_table": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "vacuum": {
+      "status": "differs",
+      "share": 0.9084,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "drop_if_exists": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "updatable_views": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 9
+    },
+    "roleattributes": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "create_am": {
+      "status": "differs",
+      "share": 0.8125,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "hash_func": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "errors": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "infinite_recurse": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "sanity_check": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "select_into": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "select_distinct": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "select_distinct_on": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "select_implicit": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "select_having": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "subselect": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "union": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "case": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "join": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 28
+    },
+    "aggregates": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "transactions": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 4
+    },
+    "random": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "portals": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 5
+    },
+    "arrays": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 8
+    },
+    "btree_index": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "hash_index": {
+      "status": "differs",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "update": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 8
+    },
+    "delete": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "namespace": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "prepared_xacts": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "brin": {
+      "status": "differs",
+      "share": 0.8957,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "gin": {
+      "status": "differs",
+      "share": 0.9008,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "gist": {
+      "status": "differs",
+      "share": 0.9975,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "spgist": {
+      "status": "differs",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "privileges": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "init_privs": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "security_label": {
+      "status": "differs",
+      "share": 0.8182,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "collate": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "matview": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "lock": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "replica_identity": {
+      "status": "differs",
+      "share": 0.9595,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "rowsecurity": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 6
+    },
+    "object_address": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "tablesample": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "groupingsets": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "drop_operator": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "password": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "identity": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 2
+    },
+    "generated_stored": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "join_hash": {
+      "status": "differs",
+      "share": 0.8894,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "brin_bloom": {
+      "status": "differs",
+      "share": 0.866,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "brin_multi": {
+      "status": "differs",
+      "share": 0.9413,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "create_table_like": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "alter_generic": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "alter_operator": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "misc": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "async": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "dbsize": {
+      "status": "differs",
+      "share": 0.4433,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "merge": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 8
+    },
+    "misc_functions": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "sysviews": {
+      "status": "differs",
+      "share": 0.6068,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "tsrf": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "tid": {
+      "status": "differs",
+      "share": 0.7355,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "tidscan": {
+      "status": "differs",
+      "share": 0.9828,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "tidrangescan": {
+      "status": "differs",
+      "share": 0.9259,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "collate.utf8": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "collate.icu.utf8": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "incremental_sort": {
+      "status": "differs",
+      "share": 0.9968,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "create_role": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "without_overlaps": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "generated_virtual": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "rules": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 5
+    },
+    "psql": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "psql_crosstab": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "psql_pipeline": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "amutils": {
+      "status": "differs",
+      "share": 0.3504,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "stats_ext": {
+      "status": "differs",
+      "share": 0.9291,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "collate.linux.utf8": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "collate.windows.win1252": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "select_parallel": {
+      "status": "differs",
+      "share": 0.7432,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "write_parallel": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "vacuum_parallel": {
+      "status": "differs",
+      "share": 0.7959,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "maintain_every": {
+      "status": "differs",
+      "share": 0.9394,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "publication": {
+      "status": "differs",
+      "share": 0.7601,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "subscription": {
+      "status": "differs",
+      "share": 0.6492,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "select_views": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "portals_p2": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "foreign_key": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 31
+    },
+    "portals_inflight": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "cluster": {
+      "status": "differs",
+      "share": 0.9558,
+      "in_scope": false,
+      "row_order_masked": 6
+    },
+    "dependency": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "guc": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "bitmapops": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "combocid": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "tsearch": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "tsdicts": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "foreign_data": {
+      "status": "differs",
+      "share": 0.7231,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "window": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "xmlmap": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "functional_deps": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "advisory_lock": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "indirect_toast": {
+      "status": "differs",
+      "share": 0.9518,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "equivclass": {
+      "status": "differs",
+      "share": 0.9939,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "alter_column_type": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "json": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "jsonb": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "json_encoding": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "jsonpath": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "jsonpath_encoding": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "jsonb_jsonpath": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "sqljson": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "sqljson_queryfuncs": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "sqljson_jsontable": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "plancache": {
+      "status": "differs",
+      "share": 0.9789,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "limit": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "plpgsql": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 3
+    },
+    "copy2": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "temp": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "domain": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 4
+    },
+    "rangefuncs": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 1
+    },
+    "prepare": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "conversion": {
+      "status": "differs",
+      "share": 0.4598,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "truncate": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "alter_table": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 2
+    },
+    "sequence": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "polymorphism": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "rowtypes": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 4
+    },
+    "returning": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 2
+    },
+    "largeobject": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "with": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 14
+    },
+    "xml": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "rowtypes_alter": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "partition_join": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "partition_prune": {
+      "status": "differs",
+      "share": 0.9184,
+      "in_scope": false,
+      "row_order_masked": 9
+    },
+    "reloptions": {
+      "status": "differs",
+      "share": 0.9156,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "hash_part": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "indexing": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "partition_aggregate": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "partition_info": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "tuplesort": {
+      "status": "differs",
+      "share": 0.9111,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "explain": {
+      "status": "differs",
+      "share": 0.57,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "memoize": {
+      "status": "differs",
+      "share": 0.9676,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "stats": {
+      "status": "differs",
+      "share": 0.5114,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "predicate": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "numa": {
+      "status": "differs",
+      "share": 1.0,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "attribute_version": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "compression": {
+      "status": "differs",
+      "share": 0.8279,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "compression_pglz": {
+      "status": "differs",
+      "share": 0.6623,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "oidjoins": {
+      "status": "differs",
+      "share": 0.1828,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "event_trigger": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "event_trigger_login": {
+      "status": "differs",
+      "share": 0.7692,
+      "in_scope": false,
+      "row_order_masked": 0
+    },
+    "fast_default": {
+      "status": "match",
+      "share": 1.0,
+      "in_scope": true,
+      "row_order_masked": 0
+    },
+    "tablespace": {
+      "status": "differs",
+      "share": 0.5416,
+      "in_scope": false,
+      "row_order_masked": 0
+    }
+  },
+  "provenance": {
+    "date": "2026-12-27",
+    "kind": "local run (Linux x86_64, WSL)",
+    "command": "tools/regress/run_regress.py --cluster",
+    "ramsql_revision": "5f3570e2e6dbe00e49057010ca78b582a7cf2f72",
+    "zpm_revision": "4bf31de624da46d113a28161da374b9113634db0",
+    "build": "the release source built with -Dregress-helpers=true (test-only C helper functions of the suite; false in every release build) and larger capacity limits",
+    "scope": "compatibility/regress-scope.json"
+  }
+}

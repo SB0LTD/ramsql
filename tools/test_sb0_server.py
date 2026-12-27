@@ -18,7 +18,7 @@ passed ones in compatibility/evidence/sb0x-server-runtime.json ("reports").
 REPORT is a passed run of exactly that image, then write it to --report as
 the package's runtime evidence.
 
-App disk (galaxy sb0_app_loader.sig, sb0_server_storage.sig): a 32 MiB FAT16
+App disk (galaxy sb0_app_loader.sig, sb0_server_storage.sig): a 64 MiB FAT16
 volume with APP.SBX and APP.MFT (profile=server, one arg= line per server
 argument), then the storage window (the rest of the disk). The window holds
 ZPM block_fs, the store db_file's SB0 backend mounts; the configuration files
@@ -45,12 +45,12 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-FAT_VOLUME_MIB = 32
+FAT_VOLUME_MIB = 64
 WINDOW_MIB = 480
 HOST_PORT = 15432
 PASSWORD = "sb0-native-secret"
 CHECKPOINT_ID = "5b0" + "0" * 29
-GALAXY_IMAGE_CEILING = 32 * 1024 * 1024  # galaxy sb0_app_loader: disk-app SB0X file
+GALAXY_IMAGE_CEILING = 64 * 1024 * 1024  # galaxy sb0_app_loader: disk-app SB0X file
 # galaxy sb0_address_space: header image_size must fit IMAGE_BASE (4 MiB) up
 # to the board's user_image_limit (128 MiB on QEMU virt and Galaxy's boards).
 GALAXY_IMAGE_BASE = 0x0040_0000

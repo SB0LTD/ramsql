@@ -344,10 +344,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .compiler_path = "",
     });
     const test_step = try ctx.addStep("test", "Run engine and public API contracts", &noop);
-    // Four independent groups balanced against the cold macOS qualification.
+    // Eight groups balanced by compile memory (it tracks compile time): a macOS
+    // runner compiles them one at a time and has 45 minutes for a group.
     // The runtime job runs the checkpoint fixture alongside its crash tests.
-    var test_shards: [4]sig_build.Step_Handle = undefined;
-    inline for (.{"test-contracts-1", "test-contracts-2", "test-contracts-3", "test-contracts-4"}, 0..) |name, index| {
+    var test_shards: [8]sig_build.Step_Handle = undefined;
+    inline for (.{"test-contracts-1", "test-contracts-2", "test-contracts-3", "test-contracts-4", "test-contracts-5", "test-contracts-6", "test-contracts-7", "test-contracts-8"}, 0..) |name, index| {
         test_shards[index] = try ctx.addStep(name, "Run one native contract shard", &noop);
         try ctx.addDependency(test_step, test_shards[index]);
     }
@@ -391,6 +392,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const test_backup = try ctx.addStep("test-backup", "contract-backup", &runBinary);
     try ctx.addDependency(test_backup, backup_test);
     try ctx.addDependency(test_shards[1], test_backup);
+    const catalog_module = try ctx.addModule("database_catalog", "src/database_catalog.sig");
+    try ctx.addImport(catalog_module, "db_file", db_file_path);
+    try ctx.addImport(catalog_module, "durable_log", durable_log_path);
     const catalog_test = try ctx.addCompileStep(.{
         .source_path = "tests/database_catalog.sig",
         .output_name = "contract-database-catalog",
@@ -485,10 +489,14 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
     var test_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     inline for (.{
-        .{ "sql_stream_group", "sql_window_ranking", "pg_copy", "sql_dml", "sql_types", "sql_runtime_workspace", "sql_numeric_functions", "sql_ordered_probes", "scram", "tcp_server", "durable_log", "db_file", "entropy", "db_stream", "wall_clock" },
-        .{ "sql_storage", "sql_conditional_ddl", "sql_compact_scan", "sql_rollup", "sql_integer_topk", "sql_index", "sql_mvcc" },
-        .{ "sql_named_windows", "sql_expr", "sql_catalog", "postgres", "sql_summary", "sql_layout_order", "sql_change_log", "sql_aggregate_demand", "sql_dense_group" },
-        .{ "pg_stream", "sql_query", "sql_window_offsets", "sql_window_values", "mysql", "tds", "sql_square_root", "sql_json_operators", "db_store", "sql_planner_demand" },
+        .{ "sql_stream_group", "sql_dml", "sql_types", "sql_runtime_workspace", "sql_numeric_functions", "scram", "tcp_server", "durable_log", "db_file", "entropy", "db_stream", "wall_clock" },
+        .{ "sql_conditional_ddl", "sql_compact_scan", "sql_rollup" },
+        .{ "sql_expr", "postgres", "sql_summary" },
+        .{ "pg_stream", "sql_window_offsets", "mysql", "tds" },
+        .{ "sql_stream_join", "pg_copy", "sql_window_ranking", "sql_ordered_probes" },
+        .{ "sql_storage", "sql_change_log", "sql_integer_topk", "sql_index", "sql_mvcc" },
+        .{ "sql_named_windows", "sql_catalog", "sql_layout_order", "sql_aggregate_demand", "sql_dense_group", "sql_window_values" },
+        .{ "sql_query", "sql_square_root", "sql_json_operators", "db_store", "sql_planner_demand" },
     }, 0..) |contracts, shard_index| {
         inline for (contracts) |name| {
             const path = try zpm.modulePath("tests/test_" ++ name ++ ".sig", &test_buf);

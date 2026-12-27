@@ -198,10 +198,17 @@ def wide_table(db):
           (sum(k * 10000 + 7 + 1 for k in range(1, 11)), -10, 10), 'UPDATE of the wide table')
     db.execute('ALTER TABLE wide DROP COLUMN c1499')
     check(len(db.execute('SELECT * FROM wide LIMIT 1').description) == 1599, 'DROP COLUMN')
-    db.execute('ALTER TABLE wide ADD COLUMN extra BIGINT DEFAULT 7')
-    check(len(db.execute('SELECT * FROM wide LIMIT 1').description) == 1600, 'ADD COLUMN')
-    check(db.execute('SELECT sum(extra) FROM wide').fetchone()[0] == 140, 'ADD COLUMN default')
-    db.execute('UPDATE wide SET extra = id WHERE id > 15')
+    # A dropped column keeps its number, as in PostgreSQL: the 1,600-column
+    # table takes no more, and one of 1,599 takes its last.
+    full = sqlstate(db, 'ALTER TABLE wide ADD COLUMN extra BIGINT DEFAULT 7')
+    check(full == '54011', f'ADD COLUMN past 1600 numbers: {full}')
+    db.execute('CREATE TABLE wide_less (' + ', '.join(f'c{i} INT' for i in range(1599)) + ')')
+    db.execute('INSERT INTO wide_less (c0) SELECT generate_series(1, 20)')
+    db.execute('ALTER TABLE wide_less ADD COLUMN extra BIGINT DEFAULT 7')
+    check(len(db.execute('SELECT * FROM wide_less LIMIT 1').description) == 1600, 'ADD COLUMN')
+    check(db.execute('SELECT sum(extra) FROM wide_less').fetchone()[0] == 140, 'ADD COLUMN default')
+    db.execute('DROP TABLE wide_less')
+    db.execute('UPDATE wide SET c1498 = id WHERE id > 15')
     over = sqlstate(db, 'CREATE TABLE too_wide (' + ', '.join(f'c{i} INT' for i in range(1601)) + ')')
     check(over is not None and over.startswith('54'), f'1601 columns: {over}')
 
@@ -250,7 +257,7 @@ def prove_durable(binary, root, report):
         with server.connect() as db:
             expected = fingerprint(db)
     check(expected['tables'] == SMALL_TABLES + 1 + 1, f'tables {expected["tables"]}')
-    check(expected['wide_columns'] == 1600 and len(expected['wide']) == 20, 'wide fingerprint')
+    check(expected['wide_columns'] == 1599 and len(expected['wide']) == 20, 'wide fingerprint')
     with Server(binary, options) as server:
         with server.connect() as db:
             check(fingerprint(db) == expected, 'stopped restart changed the contents')
