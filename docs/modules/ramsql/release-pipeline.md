@@ -80,6 +80,11 @@ publishing to a package registry, deployment, and installers.
 
 ## 5. Current status and evidence
 
+> **0.5.1 update.** v0.5.1 is built with Sig 0.6.14 and all nine gates passed;
+> its archives are named `ramsql-0.5.1-<target>`. `workflow_dispatch` of `ci.yml`
+> runs the full matrix (a pull request runs a sample): run it on the release
+> branch before `release.yml`.
+>
 > **0.5.0 update.** v0.5.0 is published as a full release built with Sig
 > 0.6.12. Seven gates passed (implemented_subset_durability, authentication,
 > transport_security, capacity_concurrency, backup_restore, operations,

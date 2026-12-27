@@ -8,7 +8,8 @@ detail lives in [`docs/modules/`](../modules/README.md).
 Baseline: RAMSQL `origin/main` 6d677ee (PR #35), pinning ZPM `2f060c2`, built
 with Sig 0.6.6 (`sig-0.6.6-zig0.17.0.a31d24c`). The 0.5.0 release is built
 with Sig 0.6.12 (`sig-0.6.12-zig0.17.0.0d06e29`), and its SB0X image is the
-full server rather than the memory-channel app described below.
+full server rather than the memory-channel app described below. The 0.5.1
+release is built with Sig 0.6.14 (`sig-0.6.14-zig0.17.0.a087cd6`).
 
 ## 1. Layers
 

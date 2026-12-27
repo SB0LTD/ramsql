@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0"><img alt="Release 0.5.0" src="https://img.shields.io/badge/release-0.5.0-7b5cff?style=flat-square"></a>
+  <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1"><img alt="Release 0.5.1" src="https://img.shields.io/badge/release-0.5.1-7b5cff?style=flat-square"></a>
   <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof, measured on 0.4.9: 4.18x IRDB" src="https://img.shields.io/badge/cache--proof%20(0.4.9)-4.18%C3%97%20IRDB-3dffa8?style=flat-square"></a>
   <img alt="Heap allocators: 0" src="https://img.shields.io/badge/heap%20allocators-0-38e8ff?style=flat-square">
   <img alt="Written in Sig" src="https://img.shields.io/badge/written%20in-Sig-ff4ecd?style=flat-square">
@@ -109,8 +109,8 @@ See [CAPACITY.md](CAPACITY.md) for every limit and option.
 ## Quick start
 
 Download your platform's archive from the
-[0.5.0 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.0)
-(`ramsql-0.5.0-x86_64-linux.tar.gz`, `-aarch64-linux.tar.gz`, `-x86_64-macos.tar.gz`,
+[0.5.1 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1)
+(`ramsql-0.5.1-x86_64-linux.tar.gz`, `-aarch64-linux.tar.gz`, `-x86_64-macos.tar.gz`,
 `-aarch64-macos.tar.gz`, `-x86_64-windows.zip` or `-aarch64-windows.zip`),
 check it against `SHA256SUMS.txt` and extract it. The server needs no runtime: no
 Python, .NET or libc on Windows and Linux. On Windows use `.\ramsql.exe`.
@@ -140,11 +140,12 @@ roles, clusters, checkpoints and backups.
 
 ## What works today
 
-RamSQL 0.5.0 is a full release, built with Sig 0.6.12. Its
-[release gates](compatibility/release-gates.json) for durability, authentication,
-transport security, capacity and concurrency, backup and restore, operations and
-storage power failure passed. The PostgreSQL compatibility and matched
-performance gates are scheduled for 0.5.1.
+RamSQL 0.5.1 is a full release, built with Sig 0.6.14. Its
+[release gates](compatibility/release-gates.json) all passed: PostgreSQL
+compatibility, durability, authentication, transport security, capacity and
+concurrency, backup and restore, matched performance, operations and storage
+power failure. All 179 in-scope files of PostgreSQL 18.7's own regression suite
+match ([scope and notes](compatibility/regress-scope.json)).
 PostgreSQL is the reference protocol and semantics.
 
 | Interface | Tested with | Scope |

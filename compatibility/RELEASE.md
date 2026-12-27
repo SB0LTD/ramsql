@@ -1,51 +1,43 @@
-# RAMSQL 0.5.0
+# RAMSQL 0.5.1
 
-RamSQL 0.5.0 (PostgreSQL 18.7 protocol) is a full release. PostgreSQL is the
+RamSQL 0.5.1 (PostgreSQL 18.7 protocol) is a full release. PostgreSQL is the
 default protocol. The allocator-free Sig runtime includes shared SQL, MVCC, WAL
 and SCRAM, and every memory budget is planned at startup. MySQL and SQL
-Server/TDS remain experimental. Built with Sig 0.6.12.
+Server/TDS remain experimental. Built with Sig 0.6.14.
 
-Full list of changes: [CHANGELOG.md](../CHANGELOG.md#050-2026-12-10).
+Full list of changes: [CHANGELOG.md](../CHANGELOG.md#051-2026-12-27).
 
 ## Release gates
 
-These gates in [release-gates.json](release-gates.json) pass, each with linked
-CI evidence: implemented-subset durability, authentication, transport security,
-capacity and concurrency, backup and restore, operations, and storage power
-failure.
+Every gate in [release-gates.json](release-gates.json) passes, each with linked
+evidence: PostgreSQL compatibility, implemented-subset durability,
+authentication, transport security, capacity and concurrency, backup and
+restore, matched performance, operations, and storage power failure.
 
-Two gates are deferred to 0.5.1, so 0.5.0 makes neither claim:
-
-- **PostgreSQL compatibility.** RamSQL is not yet a complete drop-in replacement
-  for PostgreSQL. 100 of 118 core conformance programs pass, and stock
-  PostgreSQL 16 and 18 tools round-trip, but catalogs, dialect and application
-  gaps remain in the compatibility inventory.
-- **Matched performance.** Published dbMeter runs measure specific workloads
-  (see [ramsql.com/benchmarks](https://ramsql.com/benchmarks), which names the
-  binary each run measured). There is no general claim that RamSQL is faster than
-  PostgreSQL.
+- **PostgreSQL compatibility:** all 179 in-scope files of PostgreSQL 18.7's own
+  regression suite match. [regress-scope.json](regress-scope.json) lists the
+  files out of scope and every difference RamSQL keeps on purpose, each with its
+  reason. Stock PostgreSQL 16 and 18 tools dump and restore in both directions.
+- **Matched performance:** the gated read workloads, measured against PostgreSQL
+  and IRDB on the same machines. Write throughput is measured, not gated.
 
 `python tools/release_gate.py` reports passed, deferred and blocked gates.
 
 ## Highlights
 
-- **Operations:** graceful shutdown under systemd, launchd and the Windows
-  service manager; `--health`; structured logs and periodic statistics;
-  IPv4/IPv6 listeners with authentication timeouts.
-- **Backup and recovery:** online backup of a running server, checkpoint
-  generations with bounded writer stalls, and recovery from power cuts.
-- **Capacity:** no hidden limits. Tables, columns, transactions and work areas
-  are sized at startup from the machine budget; `--capabilities` and
-  [CAPACITY.md](../CAPACITY.md) list every limit.
-- **PostgreSQL SQL:** many new types, schema objects, query forms, routines,
-  triggers, roles and row-level security, JSON, windows, LISTEN/NOTIFY and
-  secondary indexes.
-- **SB0:** the native SB0X target is now the full server as a Galaxy app:
-  PostgreSQL over TCP with SCRAM and optional TLS, durable WAL, CHECKPOINT and
-  online backup, in a smaller memory profile (about 5 clients). CI cannot boot
-  Galaxy, so the release checks that its image matches one that passed
-  `tools/test_sb0_server.py` on Galaxy locally. SB0K remains the memory-only
-  UART session.
+- **PostgreSQL SQL:** SQL/JSON, `MERGE`, updatable views, rules, row-level
+  security, ranges over any type, composite types that change while in use, and
+  system catalogs that answer from what the server holds.
+- **Locks:** adding a foreign key, renaming an index or changing `fillfactor`
+  lets readers of the table go on.
+- **Databases:** cluster mode has `CREATE`, `ALTER` and `DROP DATABASE` with
+  owners and shared roles.
+- **Fixed from 0.5.0:** a database could fail to open again after
+  `DROP SCHEMA ... CASCADE` of a schema holding a table with a trigger and the
+  trigger's function. Logs 0.5.0 wrote in that state open in 0.5.1.
+- **SB0:** the SB0X server image is about 42 MB and needs a Galaxy that loads
+  apps of up to 64 MiB. CI cannot boot Galaxy, so the release checks that its
+  image matches one that passed `tools/test_sb0_server.py` on Galaxy locally.
 
 ## What to try
 
@@ -78,7 +70,7 @@ as with other database connection/storage failures, so clients must reconcile it
 
 New records contain versioned typed changes, not SQL or native struct images.
 Legacy SQL records use only the frozen alpha grammar. Older alpha binaries cannot
-read kind 3. Files written by 0.4.9 open in 0.5.0 (`tools/test_upgrade.py`);
+read kind 3. Files written by 0.4.9 and 0.5.0 open in 0.5.1 (`tools/test_upgrade.py`);
 downgrades are not supported.
 Restore needs compatible format/schema semantics and enough
 capacity for historical peak states and transactions. Standalone WAL mode and

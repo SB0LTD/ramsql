@@ -9,20 +9,67 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 
 ## Unreleased
 
-- Server: a client is no longer closed as idle when its request arrived while
-  its reactor was running another client's long statement. The idle timeout
-  now counts from when the reactor resumed reading.
-- Capacity: `-Dtemp-relations` defaults to 255 (was 16). It only counts a
-  session's temporary relations, which use table slots like any other, so it
-  reserves nothing; 16 refused temporary tables PostgreSQL accepts.
-- PostgreSQL compatibility (zpm 1187a782): geometric operators and long
-  paths/polygons; to_char, to_timestamp, to_date and to_number ported from
-  PostgreSQL; zone abbreviations; JSON named arguments, JSON() and jsonpath
-  scanning; MERGE and INSERT ... ON CONFLICT through updatable views and on
-  tables, with PostgreSQL's errors; RETURNING OLD/NEW; CREATE TABLE ... WITH
-  storage parameters; operator families and classes, text search objects,
-  conversions and languages; long tsvector/tsquery values; join fixes,
-  including a LATERAL aggregate that returned rows instead of an error.
+## 0.5.1 (2026-12-27)
+
+Built with Sig 0.6.14. The PostgreSQL compatibility gate passes: all 179
+in-scope files of PostgreSQL 18.7's own regression suite match, with the
+differences RamSQL keeps on purpose listed and explained in
+[compatibility/regress-scope.json](compatibility/regress-scope.json).
+
+**PostgreSQL compatibility**
+
+- Types: geometry, ranges and multiranges over any type, composite values that
+  follow their type's changes, domains, enums as partition keys, XML, jsonpath
+  and SQL/JSON (`JSON_TABLE`, `JSON_QUERY`, `JSON()`), long text search values,
+  and `to_char` / `to_timestamp` / `to_number` formats.
+- Statements: `MERGE`, `INSERT ... ON CONFLICT` and `RETURNING OLD/NEW` through
+  updatable views; rules and triggers; grouping sets; recursive `WITH`;
+  `COPY` options and encodings; partition attach, detach and pruning.
+- Schema: `ALTER TABLE` forms with PostgreSQL's locks (adding a foreign key,
+  renaming an index or changing `fillfactor` lets readers of the table go on);
+  permanent column numbers; publications, foreign tables, statistics objects,
+  operator families, conversions and text search objects.
+- Security: row-level security, privileges and default privileges as
+  PostgreSQL checks them; very long access lists stored once per distinct entry.
+- System catalogs and `information_schema` answer from what the server holds;
+  `EXPLAIN` describes the plan RamSQL really runs.
+- Client encodings LATIN1, EUC_JP and EUC_KR, besides UTF8.
+
+**Server**
+
+- `CREATE`, `ALTER` and `DROP DATABASE` with owners and shared roles in cluster
+  mode, with several workers. A database that does not fit in memory is refused
+  with a clear error.
+- Commits: a waiting client no longer holds its reactor, a released lock wakes
+  its waiter at once, and statements are parsed before the writer lock.
+- A client is no longer closed as idle when its request arrived while its
+  reactor was running another client's long statement.
+- `-Dtemp-relations` defaults to 255 (was 16). It only counts a session's
+  temporary relations and reserves nothing.
+- The SB0X server image is about 42 MB (28 MB in 0.5.0) and needs a Galaxy that
+  loads apps of up to 64 MiB.
+
+**Fixed since 0.5.0**
+
+- After `DROP SCHEMA ... CASCADE` of a schema holding a table with a trigger and
+  the trigger's function, the database did not open again. Logs 0.5.0 wrote in
+  that state open in 0.5.1.
+- `date_bin` with a zero, negative or infinite stride reports 22008.
+- A LATERAL aggregate could return rows instead of an error.
+- A transaction that adds a foreign key keeps concurrent deletes of the
+  referenced rows out.
+
+**Not in 0.5.1**
+
+- RamSQL does not compress stored values, as every read would have to unpack
+  them; `COMPRESSION` settings are accepted and recorded.
+- Subscriptions accept only `connect = false`. MySQL and SQL Server/TDS remain
+  experimental.
+- `pg_operator` and `pg_proc` list part of PostgreSQL's built-in rows (440 of 799
+  operators). An operator can work without being listed; the record image
+  operators (`*=`, `*<` and so on) are not implemented.
+- Performance is qualified on the read workloads named in
+  `compatibility/release-gates.json`; write throughput is measured, not gated.
 
 ## 0.5.0 (2026-12-10)
 
