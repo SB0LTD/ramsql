@@ -58,6 +58,7 @@ differences RamSQL keeps on purpose listed and explained in
 - A LATERAL aggregate could return rows instead of an error.
 - A transaction that adds a foreign key keeps concurrent deletes of the
   referenced rows out.
+- `TRUNCATE` frees its rows even while another session holds an older snapshot.
 
 **Not in 0.5.1**
 
