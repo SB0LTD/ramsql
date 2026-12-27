@@ -11,7 +11,7 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 
 ## 0.5.1 (2026-12-27)
 
-Built with Sig 0.6.14. The PostgreSQL compatibility gate passes: all 179
+Built with Sig 0.6.15. The PostgreSQL compatibility gate passes: all 179
 in-scope files of PostgreSQL 18.7's own regression suite match, with the
 differences RamSQL keeps on purpose listed and explained in
 [compatibility/regress-scope.json](compatibility/regress-scope.json).

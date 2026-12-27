@@ -46,6 +46,12 @@ jobs:
     with:
       stock_tooling_only: ${{ inputs.stock_tooling_only == true }}
 
+  # The release runs these by itself; run them before a merge too.
+  batches:
+    if: github.event_name == 'workflow_dispatch' && inputs.full != true && inputs.native_os == '' && inputs.stock_tooling_only != true
+    name: PostgreSQL batches
+    uses: ./.github/workflows/batches.yml
+
   native-plan:
     if: inputs.stock_tooling_only != true
     runs-on: ubuntu-latest

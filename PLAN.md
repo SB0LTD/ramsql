@@ -1,6 +1,6 @@
 # RAMSQL hardening and professionalization plan
 
-**0.5.1 release, December 2026:** v0.5.1 is built with Sig 0.6.14 and every
+**0.5.1 release, December 2026:** v0.5.1 is built with Sig 0.6.15 and every
 release gate passed, including postgres_compatibility and matched_performance;
 see [ROADMAP.md](ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md).
 

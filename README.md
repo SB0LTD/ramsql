@@ -140,7 +140,7 @@ roles, clusters, checkpoints and backups.
 
 ## What works today
 
-RamSQL 0.5.1 is a full release, built with Sig 0.6.14. Its
+RamSQL 0.5.1 is a full release, built with Sig 0.6.15. Its
 [release gates](compatibility/release-gates.json) all passed: PostgreSQL
 compatibility, durability, authentication, transport security, capacity and
 concurrency, backup and restore, matched performance, operations and storage

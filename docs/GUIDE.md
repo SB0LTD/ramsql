@@ -564,7 +564,7 @@ python tools/test_workers.py
 
 Six hosted targets: x86_64/AArch64 Linux GNU, macOS and Windows, plus native
 AArch64 SB0X and SB0K (see [Native SB0](#native-sb0)). 0.5.1 is built with
-Sig 0.6.14 (`sig-0.6.14-zig0.17.0.a087cd6`) and its pinned native compiler
+Sig 0.6.15 (`sig-0.6.15-zig0.18.0.31a9c70`) and its pinned native compiler
 source. Benchmark results keep the provenance of the binary they measured.
 
 Publication waits for hosted tests, exact packaged binary execution on all six
