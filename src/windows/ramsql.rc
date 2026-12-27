@@ -6,8 +6,8 @@
 1 ICON "ramsql.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,5,0,0
-PRODUCTVERSION 0,5,0,0
+FILEVERSION 0,5,1,0
+PRODUCTVERSION 0,5,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "SB0 LTD"
             VALUE "FileDescription", "RamSQL - in-memory SQL server (PostgreSQL protocol)"
-            VALUE "FileVersion", "0.5.0"
+            VALUE "FileVersion", "0.5.1"
             VALUE "InternalName", "ramsql"
             VALUE "LegalCopyright", "Copyright (C) 2026 SB0 LTD. Source-available; see LICENSE."
             VALUE "OriginalFilename", "ramsql.exe"
             VALUE "ProductName", "RamSQL"
-            VALUE "ProductVersion", "0.5.0"
+            VALUE "ProductVersion", "0.5.1"
             VALUE "Comments", "https://ramsql.com"
         END
     END
