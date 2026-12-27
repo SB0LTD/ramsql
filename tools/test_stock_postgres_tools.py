@@ -778,22 +778,26 @@ OPERATOR_OPERANDS = {
     "tsvector": ("alpha beta", "alpha"), "tsquery": ("alpha", "beta"),
     "point": ("(1,2)", "(2,3)"), "box": ("(4,4),(1,1)", "(3,3),(2,2)"),
     "money": ("10.50", "2.25"), "pg_lsn": ("0/20", "0/10"),
+    "path": ("[(0,0),(1,1),(2,0)]", "[(1,0),(3,3)]"), "polygon": ("(0,0),(4,0),(4,4),(0,4)", "(1,1),(2,1),(2,2)"),
+    "lseg": ("[(0,0),(2,2)]", "[(0,2),(2,0)]"), "line": ("{1,-1,0}", "{1,1,-2}"),
+    "circle": ("<(0,0),3>", "<(1,1),1>"),
+    "cidr": ("10.0.0.0/24", "10.0.0.0/8"), "macaddr8": ("00:00:00:00:00:00:00:02", "00:00:00:00:00:00:00:01"),
     "_text": ("{alpha,beta}", "{alpha}"), "jsonpath": ("$.alpha", "$.alpha == 13"),
 }
-OPERATOR_TOKENS = frozenset(
-    "= <> < <= > >= + - * / % & | # ~ << >> || @> <@ && <<= >>= <-> ~= -> ->> #> #>> ? ?| ?& @? @@ #- ~* !~ !~*".split()
-)
+# The characters PostgreSQL allows in an operator's name: the names below go
+# into query text.
+OPERATOR_NAME = re.compile(r"[-+*/<>=~!@#%^&|`?]+")
 
 
 def operator_operand(type_name, side, operator, other_type):
-    value = OPERATOR_OPERANDS[type_name][side]
+    value = ("{13,3}", "{3}")[side] if type_name == "anyarray" else OPERATOR_OPERANDS[type_name][side]
     if side == 1 and type_name in ("int2", "int4", "int8") and operator in ("<<", ">>", "->", "->>", "-"):
         value = "1"
     if side == 0 and type_name in ("json", "jsonb") and other_type == "int4" and operator in ("->", "->>"):
         value = "[11,12,13]"
     if side == 1 and type_name == "text" and operator in ("~", "~*", "!~", "!~*"):
         value = "^a"
-    cast = {"char": '"char"', "_text": "text[]", "bit": "bit(5)"}.get(type_name, type_name)
+    cast = {"char": '"char"', "_text": "text[]", "anyarray": "int4[]", "bit": "bit(5)"}.get(type_name, type_name)
     value = value.replace("'", "''")
     return f"('{value}'::{cast})"
 
@@ -833,7 +837,7 @@ def check_operator_discovery(binary, native):
                 assert observed_proc == expected_proc, (observed_proc, expected_proc)
             types = dict(ram.execute("SELECT oid,typname FROM pg_type").fetchall())
             for _, oid, symbol, _, _, _, left_oid, right_oid, result_oid, _ in operators:
-                assert symbol in OPERATOR_TOKENS, symbol
+                assert OPERATOR_NAME.fullmatch(symbol), symbol
                 lhs_type, rhs_type = types.get(left_oid), types[right_oid]
                 lhs = operator_operand(lhs_type, 0, symbol, rhs_type) if lhs_type else ""
                 rhs = operator_operand(rhs_type, 1, symbol, lhs_type)
@@ -917,7 +921,7 @@ def check_operator_class_discovery(binary, native, reference):
             # pg_opclass lists every access method's classes; this checks btree's.
             actual = ram.execute(f"SELECT {fields} {joins} WHERE c.opcmethod=403")
             classes = sorted(actual.fetchall(), key=lambda row: row[3])
-            assert len(classes) == 26, len(classes)
+            assert len(classes) == 29, len(classes)
             assert len({row[1] for row in classes}) == len(classes)
             names = [row[3] for row in classes]
             ref = pg.execute(f"SELECT {fields} {joins} WHERE c.opcmethod=403 AND c.opcname::text=ANY(%s)", (names,))
@@ -943,13 +947,20 @@ def check_operator_class_discovery(binary, native, reference):
 
             native_oids = {row[3]: row[1] for row in native_classes}
             for _, _, method, name, _, _, _, input_oid, default, key_oid, am, type_name, family, family_am in classes:
-                assert am == "btree" and default and key_oid == 0 and family and method == family_am, name
-                cast = {"char": '"char"', "bit": "bit(5)"}.get(type_name, type_name)
-                first, second = (operator_operand(type_name, side, "=", type_name) for side in (0, 1))
+                assert am == "btree" and key_oid == 0 and family and method == family_am, name
+                assert default or name == "record_image_ops", name
+                cast = {"char": '"char"', "bit": "bit(5)", "anyarray": "int4[]", "record": "class_row"}.get(type_name, type_name)
+                if type_name == "record":
+                    first, second = "'(13,a)'::class_row", "'(3,b)'::class_row"
+                else:
+                    first, second = (operator_operand(type_name, side, "=", type_name) for side in (0, 1))
                 reads = []
                 for conn in (pg, ram):
+                    if type_name == "record":
+                        conn.execute("CREATE TYPE class_row AS (a int4, b text)")
                     conn.execute(f"CREATE TABLE class_probe (v {cast})")
-                    conn.execute("CREATE UNIQUE INDEX class_probe_uq ON class_probe USING btree (v)")
+                    named = "" if default else " " + name
+                    conn.execute(f"CREATE UNIQUE INDEX class_probe_uq ON class_probe USING btree (v{named})")
                     if conn is pg:
                         selected = pg.execute(
                             "SELECT indclass[0] FROM pg_index WHERE indexrelid='class_probe_uq'::regclass"
@@ -958,7 +969,8 @@ def check_operator_class_discovery(binary, native, reference):
                     conn.execute(f"INSERT INTO class_probe VALUES ({second}),({first})")
                     # Each iteration recreates the column with a new type.
                     ordered = conn.execute("SELECT v FROM class_probe ORDER BY v", prepare=False)
-                    assert ordered.description[0].type_code == input_oid, name
+                    if type_name != "record":  # class_row's OID is each server's own
+                        assert ordered.description[0].type_code == (1007 if type_name == "anyarray" else input_oid), name
                     matched = conn.execute(f"SELECT v FROM class_probe WHERE v={first}", prepare=False)
                     reads.append((ordered.fetchall(), matched.fetchall()))
                     try:
@@ -969,6 +981,8 @@ def check_operator_class_discovery(binary, native, reference):
                     else:
                         raise AssertionError(f"{name} unique index accepted a duplicate")
                     conn.execute("DROP TABLE class_probe")
+                    if type_name == "record":
+                        conn.execute("DROP TYPE class_row")
                 assert reads[0] == reads[1], (name, reads)
 
 
@@ -1221,11 +1235,28 @@ def check_conversion(binary, native):
                 expected = pg.execute(query, (sample, sample), binary=binary_output).fetchone()
                 assert expected == (sample, len(sample.encode("utf-8")))
                 assert ram.execute(query, (sample, sample), binary=binary_output).fetchone() == expected
+            # LATIN1 is converted both ways, as in PostgreSQL.
+            for connection in (pg, ram):
+                connection.execute("SET client_encoding TO 'LATIN1'")
+            latin = "caf\u00e9 \u00fcber"
+            expected = pg.execute(query, (latin, latin)).fetchone()
+            assert expected == (latin, len(latin.encode("utf-8")))
+            assert ram.execute(query, (latin, latin)).fetchone() == expected
+            for connection in (pg, ram):
+                try:
+                    connection.execute("SELECT chr(8364)")
+                except psycopg.Error as error:
+                    assert error.sqlstate == "22P05", (error.sqlstate, str(error))
+                    connection.rollback()
+                else:
+                    raise AssertionError("a character outside LATIN1 was sent to a LATIN1 client")
+            for connection in (pg, ram):
+                connection.execute("SET client_encoding TO 'UTF8'")
             try:
-                ram.execute("SET client_encoding TO 'LATIN1'")
+                ram.execute("SET client_encoding TO 'LATIN2'")
             except psycopg.Error as error:
                 # PostgreSQL's check_client_encoding errcode for a conversion
-                # the server cannot perform (RamSQL converts only UTF8).
+                # the server cannot perform (RamSQL has no LATIN2 conversion).
                 assert error.sqlstate == "0A000", (error.sqlstate, str(error))
             else:
                 raise AssertionError("RamSQL accepted an unsupported client encoding")
