@@ -6,7 +6,7 @@ requires executable evidence, not a version label. No dates are promised here.
 
 ## Releases
 
-**0.5.1: shipped.** Built with Sig 0.6.14. All nine
+**0.5.1: shipped.** Built with Sig 0.6.15. All nine
 [release gates](compatibility/release-gates.json) passed, including the two
 deferred from 0.5.0: `postgres_compatibility` (all 179 in-scope files of
 PostgreSQL 18.7's regression suite match) and `matched_performance` (the gated

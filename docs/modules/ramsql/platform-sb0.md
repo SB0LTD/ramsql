@@ -11,7 +11,7 @@
 | Formatting (`sig fmt --check`) | dirty (REPO-21; not re-run here) for `sb0_app.sig`; not applicable to `.ld` |
 
 > **0.5.1:** the image is about 42 MB and needs a Galaxy that loads apps of up to
-> 64 MiB. Built with Sig 0.6.14.
+> 64 MiB. Built with Sig 0.6.15.
 >
 > **Native server (shipped in 0.5.0).** SB0X is the full server:
 > `tools/build_sb0.py --format sb0x` (default `--app server`) compiles
