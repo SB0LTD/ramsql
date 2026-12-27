@@ -406,6 +406,10 @@ def run_schedule(psycopg, arguments, schedule, restart=None):
             deadline = time.monotonic() + DRAIN_SECONDS
             for _, record in records:
                 record["event"].wait(max(0.0, deadline - time.monotonic()))
+            for index, (step, record) in enumerate(records):
+                if step.expect == "ok" and record["blocked"]:
+                    # Not compared: tells a slow disk (just over the wait) from a held lock.
+                    print(f"LATE {schedule.id} step {index} ({step.sql}): {record.get('elapsed', float('inf')):.3f} s", flush=True)
             results = [step_result(step, record) for step, record in records]
         finally:
             for actor in actors.values():
