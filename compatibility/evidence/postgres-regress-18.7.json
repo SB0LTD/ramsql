@@ -1426,8 +1426,8 @@
     "date": "2026-12-27",
     "kind": "local run (Linux x86_64, WSL)",
     "command": "tools/regress/run_regress.py --cluster",
-    "ramsql_revision": "5f3570e2e6dbe00e49057010ca78b582a7cf2f72",
-    "zpm_revision": "4bf31de624da46d113a28161da374b9113634db0",
+    "ramsql_revision": "42c38982b4e3551222017e011dbe97b203d144af",
+    "zpm_revision": "c8666570329e75fc59f860d0d5349f218e5ed9f7",
     "build": "the release source built with -Dregress-helpers=true (test-only C helper functions of the suite; false in every release build) and larger capacity limits",
     "scope": "compatibility/regress-scope.json"
   }

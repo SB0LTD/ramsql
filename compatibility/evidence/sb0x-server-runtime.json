@@ -5,18 +5,18 @@
   "status": "passed",
   "boots": 6,
   "assertions": 10,
-  "seconds": 132.699,
-  "image_sha256": "22835e1506cdd024776afaf1a305fd2b7e2e6a0426d08fb16e129b8044849006",
-  "image_bytes": 41590890,
+  "seconds": 155.428,
+  "image_sha256": "b4f327a5ac19e23fdcef4a20282903361d7620d33beea6848d09c666afb57b45",
+  "image_bytes": 41591130,
   "image_memory_bytes": 108896256,
   "segments": [
     {
-      "file_bytes": 40024920,
+      "file_bytes": 40025176,
       "memory_bytes": 40026112,
       "flags": 5
     },
     {
-      "file_bytes": 1565826,
+      "file_bytes": 1565810,
       "memory_bytes": 68870144,
       "flags": 3
     }
@@ -33,16 +33,16 @@
     "online-backup-boots"
   ],
   "provenance": {
-    "ramsql_source": "release/ramsql-051 27a8ff8",
+    "ramsql_source": "release/ramsql-051-sig0615 42c3898",
     "image_build": "python tools/build_sb0.py --format sb0x --optimize ReleaseSmall (default app: full server)",
-    "native_sig_release": "sig-0.6.14-zig0.17.0.a087cd6",
-    "native_compiler": "ci/build-sb0-codegen.sh BOOTSTRAP OUTPUT CACHE, bootstrap = published sig-0.6.14-zig0.17.0.a087cd6-x86_64-linux",
-    "native_compiler_sha256": "191b8795e2c96b6f388d6d6fcee8c8d719443e096686fbac6e0f15fc806f6dc7",
-    "native_compiler_version": "sig 0.6.14-sb0-native.a087cd6 (zig 0.17.0)",
+    "native_sig_release": "sig-0.6.15-zig0.18.0.31a9c70",
+    "native_compiler": "ci/build-sb0-codegen.sh BOOTSTRAP OUTPUT CACHE, bootstrap = published sig-0.6.15-zig0.18.0.31a9c70-x86_64-linux",
+    "native_compiler_sha256": "aa5c247690d406594e7671a114d3e871846d57a629db33f03ce4269e622ba41a",
+    "native_compiler_version": "sig 0.6.15-sb0-native.unknown (zig 0.18.0), built from the release source archive; a build from a git checkout of the tag gives the same image",
     "reproducible": "the SB0X build is bit-identical across fresh caches and job counts",
     "galaxy_revision": "e19b0ded8e2fb9e7a162a81ca90218d745ab807b (apps of up to 64 MiB)",
     "galaxy_artifact": "galaxy/scripts/build-server-artifact.sh",
-    "zpm_revision": "77efedbc0303be1cc05422f500e68be79cd65768",
+    "zpm_revision": "d256d640f5da73267a69ae2874bd314f807a2706",
     "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
     "host": "local WSL2 x86_64, 2026-12-27",
     "galaxy_build_info": [
