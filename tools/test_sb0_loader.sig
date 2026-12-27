@@ -4,11 +4,11 @@
 //! delegated handle, enters EL0, and implements only the stream test's traps.
 const native = @import("sb0_stream");
 const source_base: usize = 0x48000000;
-/// Largest SB0X file and segment this fixture accepts. The real SB0X loader
-/// (sb0s src/kernel/sb0x_loader.sig) caps only segment count and metadata;
-/// 32 MiB keeps the raw copy at source_base (to 0x4a000000) inside the
+/// Largest SB0X file and segment this fixture accepts, the same as Galaxy's
+/// loader (galaxy src/kernel/sb0_app_loader.sig).
+/// 64 MiB keeps the raw copy at source_base (to 0x4c000000) inside the
 /// 512 MiB guest and clear of the image, stack and metadata pages.
-const max_image_file: usize = 0x2000000;
+const max_image_file: usize = 0x4000000;
 const image_base: usize = 0x00400000;
 const physical_bias: usize = 0x40000000;
 const l1_base: usize = 0x40100000;

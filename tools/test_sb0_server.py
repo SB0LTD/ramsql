@@ -60,7 +60,7 @@ EVIDENCE_KEYS = ("suite", "status", "passed", "image_sha256", "image_bytes", "bo
 
 def image_layout(image):
     """The SB0X header checks Galaxy's loader makes before running an app:
-    format and ABI, a sane segment table, the file under the loader's 32 MiB
+    format and ABI, a sane segment table, the file under the loader's 64 MiB
     buffer and the runtime size inside the user image window."""
     if len(image) < 64 or image[:4] != b"SB0X":
         raise ValueError("not an SB0X image")
