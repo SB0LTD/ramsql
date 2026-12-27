@@ -391,6 +391,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const test_backup = try ctx.addStep("test-backup", "contract-backup", &runBinary);
     try ctx.addDependency(test_backup, backup_test);
     try ctx.addDependency(test_shards[1], test_backup);
+    const catalog_module = try ctx.addModule("database_catalog", "src/database_catalog.sig");
+    try ctx.addImport(catalog_module, "db_file", db_file_path);
+    try ctx.addImport(catalog_module, "durable_log", durable_log_path);
     const catalog_test = try ctx.addCompileStep(.{
         .source_path = "tests/database_catalog.sig",
         .output_name = "contract-database-catalog",

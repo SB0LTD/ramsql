@@ -816,7 +816,8 @@ def test_idle_after_held_reactor(binary):
             holder.startup()
             # The unique check scans the versions per inserted row (quadratic
             # once past fixed costs): double a timed insert until it takes
-            # 0.5 s, then size the held insert for about 4 s.
+            # 0.5 s, then size the held insert for about 6 s
+            # (machines vary: at least 2.5 s is what the check needs).
             probe = 1000
             while True:
                 holder.ok("CREATE TABLE held_probe (a INT UNIQUE, b INT)")
@@ -827,7 +828,7 @@ def test_idle_after_held_reactor(binary):
                 if base >= 0.5 or probe >= 32000:
                     break
                 probe *= 2
-            size = min(60000, math.ceil(probe * math.sqrt(4.0 / max(base, 0.001))))
+            size = min(60000, math.ceil(probe * math.sqrt(6.0 / max(base, 0.001))))
             holder.ok("CREATE TABLE held_work (a INT UNIQUE, b INT)")
             held = time.monotonic()
             holder.sock.sendall(query_packet(f"INSERT INTO held_work SELECT i, i FROM generate_series(1, {size}) i"))
