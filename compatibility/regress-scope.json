@@ -417,6 +417,13 @@
       "until": "DEALLOCATE rta_stmt;",
       "compare": "none",
       "reason": "PostgreSQL raises these errors only because it keeps a plan (or a constant folded into one) built before the ALTER; RamSQL plans every execution against the type as it is, so there is no older row to refuse (owner's decision, 2026-12-26)"
+    },
+    {
+      "file": "rowtypes_alter",
+      "after": "INSERT INTO rta_toast VALUES (1, '\\x4649584d45', repeat('c', 3000), repeat('e', 3000));",
+      "until": "-- The result of a SQL function returning a row with such values, formed by",
+      "compare": "none",
+      "reason": "pg_column_compression names the method a stored value was compressed with; RamSQL never compresses a value, because every read of it would have to unpack it first, so its answer is NULL and the test's IS NOT NULL is false. The other column (ext_out_of_line) is t in both (owner's decision, 2026-12-27)"
     }
   ]
 }
