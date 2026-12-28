@@ -74,7 +74,7 @@ as with other database connection/storage failures, so clients must reconcile it
 
 New records contain versioned typed changes, not SQL or native struct images.
 Legacy SQL records use only the frozen alpha grammar. Older alpha binaries cannot
-read kind 3. Files written by 0.4.9, 0.5.0 and 0.5.1 open in 0.5.2 (`tools/test_upgrade.py`);
+read kind 3. Files written by 0.4.9 and later open in 0.5.2 (`tools/test_upgrade.py`);
 downgrades are not supported, and earlier versions cannot open a log that holds
 compressed column values.
 Restore needs compatible format/schema semantics and enough
