@@ -336,7 +336,11 @@ def prove_cluster(binary, root, report):
 
 def prove_limits(binary, report):
     # Out of table memory: 53200, nothing changed, the server keeps working.
-    with Server(binary, ['--memory', '--table-memory', '2MiB']) as server:
+    # --rows is far above what 2 MiB can hold (a row and its two versions
+    # take over 100 bytes there), so memory is the limit that is reached: at
+    # the default 4,096 rows a table fits, and stops at --rows with 54000.
+    default_rows = capabilities(binary)['max_rows_per_table']
+    with Server(binary, ['--memory', '--table-memory', '2MiB', '--rows', '100000']) as server:
         with server.connect() as db:
             db.execute('CREATE TABLE small (id INT PRIMARY KEY, v INT)')
             db.execute('INSERT INTO small VALUES (1, 2)')
@@ -347,7 +351,8 @@ def prove_limits(binary, report):
                 state = sqlstate(db, 'INSERT INTO grows VALUES ' + ', '.join(f"({i}, {i}, 'row {i}')" for i in range(inserted, inserted + 200)))
                 if state is None:
                     inserted += 200
-            check(state == '53200', f'table memory exhausted: {state}')
+            check(state == '53200', f'table memory exhausted: {state} after {inserted} rows')
+            check(default_rows <= inserted < 100000, f'table memory held {inserted} rows')
             check(db.execute('SELECT count(*) FROM grows').fetchone()[0] == inserted, 'refused insert changed rows')
             db.execute('INSERT INTO small VALUES (2, 3)')
             check(db.execute('SELECT sum(v) FROM small').fetchone()[0] == 5, 'server usable after 53200')

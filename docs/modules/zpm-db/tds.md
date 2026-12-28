@@ -24,9 +24,10 @@
 | Procedures | `sp_executesql`, `sp_prepare`, `sp_execute`, `sp_prepexec`, `sp_unprepare`; `sp_cursoropen`, `prepare`, `execute`, `prepexec`, `unprepare`, `fetch`, `close`; `sp_describe_first_result_set`, `sp_describe_undeclared_parameters`; `sp_reset_connection` |
 | Parameters | up to 2,100, by name or position, with defaults and OUTPUT (`SET @p = ...`, `SELECT @p = ...`). Integers, BIT, FLOAT, REAL, DECIMAL, MONEY, all character and binary types with `(max)`, UNIQUEIDENTIFIER, all date and time types, XML as text |
 | Results | the SQL Server type of each column, nullability as the binder proved it, NBCROW for sparse rows, CurCmd and counts in DONE, `SET NOCOUNT`, INFO for notices, SQL Server's error numbers, severities and lines. Large results are sent in parts, not collected first |
-| Session | `SET` options: honoured (NOCOUNT, FMTONLY, IMPLICIT_TRANSACTIONS, LOCK_TIMEOUT, TEXTSIZE, isolation level, DATEFORMAT, CURSOR_CLOSE_ON_COMMIT), accepted where RAMSQL behaves so already, refused (40510) where it does not |
+| Session | `SET` options: honoured (NOCOUNT, FMTONLY, NO_BROWSETABLE, IMPLICIT_TRANSACTIONS, LOCK_TIMEOUT, TEXTSIZE, isolation level, DATEFORMAT, CURSOR_CLOSE_ON_COMMIT), accepted where RAMSQL behaves so already, refused (40510) where it does not |
 | Prepared statements | the text is kept, never a plan or a result; a full arena refuses the new statement (701) and drops none |
-| Bulk load | `INSERT BULK` runs as COPY; rows are inserted as packets arrive and all are undone when one fails |
+| Bulk load | `INSERT BULK` runs as COPY; rows are inserted as packets arrive and all are undone when one fails. SqlBulkCopy's start-up batch (`@@TRANCOUNT`, the columns, `sp_tablecollations_100`) is answered in the forms its versions send |
+| Browse mode | `FOR BROWSE`, `SET NO_BROWSETABLE ON` (SqlClient's KeyInfo) and server cursors send TABNAME, COLINFO and ORDER and the key flag; they and `SET FMTONLY ON`, `sp_prepare` and `sp_describe_first_result_set` tell identity, computed and updateable columns |
 
 Differences from SQL Server:
 
@@ -39,8 +40,12 @@ Differences from SQL Server:
   updates (`sp_cursor`) and `sp_cursoroption` are refused.
 - Bulk load without KEEP_NULLS stores NULL for a NULL value; SQL Server would
   store the column's default.
-- COLMETADATA says nothing about base tables, identity or updatability, and
-  ORDER, TABNAME and COLINFO are not sent: the engine does not report them.
+- A plain result set says "updatability unknown" for every column and sends
+  no identity flag and no ORDER token: finding a column's origin binds the
+  statement twice, so only the answers named above pay for it.
+- Browse mode adds no hidden key columns. A key is flagged only when all of
+  its columns are in the result.
+- SqlBulkCopy cannot map SQL Graph aliases (`$node_id` and the like).
 - An Attention stops a running statement at the engine's next check; the
   socket is looked at about every 50 ms.
 

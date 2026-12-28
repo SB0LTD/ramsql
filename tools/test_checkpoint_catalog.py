@@ -75,6 +75,12 @@ CLASSES = {
         "INSERT INTO t VALUES (1,10,'a'),(2,20,'b'),(3,NULL,'c')",
     ), data=("SELECT id, v, s FROM t ORDER BY id", "SELECT id FROM t WHERE v = 20"),
         reject=("INSERT INTO t VALUES (1,0,'dup')",)),
+    # Alone in its database: up to 0.5.1 such an image did not open again.
+    "table_settings": dict(setup=(
+        "CREATE TABLE settings_only (id INT PRIMARY KEY, body TEXT) WITH (fillfactor = 70)",
+        "INSERT INTO settings_only VALUES (1,'a'),(2,'b')",
+    ), data=("SELECT * FROM settings_only ORDER BY id",
+             "SELECT reloptions::text FROM pg_class WHERE relname = 'settings_only'")),
     "unique_constraint": dict(setup=(
         "CREATE TABLE u (id INT PRIMARY KEY, code TEXT UNIQUE, a INT, b INT, UNIQUE (a, b))",
         "CREATE UNIQUE INDEX u_lower ON u (lower(code))",
