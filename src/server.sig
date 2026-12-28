@@ -226,6 +226,9 @@ const config: sql.Config = storageConfig(.{
     .regress_helpers = profile.regress_helpers,
     .external_workspace = true,
     .external_results = true,
+    // MySQL connections: ZPM's MySQL dialect layer (configureStore binds
+    // its memory). PostgreSQL and TDS statements never enter it.
+    .mysql_dialect = true,
     .tables = profile.tables,
     .columns = profile.columns,
     .result_rows = profile.result_rows,
@@ -6238,7 +6241,22 @@ fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anye
     }
 }
 
+/// The MySQL layer's memory: one statement at a time under lockStore,
+/// whichever database it is for, and a session per MySQL connection (a
+/// server with a MySQL listener has at most standard_capacity clients).
+/// All-zero .bss like the store's: a server without the listener never
+/// touches it.
+var mysql_workspace_memory: [@sizeOf(Store.MysqlWorkspace)]u8 align(@alignOf(Store.MysqlWorkspace)) = @splat(0);
+var mysql_session_memory: [@sizeOf([standard_capacity]Store.MysqlSessionSlot)]u8 align(@alignOf(Store.MysqlSessionSlot)) = @splat(0);
+const mysql_workspace: *Store.MysqlWorkspace = @ptrCast(&mysql_workspace_memory);
+const mysql_sessions: *[standard_capacity]Store.MysqlSessionSlot = @ptrCast(&mysql_session_memory);
+
 fn configureStore(target: *Store, options: Options) void {
+    if (options.protocol == .mysql or options.mysql_port != null) {
+        // (a cluster's later databases join the first one's)
+        if (target == store) mysql_workspace.init(mysql_sessions);
+        target.bindMysqlWorkspace(mysql_workspace);
+    }
     if (wall_clock.available) target.wall_clock = &wallClock;
     target.monotonic_clock = &monotonicClock;
     target.max_query_work = options.max_query_work;
