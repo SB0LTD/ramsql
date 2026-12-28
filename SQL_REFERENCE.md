@@ -135,6 +135,9 @@ IntervalStyle) are listed with their SQLSTATEs in
 TDS clients receive NUMERIC, REAL/DOUBLE, temporal and JSON values as text
 columns (no native DECIMAL/DOUBLE/DATETIME metadata).
 
+The MySQL port reads [MySQL 8 SQL](docs/MYSQL_DIALECT.md), not the subset of this
+page.
+
 MySQL and TDS sessions additionally accept integer 0/1 when assigning BOOLEAN
 values (INSERT/UPDATE), for common BIT client encodings; expressions are typed
 identically on every listener. Raw library configurations retain the ZPM
