@@ -33,6 +33,18 @@ The module also defines the system views (`pg_class`, `pg_attribute`,
 `information_schema.columns` and others, 45-98). The facade fills them under
 the statement snapshot (`sql.sig:1592` `fillViewRows`).
 
+`information_schema.sig` holds the schema's five domains as types: fixed
+OIDs 13300-13309 (each domain, then its array type) and 13310-13311 for the
+two CHECK constraints, below every user OID. A stored column of one keeps
+that OID in `Column.domain`, as a column of a user domain does. The views'
+own columns take theirs from `information_schema_data.sig` when a query is
+bound; nothing is added per row.
+
+`query_id.sig` hashes a statement for `pg_stat_activity.query_id` and
+EXPLAIN (VERBOSE): it parses the text above the live entries of the
+statement pool, resolves names through a small callback, and the caller
+cuts the pool back. It is called only by those two readers.
+
 Out of scope: OID allocation, which is in the facade (`sql.sig:1801-1805`,
 `1361-1366`). Table storage reuse is in `sql.sig` `reclaimTables`
 (1323-1336).
