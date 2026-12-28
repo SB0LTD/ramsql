@@ -15,6 +15,11 @@ at the end equal what the writers saw commit.
 
 With --url it measures that server instead (PostgreSQL, or a running RamSQL);
 the tables update_rate_* are created there and dropped at the end.
+
+The server it starts gets as many row slots per table as the largest table
+has rows (--rows; the server's default is 4,096) and twice as many version
+slots. Updates take no row slot. They need one version slot per row and one
+per update not yet published, so the load would run with rows + writers.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -126,13 +131,19 @@ def phase(psycopg, conn, rows, kinds, readers, writers, seconds, opening):
                       read_p50_ms=percentile(read_latencies, .5), read_p99_ms=percentile(read_latencies, .99))
 
 
+def capacity(rows):
+    """Row slots for the largest table, and work rows for joins with the largest dimension."""
+    return ('--rows', str(max(rows, CUSTOMERS)), '--work-rows', '65536')
+
+
 @contextmanager
 def target(arguments, psycopg):
     if arguments.url:
         yield psycopg.conninfo.conninfo_to_dict(arguments.url)
         return
     with tempfile.TemporaryDirectory(prefix='ramsql-update-rate-') as folder:
-        options = ('--workers', 'auto', '--max-clients', str(arguments.readers + arguments.writers + 4), *arguments.server_args)
+        options = ('--workers', 'auto', '--max-clients', str(arguments.readers + arguments.writers + 4),
+                   *capacity(arguments.rows), *arguments.server_args)
         with serve(arguments.binary.resolve(strict=True), Path(folder) / 'database.wal', options, create=True) as (conn, _):
             yield conn
 
