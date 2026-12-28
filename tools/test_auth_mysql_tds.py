@@ -326,6 +326,23 @@ def tds_contracts(port, ca, user, password):
     with pytds_connect(port, user, password, ca, enc_login_only=True) as db, db.cursor() as cursor:
         cursor.execute("SELECT label FROM tds_auth WHERE id = 1")
         check(cursor.fetchone() == ("tds",))
+        # A long value in both directions, across packets and TLS records.
+        long_text = "0123456789\u00e9" * 3000
+        cursor.execute("SELECT %s", (long_text,))
+        check(cursor.fetchone()[0] == long_text, "TDS long value over TLS")
+        # Attention over TLS: the rest of a result is dropped, the session goes on.
+        cursor.execute("SELECT id FROM tds_auth; SELECT label FROM tds_auth")
+        cursor.cancel()
+        cursor.execute("SELECT id FROM tds_auth")
+        check(cursor.fetchall() == [(1,)], "TDS session after Attention")
+    # Transaction manager requests on an encrypted session.
+    with pytds_connect(port, user, password, ca) as db, db.cursor() as cursor:
+        db.autocommit = False
+        cursor.execute("UPDATE tds_auth SET label = 'undone' WHERE id = 1")
+        db.rollback()
+        cursor.execute("SELECT label FROM tds_auth WHERE id = 1")
+        check(cursor.fetchone() == ("tds",), "TDS rollback over TLS")
+        db.rollback()
     tds_refused(lambda: pytds_connect(port, user, "wrong-password", ca))
     tds_refused(lambda: pytds_connect(port, "no_such_user", password, ca))
     tds_refused(lambda: pytds_connect(port, user, "", ca))
@@ -384,6 +401,16 @@ def odbc_contracts(port, certificate, user, password):
         cursor.execute("CREATE TABLE odbc_auth (id INT PRIMARY KEY, label TEXT)")
         cursor.execute("INSERT INTO odbc_auth VALUES (1, 'x' || repeat('y', 9000))")
         check(len(cursor.execute("SELECT label FROM odbc_auth").fetchone()[0]) == 9001, "ODBC large value across packets")
+        # sp_prepexec, then sp_execute for the same text.
+        for number in (2, 3, 4):
+            cursor.execute("INSERT INTO odbc_auth VALUES (?, ?)", number, f"label {number}")
+        rows = [tuple(row) for row in cursor.execute("SELECT id, label FROM odbc_auth WHERE id > ? ORDER BY id", 1).fetchall()]
+        check(rows == [(n, f"label {n}") for n in (2, 3, 4)], f"ODBC prepared statements: {rows}")
+        db.autocommit = False
+        cursor.execute("DELETE FROM odbc_auth WHERE id = ?", 2)
+        db.rollback()
+        db.autocommit = True
+        check(cursor.execute("SELECT count(*) FROM odbc_auth").fetchone()[0] == 4, "ODBC rollback")
         cursor.execute("DROP TABLE odbc_auth")
     # TDS 7.x encryption trusts the certificate; the session is still all TLS.
     for mode in ("yes", "optional", "no"):
