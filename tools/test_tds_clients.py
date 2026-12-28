@@ -301,6 +301,18 @@ import java.util.Properties;
 import com.microsoft.sqlserver.jdbc.*;
 
 public class TdsTest {
+    // Rows 1 to 100 for the bulk copy.
+    static class Numbers implements ISQLServerBulkData {
+        int row = 0;
+        public java.util.Set<Integer> getColumnOrdinals() { return new java.util.TreeSet<>(java.util.List.of(1, 2)); }
+        public String getColumnName(int column) { return column == 1 ? "id" : "name"; }
+        public int getColumnType(int column) { return column == 1 ? Types.INTEGER : Types.NVARCHAR; }
+        public int getPrecision(int column) { return column == 1 ? 10 : 50; }
+        public int getScale(int column) { return 0; }
+        public Object[] getRowData() { return new Object[] { row, "row " + row }; }
+        public boolean next() { return ++row <= 100; }
+    }
+
     static String[] a;
     static PrintStream out;
 
@@ -446,13 +458,9 @@ public class TdsTest {
         String b = t + "_bulk";
         try (Statement s = c.createStatement()) { s.execute("CREATE TABLE " + b + " (id INT NOT NULL PRIMARY KEY, name NVARCHAR(50))"); }
         try {
-            SQLServerDataTable table = new SQLServerDataTable();
-            table.addColumnMetadata("id", Types.INTEGER);
-            table.addColumnMetadata("name", Types.NVARCHAR);
-            for (int i = 1; i <= 100; i++) table.addRow(i, "row " + i);
             try (SQLServerBulkCopy copy = new SQLServerBulkCopy(c)) {
                 copy.setDestinationTableName(b);
-                copy.writeToServer(table);
+                copy.writeToServer(new Numbers());
             }
             emit("bulk", "[" + number(c, "SELECT COUNT(*) FROM " + b) + "," + number(c, "SELECT SUM(id) FROM " + b) + "]");
             int total = 0;
@@ -767,10 +775,8 @@ func main() {
 	cancel()
 	emit("canceled", err != nil)
 	must(holder.Rollback())
-	var after int
-	must(single.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM "+t).Scan(&after))
-	emit("after_cancel", after)
-	must(single.Close())
+	single.Close() // go-mssqldb gives up a connection whose statement timed out
+	emit("after_cancel", count())
 	var output int
 	_, err = db.Exec("SET @b = @a + 2", sql.Named("a", 40), sql.Named("b", sql.Out{Dest: &output}))
 	must(err)
