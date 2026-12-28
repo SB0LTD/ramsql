@@ -51,6 +51,8 @@ Built with Sig 0.7.1.
 - Binary prepared statements, long data, cursors and the remaining connection
   commands. Results describe `TINYINT(1)`, unsigned types, `ENUM`, `SET` and
   `YEAR` as MySQL does.
+- Tested with unmodified drivers: PyMySQL, mysqlclient, MySQL Connector/Python and
+  Connector/J, mysql2, go-sql-driver, MySqlConnector, SQLAlchemy and Django.
 - A foreign key to a table that does not exist yet is stored with its table and
   becomes real when a MySQL connection creates the other one. Until then its
   rows are not checked.
@@ -63,6 +65,8 @@ Built with Sig 0.7.1.
   PostgreSQL's own syntax is refused there.
 - Parameterised and prepared calls, server cursors, transactions, savepoints,
   cancellation and bulk inserts over TDS.
+- Tested with unmodified drivers: pymssql (FreeTDS), python-tds, Microsoft's ODBC,
+  JDBC and .NET drivers, `tedious` and go-mssqldb.
 - What differs and what is refused, T-SQL cursors and triggers among it:
   [the dialect document](https://github.com/SB0LTD/zpm/blob/main/docs/tsql.md).
 

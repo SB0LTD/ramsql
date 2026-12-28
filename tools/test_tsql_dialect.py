@@ -102,6 +102,13 @@ CASES = [
     ("openjson", "SELECT id, name FROM OPENJSON(N'[{\"id\":1,\"name\":\"x\"},{\"id\":2}]') WITH (id INT, name NVARCHAR(20)) ORDER BY id", [[[1, "x"], [2, None]]]),
     ("json_value", "SELECT JSON_VALUE('{\"a\":{\"b\":\"c\"}}', '$.a.b'), ISJSON('[1]'), ISJSON('no')", [[["c", 1, 0]]]),
     ("for json", "SELECT Id AS [id], Url AS [url] FROM Blogs WHERE Id = 1 FOR JSON PATH, WITHOUT_ARRAY_WRAPPER", [[['{"id":1,"url":"http:\\/\\/a"}']]]),
+    # SQLGetTypeInfo's: DATETIME2, DATETIME and SMALLDATETIME.
+    ("type information", "EXEC sys.sp_datatype_info_100 @data_type = 93, @ODBCVer = 4",
+     [[["datetime2", 93, 27, "'", "'", "scale", 1, 0, 3, None, 0, None, "datetime2", 0, 7, 9, 3, None, None, 0],
+       ["datetime", 93, 23, "'", "'", None, 1, 0, 3, None, 0, None, "datetime", 3, 3, 9, 3, None, None, 12],
+       ["smalldatetime", 93, 16, "'", "'", None, 1, 0, 3, None, 0, None, "smalldatetime", 0, 0, 9, 3, None, None, 22]]]),
+    ("type information before 2008", "EXEC sp_datatype_info @data_type = 6",
+     [[["float", 6, 15, None, None, None, 1, 0, 2, 0, 0, 0, "float", None, None, 6, None, 10, None, 8]]]),
     ("pivot", "SELECT [1], [2] FROM (SELECT BlogId, Id FROM Posts) s PIVOT (COUNT(Id) FOR BlogId IN ([1], [2])) p", [[[2, 1]]]),
     ("recursive", "WITH n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 4) SELECT SUM(i) FROM n", [[[10]]]),
     ("window", "SELECT Id, ROW_NUMBER() OVER (PARTITION BY BlogId ORDER BY Id) FROM Posts ORDER BY Id", [[[10, 1], [15, 2], [20, 1]]]),
