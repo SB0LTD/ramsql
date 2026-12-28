@@ -24,9 +24,18 @@ START=0.3
 CANCELED='canceling statement due to user request'
 
 
-def extended(source):
-    return (packet(b'P',b'\0'+source.encode()+b'\0'+struct.pack('!H',0))+packet(b'B',b'\0\0'+struct.pack('!HHH',0,0,0))
-            +packet(b'E',b'\0'+struct.pack('!I',0))+packet(b'S'))
+def simple(client,source):
+    client.sock.sendall(query_packet(source))
+
+
+def extended(client,source):
+    client.sock.sendall(packet(b'P',b'\0'+source.encode()+b'\0'+struct.pack('!H',0))+packet(b'B',b'\0\0'+struct.pack('!HHH',0,0,0))
+                        +packet(b'H'))
+    # Read these replies now: later, a readable socket means that the statement ended.
+    for wanted in (b'1',b'2'):
+        tag,body=client.message()
+        assert tag==wanted,(tag,body)
+    client.sock.sendall(packet(b'E',b'\0'+struct.pack('!I',0))+packet(b'S'))
 
 
 def login(server):
@@ -73,12 +82,12 @@ def slow_enough(server,seconds,step=0):
     finally: client.close()
 
 
-def cancel_running(server,slow,label,wait,limit,before=(),encode=query_packet,writer=False,accepts=False):
+def cancel_running(server,slow,label,wait,limit,before=(),send=simple,writer=False,accepts=False):
     client,key=login(server)
     other,_=login(server)
     try:
         for statement in before: client.ok(statement,status=b'T')
-        client.sock.sendall(encode(slow))
+        send(client,slow)
         time.sleep(START)
         if writer: other.sock.sendall(query_packet("INSERT INTO marks VALUES (100)"))
         time.sleep(wait)
@@ -160,7 +169,7 @@ def main():
         slow=join(step)
         results['terms']=STEPS[step]
         results['read']=cancel_running(server,slow,'read',2.5,args.limit,accepts=True)
-        results['extended_read']=cancel_running(server,slow,'extended read',2.5,args.limit,encode=extended,accepts=True)
+        results['extended_read']=cancel_running(server,slow,'extended read',2.5,args.limit,send=extended,accepts=True)
         results['read_with_waiting_writer']=cancel_running(server,slow,'read with a waiting writer',2.5,args.limit,writer=True)
         results['block_that_has_read']=cancel_running(server,slow,'block that has read',2.5,args.limit,('BEGIN','SELECT COUNT(*) FROM work'))
         results['block_that_has_written']=cancel_running(server,slow,'block that has written',2.5,args.limit,('BEGIN','INSERT INTO marks VALUES (1)'))
