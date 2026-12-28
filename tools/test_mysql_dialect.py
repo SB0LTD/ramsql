@@ -24,6 +24,7 @@ import queue
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 from urllib.parse import unquote, urlsplit
@@ -45,14 +46,13 @@ REFERENCE = Marker("REFERENCE")  # the rows must be the reference server's
 
 
 class Error:
-    """MySQL's number first; then the port's own for the same failure where
-    the engine reports several of MySQL's under one."""
+    """MySQL's number for the failure."""
 
-    def __init__(self, *codes):
-        self.codes = codes
+    def __init__(self, code):
+        self.code = code
 
     def __repr__(self):
-        return "error " + " or ".join(map(str, self.codes))
+        return f"error {self.code}"
 
 
 class Rows:
@@ -101,7 +101,7 @@ AREAS["expressions"] = [
     ("SELECT 5 BETWEEN 1 AND 9, 3 IN (1, 2, 3), 'B' IN ('a', 'b'), 4 NOT IN (1, NULL)", one("1", "1", "1", None)),
     ("SELECT GREATEST(1, 5, 3), LEAST(4, 2, 8), GREATEST('a', 'b'), LEAST(1, NULL)", one("5", "2", "b", None)),
     ("SELECT CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' END, CASE WHEN 0 THEN 1 END", one("b", None)),
-    ("SELECT 9223372036854775807 + 1", Error(1690, 1264)),
+    ("SELECT 9223372036854775807 + 1", Error(1690)),
     ("SELECT @x := 5", one("5")),
     ("SELECT @x + 1, @missing", one("6", None)),
 ]
@@ -195,7 +195,7 @@ AREAS["laravel"] = [
     ("insert into `users` (`name`, `email`) values ('Dup', 'ANN@x.com')", Error(1062)),
     ("insert into `posts` (`user_id`, `state`, `tags`, `price`) values (1, 'live', '[\"a\", \"b\"]', 9.99)", Rows(1)),
     ("insert into `posts` (`user_id`) values (77)", Error(1452)),
-    ("insert into `posts` (`user_id`, `state`) values (1, 'gone')", Error(1265, 1366)),
+    ("insert into `posts` (`user_id`, `state`) values (1, 'gone')", Error(1265)),
     ("select * from `posts` where json_contains(`tags`, '\"a\"') and `posts`.`deleted_at` is null limit 1", OK),
     ("select `posts`.`id`, `users`.`name` from `posts` inner join `users` on `users`.`id` = `posts`.`user_id` where `state` = 'live'", one("1", "Ann")),
     ("select count(*) as aggregate from `users`", one("1")),
@@ -296,7 +296,7 @@ AREAS["types"] = [
     ("SELECT LENGTH(c), LENGTH(v), x, e, e + 0, z, LENGTH(vb) FROM s", one("2", "3", "t", "y", "2", "a,c", "2")),
     ("INSERT INTO s (v) VALUES ('toolong')", Error(1406)),
     ("INSERT INTO s (v) VALUES (NULL)", Error(1048)),
-    ("INSERT INTO s (c) VALUES ('a')", Error(1364, 1048)),
+    ("INSERT INTO s (c) VALUES ('a')", Error(1364)),
     ("SELECT e FROM s WHERE e = 'Y'", one("y")),
     ("SELECT z FROM s WHERE FIND_IN_SET('a', z)", one("a,c")),
     ("CREATE TABLE dt (d DATE, t TIME, dt DATETIME, d6 DATETIME(6), ts TIMESTAMP NULL)", OK),
@@ -330,7 +330,7 @@ AREAS["writes"] = [
     ("SELECT k, v FROM kv ORDER BY k", [("b", "200"), ("d", "5")]),
     ("INSERT INTO kv SET k = 's', v = 1", Rows(1)),
     ("INSERT INTO kv SELECT CONCAT(k, '2'), w, 0 FROM extra", Rows(2)),
-    ("INSERT INTO kv () VALUES ()", Error(1364, 1048)),
+    ("INSERT INTO kv () VALUES ()", Error(1364)),
     ("CREATE TABLE seq (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, a INT)", OK),
     ("INSERT INTO seq VALUES (NULL, 1), (0, 2), (50, 3)", Rows(3)),
     ("INSERT INTO seq (a) VALUES (4)", Rows(1)),
@@ -345,7 +345,7 @@ AREAS["writes"] = [
     ("SELECT * FROM missing", Error(1146)),
     ("SELECT missing FROM seq", Error(1054)),
     ("INSERT INTO seq (id) VALUES (1)", Error(1062)),
-    ("INSERT INTO seq VALUES (1)", Error(1136, 1064)),
+    ("INSERT INTO seq VALUES (1)", Error(1136)),
 ]
 
 AREAS["queries"] = [
@@ -422,13 +422,40 @@ AREAS["schema changes"] = [
     ("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'VIEW'", one("w", "VIEW")),
     ("DROP VIEW w", OK),
     ("DROP TABLE copies", OK),
-    ("DROP TABLE copies", Error(1051, 1146)),
+    ("DROP TABLE copies", Error(1051)),
     ("DROP TABLE IF EXISTS copies", OK),
     ("CREATE TABLE c (a INT)", Error(1050)),
     ("CREATE TABLE IF NOT EXISTS c (a INT)", OK),
     ("ALTER TABLE c ADD COLUMN title INT", Error(1060)),
     ("ALTER TABLE c DROP COLUMN nothing", Error(1091)),
     ("USE no_such_database", Error(1049)),
+]
+
+WAITING_KEY = "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'child' AND REFERENCED_TABLE_NAME IS NOT NULL"
+
+AREAS["foreign keys before their table"] = [
+    ("SET foreign_key_checks = 0", OK),
+    ("CREATE TABLE child (id INT PRIMARY KEY, p INT, KEY child_p (p), CONSTRAINT child_p FOREIGN KEY (p) REFERENCES parent (id) ON DELETE CASCADE)", OK),
+    (WAITING_KEY, one("child_p", "p", "parent", "id")),
+    ("SHOW CREATE TABLE child", REFERENCE),
+    ("CREATE TABLE parent (id INT PRIMARY KEY)", OK),
+    ("SET foreign_key_checks = 1", OK),
+    ("INSERT INTO child VALUES (1, 1)", Error(1452)),
+    ("DROP TABLE parent", Error(3730)),
+    ("SET foreign_key_checks = 0", OK),
+    ("DROP TABLE parent", OK),
+    (WAITING_KEY, one("child_p", "p", "parent", "id")),
+    ("CREATE TABLE forebear (id INT PRIMARY KEY)", OK),
+    ("RENAME TABLE forebear TO parent", OK),
+    ("SET foreign_key_checks = 1", OK),
+    ("INSERT INTO child VALUES (1, 1)", Error(1452)),
+    ("INSERT INTO parent VALUES (1)", Rows(1)),
+    ("INSERT INTO child VALUES (1, 1)", Rows(1)),
+    ("DELETE FROM parent", Rows(1)),
+    ("SELECT COUNT(*) FROM child", one("0")),
+    ("ALTER TABLE child DROP FOREIGN KEY child_p", OK),
+    (WAITING_KEY, []),
+    ("CREATE TABLE other (p INT, FOREIGN KEY (p) REFERENCES never (id))", Error(1824)),
 ]
 
 AREAS["session"] = [
@@ -477,8 +504,8 @@ class Target:
 
 
 @contextmanager
-def ramsql(binary):
-    process = subprocess.Popen([str(binary), "--serve", "--memory", "--insecure-local", "--port", "0", "--mysql-port", "0", "--workers", "1"],
+def ramsql(binary, storage=("--memory",)):
+    process = subprocess.Popen([str(binary), "--serve", *storage, "--insecure-local", "--port", "0", "--mysql-port", "0", "--workers", "1"],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     lines = queue.Queue()
 
@@ -528,13 +555,12 @@ def ask(pymysql, connection, statement):
         return "error", (error.args[0], str(error.args[1]) if len(error.args) > 1 else "")
 
 
-def differs(expected, outcome, value, real=False):
+def differs(expected, outcome, value):
     """What is wrong with an answer, or None."""
     if isinstance(expected, Error):
         if outcome != "error":
             return f"{expected} expected, got {outcome} {value!r}"
-        codes = expected.codes[:1] if real else expected.codes
-        return None if value[0] in codes else f"{expected} expected, got {value}"
+        return None if value[0] == expected.code else f"{expected} expected, got {value}"
     if outcome == "error":
         return f"error {value}"
     if expected is OK or expected is REFERENCE:
@@ -574,7 +600,7 @@ def run_area(pymysql, statements, target, reference, name):
                 problem = differs(expected, outcome, value)
                 if theirs is not None:
                     real, real_value = ask(pymysql, theirs, statement)
-                    mistaken = differs(expected, real, real_value, True)
+                    mistaken = differs(expected, real, real_value)
                     if mistaken:
                         # This test is wrong about MySQL: its own failure.
                         wrong_expectations.append({"statement": statement, "problem": mistaken})
@@ -602,11 +628,41 @@ def run_limits(pymysql, target, name):
     return {"status": "failed" if failures else "passed", "statements": len(LIMITS), "failures": failures}
 
 
+def run_restart(pymysql, binary):
+    """A foreign key that waits for its table outlives the server."""
+    failures = []
+
+    def expect(connection, statement, expected):
+        problem = differs(expected, *ask(pymysql, connection, statement))
+        if problem:
+            failures.append({"statement": statement, "problem": problem})
+
+    steps = [
+        ("SET foreign_key_checks = 0", OK),
+        ("CREATE TABLE child (id INT PRIMARY KEY, p INT, CONSTRAINT child_p FOREIGN KEY (p) REFERENCES parent (id))", OK),
+    ], [
+        (WAITING_KEY, one("child_p", "p", "parent", "id")),
+        ("CREATE TABLE parent (id INT PRIMARY KEY)", OK),
+        ("INSERT INTO child VALUES (1, 1)", Error(1452)),
+    ]
+    with tempfile.TemporaryDirectory(prefix="ramsql-mysql-", ignore_cleanup_errors=True) as folder:
+        data = str(Path(folder) / "restart.wal")
+        for storage, statements in zip((("--data", data, "--create-data"), ("--data", data)), steps):
+            with ramsql(binary, storage) as (target, _):
+                connection = pymysql.connect(**target.login, database="ramsql", charset="utf8mb4", autocommit=True, conv={}, connect_timeout=15, read_timeout=60)
+                try:
+                    for statement, expected in statements:
+                        expect(connection, statement, expected)
+                finally:
+                    connection.close()
+    return {"status": "failed" if failures else "passed", "statements": sum(map(len, steps)), "failures": failures}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=Path, default=ROOT / "sig-out" / "bin" / ("ramsql.exe" if os.name == "nt" else "ramsql"))
     parser.add_argument("--report", type=Path)
-    parser.add_argument("--only", choices=[*AREAS, "limits"])
+    parser.add_argument("--only", choices=[*AREAS, "limits", "restart"])
     args = parser.parse_args()
     required = os.environ.get("RAMSQL_REQUIRE_CLIENTS") == "1"
     url = os.environ.get("RAMSQL_MYSQL_REFERENCE")
@@ -625,12 +681,17 @@ def main():
             report["missing"] = "RAMSQL_MYSQL_REFERENCE is not set, and RAMSQL_REQUIRE_CLIENTS=1 asks for it"
         with ramsql(args.binary.resolve()) as (target, process):
             suffix = secrets.token_hex(4)
-            for index, area in enumerate([*AREAS, "limits"]):
+            for index, area in enumerate([*AREAS, "limits", "restart"]):
                 if args.only and area != args.only:
                     continue
                 name = f"dialect_{index}_{suffix}"
                 try:
-                    entry = run_limits(pymysql, target, name) if area == "limits" else run_area(pymysql, AREAS[area], target, reference, name)
+                    if area == "restart":
+                        entry = run_restart(pymysql, args.binary.resolve())
+                    elif area == "limits":
+                        entry = run_limits(pymysql, target, name)
+                    else:
+                        entry = run_area(pymysql, AREAS[area], target, reference, name)
                 except Exception as error:  # reported, and the next area still runs
                     entry = {"status": "failed", "error": repr(error), "trace": traceback.format_exc()}
                 report["areas"][area] = entry

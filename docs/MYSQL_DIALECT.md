@@ -50,6 +50,12 @@ One statement may have 65,532 bytes; `--net-buffer-length` keeps the dump's
 INSERTs below that. The dump switches `foreign_key_checks` off, which
 needs a superuser role (or `--insecure-local`).
 
+A foreign key may name a table that comes later in the dump. It is stored with
+its own table from the start, so `SHOW CREATE TABLE` lists it and a restart
+keeps it, and it is checked as soon as that table exists. If you load a dump
+over existing tables that views read, drop the views first: a table that a view
+reads is not dropped.
+
 ## Tests
 
 ```sh
