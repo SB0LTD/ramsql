@@ -333,6 +333,20 @@ def prepared_statements(binary):
     return 13
 
 
+def counter_readings(conn):
+    """The shared counter as a new connection reads it: one reading when it is
+    right, else what later readings (by key and by scan) say too."""
+    import psycopg
+    def read(sql):
+        with psycopg.connect(**conn) as db:return db.execute(sql).fetchone()
+    readings=[read('SELECT value FROM counter WHERE id=1')]
+    if readings[0]!=(800,):
+        for pause in (0,.05,.5,2):
+            time.sleep(pause)
+            readings+=[read('SELECT value FROM counter WHERE id=1'),read('SELECT value,xmin::text,ctid::text FROM counter')]
+    return readings
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=ROOT/'sig-out/bin'/('ramsql.exe' if os.name=='nt' else 'ramsql'))
@@ -362,15 +376,16 @@ def main():
             def increments(identity):
                 with psycopg.connect(**conn,prepare_threshold=None) as db:
                     for _ in range(100):
-                        db.execute('UPDATE counter SET value=value+1 WHERE id=1',prepare=False)
+                        updated=db.execute('UPDATE counter SET value=value+1 WHERE id=1',prepare=False).rowcount
+                        assert updated==1,updated
                     return identity
             with ThreadPoolExecutor(max_workers=8) as pool:
                 assert sorted(pool.map(increments,range(8)))==list(range(8))
-            with psycopg.connect(**conn) as db:
-                assert db.execute('SELECT value FROM counter WHERE id=1').fetchone()==(800,)
+            counted=counter_readings(conn)
         with running_ramsql(binary,extra_arguments=options,data_path=wal) as conn:
-            with psycopg.connect(**conn) as db:
-                assert db.execute('SELECT value FROM counter WHERE id=1').fetchone()==(800,)
+            restarted=counter_readings(conn)
+        # Both together: whether an update was lost, shown late or not logged.
+        assert counted==[(800,)] and restarted==[(800,)],dict(counted=counted,after_restart=restarted)
     prepared=prepared_statements(binary)
     if args.smoke:
         # Debug reactor frames are far larger than optimized ones; this is the

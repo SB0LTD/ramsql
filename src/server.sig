@@ -1643,19 +1643,22 @@ const Client = struct {
             },
         };
         self.notifications().store(self.connection.store.database.notificationSequence(), .release);
-        if (self.connection.stagedSequence() != 0) {
+        const target = self.connection.stagedSequence();
+        if (target != 0) {
             // Group commit: the record is appended but not flushed, and the
             // transaction stays invisible with its locks held. Flush outside
             // the gate (joining any concurrent flush), then publish under it.
             // The reply stays unsent until then: no acknowledgement before
-            // the record is durable and visible.
+            // the record is durable and visible. `target` was read before
+            // this: a checkpoint, or another thread once the store is
+            // unlocked, may publish the commit, and the connection then has
+            // no sequence left to wait for. The reply is still owed.
             maybeCheckpoint();
             unlockStore();
             locked = false;
             // Early publication released this commit's row locks already:
             // the clients parked on them run now, joining this flush.
             if (self.connection.store.early_publication) wakeLockWaiters();
-            const target = self.connection.stagedSequence();
             // Park this commit, not the reactor, when the request is
             // complete (nothing of it runs after the commit): the flusher
             // makes it durable with every commit staged meanwhile and wakes
@@ -4868,7 +4871,8 @@ const Reactor = struct {
                 if (self.received or client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
                 if (!client.settled()) settled = false;
             }
-            self.settled = settled;
+            // The wait set still lists clients lent during this loop.
+            self.settled = settled and !self.lent_any;
             if (progress) self.last_io = pass_clock;
         }
     }
