@@ -5,25 +5,25 @@
   "status": "passed",
   "boots": 6,
   "assertions": 10,
-  "seconds": 155.428,
-  "image_sha256": "b4f327a5ac19e23fdcef4a20282903361d7620d33beea6848d09c666afb57b45",
-  "image_bytes": 41591130,
-  "image_memory_bytes": 108896256,
+  "seconds": 182.781,
+  "image_sha256": "328a233862de833d3d73b048250eaa99aa76ff61b2c27c667e79e112d5d2ed5e",
+  "image_bytes": 43372994,
+  "image_memory_bytes": 112660480,
   "segments": [
     {
-      "file_bytes": 40025176,
-      "memory_bytes": 40026112,
+      "file_bytes": 41777976,
+      "memory_bytes": 41779200,
       "flags": 5
     },
     {
-      "file_bytes": 1565810,
-      "memory_bytes": 68870144,
+      "file_bytes": 1594874,
+      "memory_bytes": 70881280,
       "flags": 3
     }
   ],
   "galaxy_file_ceiling": 67108864,
   "galaxy_window_bytes": 130023424,
-  "stick_sha256": "802258db6d90433b4ce5b9b96db82b95fa3b4fea8187008e4d305784955b3f0e",
+  "stick_sha256": "ca48ef884ad8b33ac633f47f9b500f0430995ede2790f0ef14bfddf43e36b2b9",
   "tests": [
     "scram-tls-tcp",
     "cancel",
@@ -33,18 +33,15 @@
     "online-backup-boots"
   ],
   "provenance": {
-    "ramsql_source": "release/ramsql-051-sig0615 42c3898",
-    "image_build": "python tools/build_sb0.py --format sb0x --optimize ReleaseSmall (default app: full server)",
-    "native_sig_release": "sig-0.6.15-zig0.18.0.31a9c70",
-    "native_compiler": "ci/build-sb0-codegen.sh BOOTSTRAP OUTPUT CACHE, bootstrap = published sig-0.6.15-zig0.18.0.31a9c70-x86_64-linux",
-    "native_compiler_sha256": "aa5c247690d406594e7671a114d3e871846d57a629db33f03ce4269e622ba41a",
-    "native_compiler_version": "sig 0.6.15-sb0-native.unknown (zig 0.18.0), built from the release source archive; a build from a git checkout of the tag gives the same image",
-    "reproducible": "the SB0X build is bit-identical across fresh caches and job counts",
+    "ramsql_source": "release/ramsql-052 48d00c7697540e8439483d6ea7c03ef7ff4202a1 (0.5.2)",
+    "image_built_by": "GitHub Actions run 52333412374 (ci.yml, artifact release-aarch64-sb0-sb0x)",
+    "native_compiler": "ci/build-sb0-codegen.sh from Sig source a3fb6a1e1a0d477be5086a6bc0644555be4d6281, bootstrap = published sig-0.7.1-zig0.18.0.496e03f-x86_64-linux",
+    "reproducible": "pull request run 52333395981 built the same bytes",
     "galaxy_revision": "e19b0ded8e2fb9e7a162a81ca90218d745ab807b (apps of up to 64 MiB)",
     "galaxy_artifact": "galaxy/scripts/build-server-artifact.sh",
-    "zpm_revision": "d256d640f5da73267a69ae2874bd314f807a2706",
+    "zpm_revision": "95d335980537384906faa82d90203c554bcd2389",
     "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)",
-    "host": "local WSL2 x86_64, 2026-12-27",
+    "host": "local WSL2 x86_64, 2026-12-28",
     "galaxy_build_info": [
       "galaxy_commit=unknown",
       "galaxy_version=0.1.0-beta",
