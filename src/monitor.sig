@@ -419,6 +419,13 @@ pub fn due(now: i64) Due {
     return out;
 }
 
+/// The store was busy: what was due stays due and is asked for again soon.
+pub fn postpone(work: Due, now: i64) void {
+    const again = now + 10 * std.time.ns_per_ms;
+    if (work.refusals) next_refusal_check = again;
+    if (work.stats) next_stats = again;
+}
+
 /// A summary line when allocations were refused since the last one
 /// (SQLSTATE 53200 / region exhaustion: memory ledger and table banks).
 pub fn summarizeRefusals(total: u64) void {

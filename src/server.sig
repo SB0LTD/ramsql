@@ -732,9 +732,15 @@ fn monitorTick(now: i64) void {
     const due = monitor.due(now);
     if (!due.refusals and !due.stats) return;
     var stats: Raw.ServerStats = .{};
-    lockStore();
+    // The acceptor calls this: it must not wait. Waiting for the store
+    // (lockStore also waits for every running read) stopped it from taking
+    // connections, and with them the CancelRequest that would have ended
+    // the read, for as long as the read ran. The counters read here change
+    // under store_mutex or are atomic, so readers need not be kept out.
+    const shared = parallel or store_locking;
+    if (shared and !store_mutex.tryLock()) return monitor.postpone(due, now);
     fillServerStats(&stats);
-    unlockStore();
+    if (shared) store_mutex.unlock();
     if (due.refusals) monitor.summarizeRefusals(@intCast(stats.memory_refusals));
     if (!due.stats) return;
     const ledger = memory_ledger.stats();
@@ -766,6 +772,22 @@ fn admissionRejected(reason: []const u8, protocol: Protocol) void {
     monitor.event(.warning, "connection_rejected", .{ .reason = reason, .protocol = protocol, .max_connections = clients.len, .suppressed = admission_suppressed });
     admission_logged_at = now;
     admission_suppressed = 0;
+}
+
+/// A connection closed because its login took too long: a line per second
+/// at most, over every reactor; the rest are counted into the next line.
+var login_timeout_logged_at: std.atomic.Value(i64) = .init(std.math.minInt(i64));
+var login_timeout_suppressed: std.atomic.Value(u64) = .init(0);
+
+fn loginTimedOut(protocol: Protocol, address: ?[]const u8, port: ?i32) void {
+    if (!monitor.wants(.warning)) return;
+    const now = monotonicClock();
+    const last = login_timeout_logged_at.load(.monotonic);
+    if (now -| last < std.time.ns_per_s or login_timeout_logged_at.cmpxchgStrong(last, now, .monotonic, .monotonic) != null) {
+        _ = login_timeout_suppressed.fetchAdd(1, .monotonic);
+        return;
+    }
+    monitor.event(.warning, "auth_timeout", .{ .client_addr = address, .client_port = port, .protocol = protocol, .suppressed = login_timeout_suppressed.swap(0, .monotonic) });
 }
 
 /// A login's outcome, once per connection: role, database, client address
@@ -1304,9 +1326,15 @@ const Client = struct {
         self.output_len += written;
     }
 
-    /// The authentication deadline passed before the login completed.
-    fn loginExpired(self: *const Client, now: i64) bool {
-        if (now - self.admitted_at < authentication_timeout_ns) return false;
+    /// The authentication deadline passed before the login completed. As
+    /// for the idle timeout, time in which the reactor was held and could
+    /// not read the client's answer is not charged to the client.
+    fn loginExpired(self: *const Client, now: i64, available_since: i64) bool {
+        if (idleNs(now, self.admitted_at, available_since) < authentication_timeout_ns) return false;
+        return self.loginPending();
+    }
+
+    fn loginPending(self: *const Client) bool {
         return switch (self.protocol) {
             .postgres => blk: {
                 const session = &self.session.postgres;
@@ -1317,6 +1345,50 @@ const Client = struct {
             .mysql => !self.session.mysql.authenticated,
             .mssql => self.session.mssql.state != .ready and self.session.mssql.state != .closed,
         };
+    }
+
+    /// Ends a connection that ran out of time (an unfinished login, or an
+    /// idle session) and tells the client why, in its own protocol. The
+    /// message is sent as far as the socket takes it at once: a peer that
+    /// does not read is closed without it, never waited for. It is left out
+    /// as well where the client could not read it: behind an unsent or
+    /// partly sent reply, during a TLS handshake (no keys yet), and before
+    /// the first byte on a TLS listener (the client may be about to start
+    /// TLS). An idle MySQL or TDS session closes without words, as those
+    /// servers do.
+    fn expireConnection(self: *Client) void {
+        const login = self.loginPending();
+        const heard = if (self.transport) |transport| transport.phase != .ssl_request or transport.prefix_used != 0 else true;
+        if (login and heard and !self.closing) loginTimedOut(self.protocol, self.peer_address[0..self.peer_address_len], self.peer_port);
+        if (heard and self.canExplain() and (login or self.protocol == .postgres)) {
+            const written: usize = switch (self.session) {
+                .postgres => (if (login) pg.authenticationTimeoutError(self.output) else pg.idleSessionTimeoutError(self.output)) catch 0,
+                .mysql => |*session| session.loginTimeout(self.output) catch 0,
+                .mssql => |*session| session.loginTimeout(self.output) catch 0,
+            };
+            if (written != 0) {
+                if (self.transport) |transport| if (!transport.established()) {
+                    // Still plaintext: no SSLRequest was completed.
+                    _ = tcp.send(self.socket, self.output[0..written]) catch null;
+                    return self.close();
+                };
+                self.output_len = written;
+                self.closing = true;
+                // Over TLS the message and close_notify are separate sends.
+                for (0..4) |_| {
+                    self.flush() catch break;
+                    if (self.socket == tcp.invalid_socket) return;
+                }
+            }
+        }
+        self.close();
+    }
+
+    /// Whether an error message of its own would reach this client now.
+    fn canExplain(self: *const Client) bool {
+        if (self.closing or self.commit_wait != 0 or self.output_len != 0 or self.upgrade != null) return false;
+        const transport = self.transport orelse return true;
+        return transport.phase == .ssl_request or (transport.established() and !transport.needsWrite());
     }
 
     fn terminateRequested(self: *const Client) bool {
@@ -1394,6 +1466,8 @@ const Client = struct {
     }
 
     fn dispatch(self: *Client) !void {
+        // A deferred request is the one dispatched before, not a new one.
+        var fresh = !self.deferred;
         self.deferred = false;
         if (self.commit_wait != 0) return;
         if (self.blocked or self.output_sent != 0 or self.closing or (self.input_len == 0 and !self.connection.copyBlocked() and !self.queuedSimpleQuery())) return;
@@ -1417,12 +1491,17 @@ const Client = struct {
         // While this serve turn holds the exclusive lane, its next frames
         // stay on it: the shared gate cannot be taken under the lane.
         if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
-        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchRead(false)) {
+        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchRead(false, &fresh)) {
             monitor.count(&monitor.counters.detached_statements);
             return;
         }
         const flushes = lazy_flushes;
         if (lane_held) lane_held = false else {
+            // A cancel is for the request that runs or waits when it
+            // arrives: one left from before this request is dropped here,
+            // and one that arrives while this request waits for the lane is
+            // kept for its first execution poll.
+            if (parallel and fresh and !self.requestUnderway()) self.cancel_request.store(0, .release);
             const parsed = self.preparse();
             if (!lockWriter()) {
                 releasePreparseSlot();
@@ -1444,7 +1523,9 @@ const Client = struct {
         };
         if (parallel) {
             self.connection.store.interrupt_context = self;
-            pollWorkerInterrupts(self, self.connection.id);
+            // Work that is parked or streaming takes a cancel now. For a
+            // new statement nothing runs yet that could: its first poll does.
+            if (self.connection.blocked() or self.connection.resultStreamActive()) pollWorkerInterrupts(self, self.connection.id);
         }
         running_control = &self.connection.execution;
         self.startPeerChecks();
@@ -1528,6 +1609,14 @@ const Client = struct {
             try group_commit.wait(seen);
         }
         try self.finishReply(reply);
+    }
+
+    /// The next dispatch goes on with a request that began in an earlier
+    /// one: a statement resuming after a lock wait, a result still being
+    /// sent, or the rest of a simple Query of several statements.
+    fn requestUnderway(self: *const Client) bool {
+        return self.connection.blocked() or self.connection.resultStreamActive() or self.queuedSimpleQuery() or
+            (self.protocol == .postgres and self.session.postgres.continuingResponse());
     }
 
     /// The WAL sequence this reply must wait for under early lock release
@@ -1753,7 +1842,9 @@ const Client = struct {
         return true;
     }
 
-    fn dispatchRead(self:*Client, prepared_only: bool) !bool {
+    /// `fresh`: a cancel request left from before this request is still to
+    /// be dropped (cleared here once it is).
+    fn dispatchRead(self:*Client, prepared_only: bool, fresh: *bool) !bool {
         if ((!parallel and !inline_postgres) or self.protocol != .postgres or
             !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
@@ -1797,6 +1888,12 @@ const Client = struct {
             // BEGIN and COMMIT took the exclusive lane: each block switched
             // the gate writer -> reader -> writer, -9..14% at 16 clients.
             if (self.connection.transactionStatus() != 'I' and !self.connection.lazyReadable()) return false;
+            // Before the gate, not after it: a cancel that arrives while
+            // this read waits for a writer is for this read.
+            if (fresh.*) {
+                self.cancel_request.store(0,.release);
+                fresh.* = false;
+            }
             data_gate.lockRead(reader.slot);
         }
         defer data_gate.unlockRead(reader.slot);
@@ -1821,7 +1918,6 @@ const Client = struct {
         // or source reference survives the complete codec call or worker reuse.
         defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();reader.settleWork();
             if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = null;}
-        self.cancel_request.store(0,.release);
         self.connection.execution.reset(self.connection.store.max_query_work);
         self.connection.execution.context=self;self.connection.execution.poll=pollRead;
         running_control = &self.connection.execution;
@@ -2153,8 +2249,9 @@ const Client = struct {
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
         const owner = self.reader;
+        var fresh = true;
         if (owner) |reader| execution_activity.enter(reader.slot);
-        const dispatched = self.dispatchRead(true);
+        const dispatched = self.dispatchRead(true, &fresh);
         if (owner) |reader| execution_activity.leave(reader.slot);
         if (try dispatched) {
             reactor_stats.fast += 1;
@@ -3297,6 +3394,9 @@ fn pollWorkerInterrupts(context: ?*anyopaque, _: u64) void {
     const client: *Client = @ptrCast(@alignCast(context.?));
     const requested = client.cancel_request.swap(0, .acq_rel);
     if (requested != 0 and requested == client.cancel_key.load(.acquire)) client.connection.requestCancel();
+    // A shutdown ends PostgreSQL statements through cancel_request
+    // (drainReactors); the other protocols have no cancel key.
+    if (client.protocol != .postgres and lifecycle.requested()) client.connection.requestCancel();
     if (client.peerGone()) client.connection.requestCancel();
 }
 
@@ -3429,6 +3529,17 @@ const OverflowCancel = struct {
         self.socket = tcp.invalid_socket;
     }
 
+    /// The startup packet did not arrive in time: one attempt to say so,
+    /// never waiting for a peer that does not read.
+    fn expire(self: *OverflowCancel) void {
+        if (!self.closing and self.output_len == 0) {
+            if (self.active) loginTimedOut(.postgres, null, null);
+            const written = pg.authenticationTimeoutError(&self.output) catch 0;
+            if (written != 0) _ = tcp.send(self.socket, self.output[0..written]) catch null;
+        }
+        self.close();
+    }
+
     fn handOff(self: *OverflowCancel) Admission {
         for (clients,0..) |*client,slot| if (client.state.load(.acquire) == 0) {
             if (!clientMemoryAvailable()) return .memory_limit;
@@ -3452,7 +3563,7 @@ const OverflowCancel = struct {
         // no longer costs an acceptor tick per round trip.
         for (0..4) |_| {
             if (self.socket == tcp.invalid_socket) return;
-            if (now >= self.deadline) { self.close(); return; }
+            if (now >= self.deadline) { self.expire(); return; }
             if (self.output_sent < self.output_len) {
                 const sent = (tcp.send(self.socket, self.output[self.output_sent..self.output_len]) catch { self.close(); return; }) orelse return;
                 if (sent == 0) { self.close(); return; }
@@ -4285,7 +4396,9 @@ const Reactor = struct {
                         const client = &clients[slot];
                         if (!self.owns(client, every_slot)) continue;
                         if (client.state.load(.acquire) != 2) continue;
-                        if (client.cancel_request.load(.acquire) != 0)
+                        // A deferred statement still waits for its turn: the
+                        // cancel stays for its first execution poll.
+                        if (!client.deferred and client.cancel_request.load(.acquire) != 0)
                             pollWorkerInterrupts(client, client.connection.id);
                         if (!client.blocked) continue;
                         if (cluster_options.database_cluster) client.connection.store.now_ns = now;
@@ -4323,8 +4436,8 @@ const Reactor = struct {
                     if (!client.activeAfterService()) continue;
                     client.noteLocalActivity(now);
                     if (client.blocked) client.touched = now;
-                    if (!client.deferred and (idleNs(now, client.touched, self.available_since) >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now))) {
-                        client.close();
+                    if (!client.deferred and (idleNs(now, client.touched, self.available_since) >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now, self.available_since))) {
+                        client.expireConnection();
                         _ = client.activeAfterService();
                         continue;
                     }
@@ -4579,7 +4692,7 @@ fn runTlsAcceptor(listeners: []const tcp.Socket, protocols: []const Protocol, ma
             const due = deadline.* orelse continue;
             const client = &clients[slot];
             if (now >= due) {
-                client.close();
+                client.expireConnection();
                 deadline.* = null;
                 continue;
             }
@@ -6657,8 +6770,8 @@ fn runServer(requested: Options) !void {
             client.noteLocalActivity(now);
             // The idle timeout does not apply while a statement waits.
             if (client.blocked) client.touched = now;
-            if (idleNs(now, client.touched, available_since) >= @as(i64, options.idle_ms) * 1000000 or client.loginExpired(now)) {
-                client.close();
+            if (idleNs(now, client.touched, available_since) >= @as(i64, options.idle_ms) * 1000000 or client.loginExpired(now, available_since)) {
+                client.expireConnection();
                 continue;
             }
             if (client.serve()) buffered = true;
