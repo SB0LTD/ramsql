@@ -391,12 +391,22 @@ def main():
         with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
             raw.sendall(GSS_REQUEST)
             assert raw.recv(1) == b"N"
+            # Direct TLS is no longer allowed here. The client meant TLS, so
+            # not even the login deadline's error reaches it in plaintext.
             raw.sendall(bytes.fromhex("16030100"))
             try:
                 observed = raw.recv(1)
             except (ConnectionResetError, ConnectionAbortedError):
                 observed = b""
             assert observed == b"", observed
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            raw.sendall(GSS_REQUEST)
+            assert raw.recv(1) == b"N"
+            # Half an SSLRequest is still the plaintext protocol: at the
+            # deadline the client is told, then the connection closes.
+            raw.sendall(SSL_REQUEST[:4])
+            assert receive(raw) == (b"E", b"SFATAL\0VFATAL\0C57014\0Mcanceling authentication due to timeout\0\0")
+            assert raw.recv(1) == b""
         record("direct_tls_requires_alpn_postgresql_and_ssl_request_refuses_other_alpn")
         libpq_major = psycopg.pq.version() // 10000
         psql_major = int(re.search(r"\(PostgreSQL\)\s+(\d+)", evidence["psql"])[1])

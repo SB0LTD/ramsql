@@ -463,8 +463,9 @@ Non-loopback listeners admit remote clients, so:
   timeout`, MySQL clients error 1043 (`08S01`) `Bad handshake`, TDS clients
   error 17830. (PostgreSQL itself writes these words to its log only and
   closes without a message.) Nothing is sent during an unfinished TLS
-  handshake, before the first byte on a TLS listener, or to a client that
-  does not read: the server never waits to deliver the message.
+  handshake, on a TLS listener to a client that has sent nothing or starts
+  with TLS bytes it may not send yet, or to a client that does not read: the
+  server never waits to deliver the message.
 - On Windows every listener sets `SO_EXCLUSIVEADDRUSE`: no other process can
   bind the same port and address, not even with `SO_REUSEADDR` or a more
   specific address under a wildcard. A second server on a live port fails with
