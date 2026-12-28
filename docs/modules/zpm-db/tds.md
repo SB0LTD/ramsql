@@ -20,6 +20,7 @@
 
 | Area | Behaviour |
 | --- | --- |
+| SQL text | T-SQL only, in every request: batches, RPCs, prepared statements, cursors and descriptions go through ZPM's T-SQL runner (`docs/tsql.md` there). PostgreSQL's own syntax is refused, as SQL Server refuses it |
 | Requests | SQL batches, several RPCs in one request, transaction manager requests (begin, commit, rollback, savepoints, chained begin), bulk load, Attention, RESETCONNECTION and RESETCONNECTIONSKIPTRAN |
 | Procedures | `sp_executesql`, `sp_prepare`, `sp_execute`, `sp_prepexec`, `sp_unprepare`; `sp_cursoropen`, `prepare`, `execute`, `prepexec`, `unprepare`, `fetch`, `close`; `sp_describe_first_result_set`, `sp_describe_undeclared_parameters`; `sp_reset_connection` |
 | Parameters | up to 2,100, by name or position, with defaults and OUTPUT (`SET @p = ...`, `SELECT @p = ...`). Integers, BIT, FLOAT, REAL, DECIMAL, MONEY, all character and binary types with `(max)`, UNIQUEIDENTIFIER, all date and time types, XML as text |
@@ -33,8 +34,7 @@ Differences from SQL Server:
 
 - DATETIME2(7), TIME(7) and DATETIMEOFFSET(7) values are rounded to
   microseconds. DATETIMEOFFSET keeps the instant and is returned in UTC.
-- An error inside a transaction dooms it (`XACT_ABORT ON`), whatever the client
-  sets. The next COMMIT rolls back and says so (3930).
+- T-SQL itself has limits of its own: ZPM `docs/tsql.md` lists them.
 - `SET TRANSACTION ISOLATION LEVEL` applies from the next transaction on.
 - Server cursors are static or forward only, and read only. Positioned
   updates (`sp_cursor`) and `sp_cursoroption` are refused.
