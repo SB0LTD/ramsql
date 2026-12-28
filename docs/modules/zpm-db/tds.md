@@ -26,7 +26,7 @@
 | Results | the SQL Server type of each column, nullability as the binder proved it, NBCROW for sparse rows, CurCmd and counts in DONE, `SET NOCOUNT`, INFO for notices, SQL Server's error numbers, severities and lines. Large results are sent in parts, not collected first |
 | Session | `SET` options: honoured (NOCOUNT, FMTONLY, NO_BROWSETABLE, IMPLICIT_TRANSACTIONS, LOCK_TIMEOUT, TEXTSIZE, isolation level, DATEFORMAT, CURSOR_CLOSE_ON_COMMIT), accepted where RAMSQL behaves so already, refused (40510) where it does not |
 | Prepared statements | the text is kept, never a plan or a result; a full arena refuses the new statement (701) and drops none |
-| Bulk load | `INSERT BULK` runs as COPY; rows are inserted as packets arrive and all are undone when one fails. SqlBulkCopy's start-up batch (`@@TRANCOUNT`, the columns, `sp_tablecollations_100`) is answered in every form its versions send |
+| Bulk load | `INSERT BULK` runs as COPY; rows are inserted as packets arrive and all are undone when one fails. SqlBulkCopy's start-up batch (`@@TRANCOUNT`, the columns, `sp_tablecollations_100`) is answered in the forms its versions send |
 | Browse mode | `FOR BROWSE`, `SET NO_BROWSETABLE ON` (SqlClient's KeyInfo) and server cursors send TABNAME, COLINFO and ORDER and the key flag; they and `SET FMTONLY ON`, `sp_prepare` and `sp_describe_first_result_set` tell identity, computed and updateable columns |
 
 Differences from SQL Server:
