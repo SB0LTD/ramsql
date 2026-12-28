@@ -23,8 +23,13 @@ RAMSQL is a pure Sig, allocator-free in-memory database server and library.
 - Preserve flush-before-publication, one writer at a time (store_mutex) and
   fail-closed recovery. A statement writer runs beside detached readers; any
   zpm storage change readers could observe half done (publication, undo,
-  reclamation, index deletes, bank moves, DDL, sequences) must call
-  `reader_exclusion.require()` first, which drains them (`drainReaders`).
+  reclamation, index deletes, bank moves, DDL, sequences) must first have
+  them out: `reader_exclusion.enter(scope)` for changes confined to the rows
+  of known tables (only readers of those tables wait or are waited for), else
+  `reader_exclusion.require()` (every reader). A read states its tables once
+  it is long (`Client.stateReads`), never before; a new kind of plan source
+  must be handled in zpm's `ReadContext.readScope`. See zpm
+  `docs/SQL_PUBLISH_BESIDE_READERS.md`.
   Never let a write change cost readers. Offline backups validate existing source data and never overwrite
   destinations. Connections share MVCC storage; do not reintroduce per-client
   database snapshots. Scratch/result ranges must be initialized before reading;

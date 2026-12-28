@@ -127,18 +127,26 @@ still partial: qualify your own schema, drivers and workload before relying on i
   counters (one JSON line on stderr when it becomes idle);
   `tools/test_pk_path.py` uses them to keep a prepared primary-key request at
   exactly one receive and one send.
-- **Long reads.** A commit's publication, DDL and similar steps need every
-  running read out of the store. The writer keeps new reads waiting for up to
-  100 ms. If a read is still running then, the writer lets new reads in and
+- **Long reads.** A commit needs the running reads of the tables it changed
+  out of the store. A read that has run for 10 ms states which tables it
+  reads, and a commit to other tables does not wait for it. A read of a view
+  or the catalog, a sequence, or inside a transaction block states nothing,
+  and every commit waits for it. DDL, checkpoints and similar steps need every
+  running read out. A writer that has to wait keeps new reads waiting for up
+  to 100 ms. If the read is still running then, the writer lets new reads in and
   tries again when that read has ended. Where long reads always overlap, it
-  does so twice and then takes its turn, so they cannot keep it out. The write itself still
-  waits for the long read, and so do the statements that need the writer lane
-  while a schema change (or, in memory-only mode, a commit) waits in the
-  middle of its statement. A reactor held by a long statement or such a wait
+  does so twice and then takes its turn, so they cannot keep it out. Commits
+  to other tables are published past one that waits. An update of a table
+  under a long read still waits for that read, and so do the statements that
+  need the writer lane while a schema change (or a commit that is not grouped:
+  memory-only mode, NOTIFY, SERIALIZABLE) waits in the middle of its
+  statement. A reactor held by a long statement or such a wait
   gives its other connections to free reactors and gets them back afterwards.
   - **Assertion.** `--reactor-stats` counts `long_read_waits` and `lent`;
     `tools/test_reader_stall.py` measures short reads beside a long read and
-    waiting writes.
+    waiting writes, and checks which writes wait at all;
+    `tools/benchmark_update_rate.py` measures updates per second beside
+    analytic readers.
 - **Reader ownership (pending qualification).** Each parallel reactor uses
   its own 128-byte-separated ZPM reader indicator. Lookups no longer increment
   a shared reader count or a shared execution counter. Writer intent blocks

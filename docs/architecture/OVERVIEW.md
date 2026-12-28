@@ -85,9 +85,10 @@ Eligible autocommit `SELECT`/`WITH` statements on idle connections can run on
 worker-owned parser and execution storage concurrently with other reads. A
 reader/writer gate keeps publication and reclamation exclusive while readers
 run. Writes, transactions, COPY and suspended portals run one at a time under
-the writer mutex; a statement writer drains the readers only when it
+the writer mutex; a statement writer waits for readers only when it
 publishes, undoes, reclaims or reorganizes storage (zpm
-`sql.reader_exclusion`), so readers keep running while it creates versions.
+`sql.reader_exclusion`), so readers keep running while it creates versions,
+and for row changes only for the readers of the tables it changed.
 
 ## 3. Durability path
 

@@ -1,8 +1,9 @@
-"""A write that waits for a long read does not hold back other reads.
+"""A write does not wait for a long read of other tables, and one that has to wait holds back no other read.
 
-Publishing a commit and changing the schema need every reader out of the store. The writer used to close the gate and
-then wait, so each new read queued behind it for as long as the longest running read lasted. Now it opens the gate
-again while a long read goes on, and its reactor and the reactors of other waiting writers keep serving their clients.
+A commit needs only the readers of the tables it changes out of the store: a long read says which tables it reads, so
+a write to another table finishes while it runs. A commit to a table it reads and a schema change (which needs every
+reader out) wait for it. While they do, the writer opens the gate again for new reads, and its reactor and the reactors
+of other waiting writers keep serving their clients.
 """
 import argparse
 import json
@@ -46,8 +47,10 @@ class Running:
         self.process.stdout.close()
 
 
-def scenario(server,writes,seconds):
-    """The longest wait of a short read while `writes` (one per client) wait behind a long read."""
+def scenario(server,writes,seconds,waits_for_read=None):
+    """The longest wait of a short read while `writes` (one per client) meet a long read of table big.
+
+    `waits_for_read`: whether every one of them has to wait until that read ends, or none may (None: either)."""
     clients=[PG(server.raw()) for _ in range(9)]  # the last one only keeps the cancel request off reactor 0
     try:
         startup=[client.startup() for client in clients]
@@ -78,6 +81,8 @@ def scenario(server,writes,seconds):
         for thread in threads: thread.start()
         time.sleep(seconds)
         waited=[not select_ready(client.sock) for client in writers]
+        if select_ready(long.sock): raise AssertionError(('the long read ended by itself',long.ready()))
+        if waits_for_read is not None: assert waited==[waits_for_read]*len(writes),(writes,'waited for the long read:',waited)
         with server.raw() as cancel: cancel.sendall(struct.pack('!IIII',16,80877102,*key))
         canceled=time.monotonic()
         ended=errors(long.ready())
@@ -199,12 +204,17 @@ def main():
                 pg.ok('CREATE TABLE work(id INT PRIMARY KEY,value INT)')
                 pg.ok('CREATE TABLE big(id INT PRIMARY KEY,value INT)')
                 pg.ok('CREATE TABLE log(id INT PRIMARY KEY)')
-                for table,count in (('work',256),('big',384)):
+                pg.ok('CREATE TABLE side(id INT PRIMARY KEY,value INT)')
+                pg.ok('CREATE INDEX side_value ON side(value)')
+                for table,count in (('work',256),('big',384),('side',64)):
                     for start in range(0,count,64): pg.ok(f'INSERT INTO {table} VALUES '+','.join(f'({i},{i})' for i in range(start,start+64)))
                 pg.close();time.sleep(0.05)
                 results[mode]=dict(
-                    insert=scenario(server,['INSERT INTO log VALUES(1)'],args.seconds),
-                    ddl=scenario(server,['CREATE TABLE extra(id INT PRIMARY KEY)'],args.seconds),
+                    insert=scenario(server,['INSERT INTO log VALUES(1)'],args.seconds,False),
+                    update=scenario(server,['UPDATE side SET value=value+1 WHERE id=1'],args.seconds,False),
+                    three_unread=scenario(server,['INSERT INTO log VALUES(10)','UPDATE side SET value=value+1 WHERE id<32','DELETE FROM side WHERE id=63'],args.seconds,False),
+                    same_table=scenario(server,['UPDATE big SET value=value WHERE id=1'],args.seconds,True),
+                    ddl=scenario(server,['CREATE TABLE extra(id INT PRIMARY KEY)'],args.seconds,True),
                     three_writers=scenario(server,['INSERT INTO log VALUES(2)','DROP TABLE extra','UPDATE log SET id=3 WHERE id=1'],args.seconds),
                     overlapping=progress_under_overlapping_reads(server),
                     moved_sessions=sessions_survive_moves(server,args.seconds*3))
