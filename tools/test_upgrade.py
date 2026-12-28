@@ -1,13 +1,14 @@
-"""Upgrade: files written by the published 0.4.9 binary open in this build.
+"""Upgrade: files written by the published 0.4.9 and 0.5.1 binaries open in this
+build.
 
   python tools/test_upgrade.py [--binary PATH] [--download]
 
-The committed fixture (tests/fixtures/upgrade-0.4.9, from
-tools/make_upgrade_fixture.py with the published 0.4.9 Windows x86-64 binary)
-holds an ordinary WAL, its offline backup and a checkpoint stem (three 0.4.9
-images with a WAL suffix). Copies of each must answer the fixture's probes
-exactly as 0.4.9 did, accept writes, publish a generation in this build's image
-format, retire 0.4.9's superseded generations and reopen; an online backup of
+Each committed fixture (tests/fixtures/upgrade-VERSION, from
+tools/make_upgrade_fixture.py with that version's published x86-64 binary) holds an
+ordinary WAL, its offline backup and a checkpoint stem (images with a WAL
+suffix). Copies of each must answer the fixture's probes
+exactly as that version did, accept writes, publish a generation in this build's image
+format, retire the old superseded generations and reopen; an online backup of
 the upgraded stem restores the same answers.
 
 --download also fetches the published 0.4.9 archive for this platform from
@@ -34,7 +35,8 @@ from test_persistence import DurableServer  # noqa: E402
 from test_server import rows  # noqa: E402
 from test_checkpoint_runtime import selector  # noqa: E402
 
-FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "upgrade-0.4.9"
+FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
+VERSIONS = ("0.4.9", "0.5.1")
 RELEASE = "ci-v0.4.9-run.48004964555.1"
 BASE_URL = f"https://github.com/SB0LTD/ramsql/releases/download/{RELEASE}/"
 
@@ -144,8 +146,9 @@ def main():
     options = args.parse_args()
     binary = options.binary.resolve()
     output = Path(tempfile.mkdtemp(prefix="ramsql-upgrade-"))
-    report = {"suite": "upgrade", "from": "0.4.9", "evidence_directory": str(output)}
-    report["committed_fixture"] = check_fixture(binary, FIXTURE, output / "committed")
+    report = {"suite": "upgrade", "from": VERSIONS, "evidence_directory": str(output)}
+    report["committed_fixtures"] = {version: check_fixture(binary, FIXTURES / f"upgrade-{version}", output / f"committed-{version}")
+                                    for version in VERSIONS}
     if options.download:
         old = download(output)
         fresh = output / "fresh-fixture"

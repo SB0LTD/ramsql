@@ -900,12 +900,12 @@ processes around publication boundaries and checks acknowledged writes after
 restart; the routine fixture also verifies live rotation, replacement WAL,
 owned routines, delegated privileges and restored procedure/trigger/rule effects.
 
-`tools/test_upgrade.py` opens files written by the published 0.4.9 binary
-(`tests/fixtures/upgrade-0.4.9`: an ordinary WAL, its offline backup and a
-checkpoint stem with three 0.4.9 images and a WAL suffix) and requires the same
+`tools/test_upgrade.py` opens files written by the published 0.4.9 and
+0.5.1 binaries (`tests/fixtures/upgrade-0.4.9` and `upgrade-0.5.1`: an ordinary
+WAL, its offline backup and a checkpoint stem with images and a WAL suffix) and requires the same
 answers, then writes, publishes a generation in the current image format,
-retires the 0.4.9 generations and reopens; `--download` regenerates the
-fixture with the published 0.4.9 archive for the host platform first.
+retires the old generations and reopens; `--download` regenerates the
+0.4.9 fixture with the published 0.4.9 archive for the host platform first.
 
 Current commits use typed kind-3 records inside version-1 framing. Frozen legacy
 kind-1/2 SQL logs have restricted recovery support; old binaries cannot read
