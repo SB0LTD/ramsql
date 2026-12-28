@@ -580,8 +580,10 @@ value heap and scratch 0.08 GB, write sets 0.03 GB. The whole is about
 9.3 GB charged. Less is resident: the unwritten parts of the projection
 (1.7 GB), the cursor pool and most of the workspace stay untouched.
 
-Each secondary index adds about 35 bytes per version (1.1 GB at 32M), and
-creating one holds a second copy of the table's bank (2.6 GB) while it runs.
+Each secondary index adds about 35 bytes per version (1.1 GB at 32M).
+`CREATE INDEX` builds a second copy of the table and drops the first, so
+while it runs a table of 32,000,000 rows needs another 6.9 GB. On a machine
+without that room, create the indexes before loading the rows.
 
 Two parts are gone since 0.5.1, which is why 32,000,000 rows did not start on
 a machine with 15.6 GB: room for eight indexes on every planned table (282
