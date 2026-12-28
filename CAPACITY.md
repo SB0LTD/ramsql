@@ -119,8 +119,9 @@ up to a power of two). Write sets, overlay and cursor rows are carved from the
 storage region that `backing_bytes` reports. The overlay covers
 `max(--tx-writes, min(largest table rows, --transaction-bytes / 8))` rows,
 because a record never exceeds the change buffer and spends at least 8 bytes
-per row. A `--memory` server replays nothing and plans the smallest overlay: at
-32,000,000 rows the full one was 1.6 GB. A transaction that writes
+per row. A `--memory` server replays nothing: it plans the smallest overlay (about
+3 KB; at 32,000,000 rows the full one was 1.6 GB) and no pool for replayed
+column definitions (20 MB). A transaction that writes
 large-object pages stays within `-Dtx-writes` entries.
 
 The change buffer must hold a transaction's whole encoded change record:
