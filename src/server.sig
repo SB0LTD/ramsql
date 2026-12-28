@@ -5004,7 +5004,8 @@ fn storagePlan(options: Options) !StoragePlan {
     // Replay validates the largest record: a transaction's write set, or a
     // table rewrite (ALTER) listing every row. A record fits the change
     // buffer and spends at least 8 bytes (its rowid) per row.
-    const replay_entries = @max(write_entries, @min(max_rows, transaction_bytes / 8));
+    // --memory replays nothing, so its overlay is the smallest one.
+    const replay_entries = if (options.memory) 1 else @max(write_entries, @min(max_rows, transaction_bytes / 8));
     // Both bindings align inside their own slack: no padding that would
     // depend on the table layout.
     const replay_start = write_set_end;
