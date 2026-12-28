@@ -1,6 +1,6 @@
 .{
     .name = .@"ramsql",
-    .version = "0.5.1",
+    .version = "0.5.2",
     .fingerprint = 0x0,
     .dependencies = .{
         .zpm = .{

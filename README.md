@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1"><img alt="Release 0.5.1" src="https://img.shields.io/badge/release-0.5.1-7b5cff?style=flat-square"></a>
+  <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2"><img alt="Release 0.5.2" src="https://img.shields.io/badge/release-0.5.2-7b5cff?style=flat-square"></a>
   <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof BI: at least 2.4x the fastest rival" src="https://img.shields.io/badge/cache--proof%20BI-2.4%C3%97%2B%20fastest%20rival-3dffa8?style=flat-square"></a>
   <img alt="Heap allocators: 0" src="https://img.shields.io/badge/heap%20allocators-0-38e8ff?style=flat-square">
   <img alt="Written in Sig" src="https://img.shields.io/badge/written%20in-Sig-ff4ecd?style=flat-square">
@@ -112,8 +112,8 @@ See [CAPACITY.md](CAPACITY.md) for every limit and option.
 ## Quick start
 
 Download your platform's archive from the
-[0.5.1 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1)
-(`ramsql-0.5.1-x86_64-linux.tar.gz`, `-aarch64-linux.tar.gz`, `-x86_64-macos.tar.gz`,
+[0.5.2 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2)
+(`ramsql-0.5.2-x86_64-linux.tar.gz`, `-aarch64-linux.tar.gz`, `-x86_64-macos.tar.gz`,
 `-aarch64-macos.tar.gz`, `-x86_64-windows.zip` or `-aarch64-windows.zip`),
 check it against `SHA256SUMS.txt` and extract it. The server needs no runtime: no
 Python, .NET or libc on Windows and Linux. On Windows use `.\ramsql.exe`.
@@ -143,7 +143,7 @@ roles, clusters, checkpoints and backups.
 
 ## What works today
 
-RamSQL 0.5.1 is a full release, built with Sig 0.6.15. Its
+RamSQL 0.5.2 is a full release, built with Sig 0.7.1. Its
 [release gates](compatibility/release-gates.json) all passed: PostgreSQL
 compatibility, durability, authentication, transport security, capacity and
 concurrency, backup and restore, matched performance, operations and storage
@@ -154,8 +154,8 @@ PostgreSQL is the reference protocol and semantics.
 | Interface | Tested with | Scope |
 | --- | --- | --- |
 | PostgreSQL v3 (default) | psycopg 3, libpq, JDBC | SCRAM, TLS 1.3, simple/extended queries, prepared statements, portals, COPY subset, cancellation |
-| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust or caching_sha2_password over TLS 1.3, text queries, experimental |
-| SQL Server TDS 7.2–7.4 | python-tds | Local trust or encrypted SQL logins (TDS 7 or TDS 8 strict), SQL batches, bounded RPC, experimental |
+| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust or caching_sha2_password over TLS 1.3, MySQL SQL, text and binary prepared statements, cursors, experimental ([limits](docs/MYSQL_DIALECT.md)) |
+| SQL Server TDS 7.2–7.4 | pymssql, python-tds, pyodbc, JDBC, tedious, go-mssqldb, Microsoft.Data.SqlClient | Local trust or encrypted SQL logins (TDS 7 or TDS 8 strict), T-SQL batches and procedures, prepared calls, server cursors, bulk inserts, experimental |
 | SB0X app on Galaxy | psycopg | The full server (TCP, SCRAM, optional TLS, durable WAL, `CHECKPOINT`, backup) in a smaller memory profile; see [native SB0](docs/GUIDE.md#native-sb0) |
 | Embedded Sig | `Database(Config)` | Caller-owned storage and results |
 

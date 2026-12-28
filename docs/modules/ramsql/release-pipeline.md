@@ -104,6 +104,10 @@ publishing to a package registry, deployment, and installers.
 
 ## 5. Current status and evidence
 
+> **0.5.2 update.** 0.5.2 is built with Sig 0.7.1; its archives are named
+> `ramsql-0.5.2-<target>`. The SB0 images use a pinned Sig source revision
+> (`NATIVE_SIG_REVISION` in `tools/release_matrix.py`).
+>
 > **0.5.1 update.** v0.5.1 is built with Sig 0.6.15 and all nine gates passed;
 > its archives are named `ramsql-0.5.1-<target>`. `workflow_dispatch` of `ci.yml`
 > runs the full matrix (a pull request runs a sample): run it on the release

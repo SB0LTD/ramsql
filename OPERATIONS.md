@@ -1,6 +1,6 @@
 # Operations
 
-RamSQL 0.5.1 runs with a synchronous WAL; its durability, backup/restore,
+RamSQL 0.5.2 runs with a synchronous WAL; its durability, backup/restore,
 operations and storage power-failure
 [release gates](compatibility/release-gates.json) passed. Listeners bind 127.0.0.1
 unless `--listen-addresses` says otherwise (see
@@ -275,7 +275,7 @@ A serving process writes one structured event per line on stderr
 (`--log-format text`, the default, or `json` for one JSON object per line):
 
 ```
-2026-12-10T08:15:02.113Z INFO startup version=0.5.1 listeners=postgres:127.0.0.1:5432 storage=wal workers=4 max_connections=64 tls=false memory_budget_bytes=... memory_granted_bytes=... log_level=info stats_interval_s=60
+2026-12-10T08:15:02.113Z INFO startup version=0.5.2 listeners=postgres:127.0.0.1:5432 storage=wal workers=4 max_connections=64 tls=false memory_budget_bytes=... memory_granted_bytes=... log_level=info stats_interval_s=60
 2026-12-10T08:15:02.113Z INFO ready listeners=postgres:127.0.0.1:5432
 2026-12-10T08:15:07.410Z WARNING auth_failure role=app database=orders client_addr=127.0.0.1 client_port=50122 method=scram-sha-256 protocol=postgres
 {"ts":"2026-12-10T08:16:02.114Z","level":"info","event":"stats","uptime_s":60,"connections":12,...}
@@ -909,7 +909,8 @@ fixture with the published 0.4.9 archive for the host platform first.
 
 Current commits use typed kind-3 records inside version-1 framing. Frozen legacy
 kind-1/2 SQL logs have restricted recovery support; old binaries cannot read
-kind 3. 0.5.1 does not introduce another WAL format, but a comprehensive
+kind 3. 0.5.2 does not introduce another WAL format, except that earlier
+versions cannot open a log holding compressed column values. A comprehensive
 cross-version migration/downgrade matrix is still absent. Preserve the old
 binary/WAL and test an unchanged copied WAL with this version before upgrading.
 Never downgrade the only copy of data or assume a successful open proves every

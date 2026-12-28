@@ -7,7 +7,7 @@ later binary.
 Latest measured results: [ramsql.com/benchmarks](https://ramsql.com/benchmarks).
 Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 
-## Unreleased
+## 0.5.2 (unreleased)
 
 Built with Sig 0.7.1.
 

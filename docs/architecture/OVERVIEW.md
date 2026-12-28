@@ -9,7 +9,8 @@ Baseline: RAMSQL `origin/main` 6d677ee (PR #35), pinning ZPM `2f060c2`, built
 with Sig 0.6.6 (`sig-0.6.6-zig0.17.0.a31d24c`). The 0.5.0 release is built
 with Sig 0.6.12 (`sig-0.6.12-zig0.17.0.0d06e29`), and its SB0X image is the
 full server rather than the memory-channel app described below. The 0.5.1
-release is built with Sig 0.6.15 (`sig-0.6.15-zig0.18.0.31a9c70`).
+release is built with Sig 0.6.15 (`sig-0.6.15-zig0.18.0.31a9c70`), 0.5.2 with Sig 0.7.1
+(`sig-0.7.1-zig0.18.0.496e03f`).
 
 ## 1. Layers
 

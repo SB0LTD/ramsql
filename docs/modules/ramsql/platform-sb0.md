@@ -17,8 +17,8 @@
 > `tools/test_build_sb0.py` compares `build_sb0.py`'s module list with what
 > `src/main.sig` imports, so a module added to `build.sig` alone fails in seconds.
 >
-> **0.5.1:** the image is about 42 MB and needs a Galaxy that loads apps of up to
-> 64 MiB. Built with Sig 0.6.15.
+> **0.5.2:** the image is about 43 MB and needs a Galaxy that loads apps of up to
+> 64 MiB. Built with Sig 0.7.1 and the native compiler source the build pins.
 >
 > **Native server (shipped in 0.5.0).** SB0X is the full server:
 > `tools/build_sb0.py --format sb0x` (default `--app server`) compiles

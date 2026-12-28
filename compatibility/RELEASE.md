@@ -1,11 +1,11 @@
-# RAMSQL 0.5.1
+# RAMSQL 0.5.2
 
-RamSQL 0.5.1 (PostgreSQL 18.7 protocol) is a full release. PostgreSQL is the
+RamSQL 0.5.2 (PostgreSQL 18.7 protocol) is a full release. PostgreSQL is the
 default protocol. The allocator-free Sig runtime includes shared SQL, MVCC, WAL
 and SCRAM, and every memory budget is planned at startup. MySQL and SQL
-Server/TDS remain experimental. Built with Sig 0.6.15.
+Server/TDS remain experimental. Built with Sig 0.7.1.
 
-Full list of changes: [CHANGELOG.md](../CHANGELOG.md#051-2026-12-27).
+Full list of changes: [CHANGELOG.md](../CHANGELOG.md).
 
 ## Release gates
 
@@ -25,17 +25,21 @@ restore, matched performance, operations, and storage power failure.
 
 ## Highlights
 
-- **PostgreSQL SQL:** SQL/JSON, `MERGE`, updatable views, rules, row-level
-  security, ranges over any type, composite types that change while in use, and
-  system catalogs that answer from what the server holds.
-- **Locks:** adding a foreign key, renaming an index or changing `fillfactor`
-  lets readers of the table go on.
-- **Databases:** cluster mode has `CREATE`, `ALTER` and `DROP DATABASE` with
-  owners and shared roles.
-- **Fixed from 0.5.0:** a database could fail to open again after
-  `DROP SCHEMA ... CASCADE` of a schema holding a table with a trigger and the
-  trigger's function. Logs 0.5.0 wrote in that state open in 0.5.1.
-- **SB0:** the SB0X server image is about 42 MB and needs a Galaxy that loads
+- **Reads beside writes:** a write waiting for a long read no longer holds back
+  other reads, and a write no longer waits for long reads of other tables.
+- **Joined writes:** `UPDATE ... FROM` and `DELETE ... USING` look rows up by hash.
+- **MySQL and SQL Server (experimental):** each connection reads its own dialect,
+  MySQL's SQL or T-SQL, with prepared statements, cursors and the drivers listed
+  in the README. Limits: [MySQL](../docs/MYSQL_DIALECT.md),
+  [T-SQL](https://github.com/SB0LTD/zpm/blob/main/docs/tsql.md).
+- **Storage:** `COMPRESSION lz4` or `pglz` on the columns that ask for it, and
+  less memory for large tables ([capacity](../CAPACITY.md)).
+- **Fixed from 0.5.1:** `RETURNING` of a joined `UPDATE` or `DELETE` inside
+  `WITH` gave NULL for the joined tables' columns; a database of plain tables
+  with a storage setting such as `fillfactor` did not open again after
+  `CHECKPOINT` (its data is intact and opens in 0.5.2); FreeTDS clients were
+  disconnected by statements over about 2,000 characters.
+- **SB0:** the SB0X server image is about 43 MB and needs a Galaxy that loads
   apps of up to 64 MiB. CI cannot boot Galaxy, so the release checks that its
   image matches one that passed `tools/test_sb0_server.py` on Galaxy locally.
 
@@ -70,8 +74,9 @@ as with other database connection/storage failures, so clients must reconcile it
 
 New records contain versioned typed changes, not SQL or native struct images.
 Legacy SQL records use only the frozen alpha grammar. Older alpha binaries cannot
-read kind 3. Files written by 0.4.9 and 0.5.0 open in 0.5.1 (`tools/test_upgrade.py`);
-downgrades are not supported.
+read kind 3. Files written by 0.4.9, 0.5.0 and 0.5.1 open in 0.5.2 (`tools/test_upgrade.py`);
+downgrades are not supported, and earlier versions cannot open a log that holds
+compressed column values.
 Restore needs compatible format/schema semantics and enough
 capacity for historical peak states and transactions. Standalone WAL mode and
 live checkpoint generations have distinct recovery procedures. See
