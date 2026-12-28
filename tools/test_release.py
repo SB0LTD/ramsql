@@ -339,6 +339,48 @@ class ReleaseContracts(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "is not an image"):
                 sb0_server.check_evidence(image, binary, evidence, report)
 
+    def test_untested_sb0_image_packages_only_when_allowed_and_never_assembles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            image = synthetic_sb0x()
+            binary = base / "ramsql.sb0x"
+            binary.write_bytes(image)
+            evidence = base / "evidence.json"
+            evidence.write_text(json.dumps({"reports": []}))
+            report = base / "runtime-test.json"
+            self.assertEqual(sb0_server.check_evidence(image, binary, evidence, report, allow_untested=True), 0)
+            untested = json.loads(report.read_text())
+            self.assertEqual((untested["status"], untested["passed"]), ("not_tested", False))
+            slug, revision, output = "aarch64-sb0-sb0x", "a" * 40, base / "dist"
+            args = argparse.Namespace(target=slug, binary=binary, output=output, revision=revision,
+                source_date_epoch=1234567890, optimize="ReleaseSmall", verification=report)
+            with self.assertRaisesRegex(ValueError, "must pass"):
+                package.package(args)
+            args.allow_untested_runtime = True
+            record = package.package(args)
+            self.assertEqual(record["provenance"]["verification"]["runtime"], "not_tested")
+            package.verify_package(output, slug, revision, allow_untested_runtime=True)
+            with self.assertRaisesRegex(ValueError, "lacks runtime evidence"):
+                package.verify_package(output, slug, revision)
+            with self.assertRaisesRegex(ValueError, "evidence missing"):
+                package.assemble(argparse.Namespace(output=output, revision=revision))
+            # A failed run is not an untested one.
+            report.write_text(json.dumps(dict(untested, status="failed")))
+            args.output = base / "other"
+            with self.assertRaisesRegex(ValueError, "must pass"):
+                package.package(args)
+
+    def test_every_hosted_target_belongs_to_one_package_family(self):
+        hosted = [entry["slug"] for entry in matrix.TARGETS if entry["kind"] == "hosted"]
+        built = [slug for family in matrix.PACKAGE_FAMILIES for slug in family["targets"]]
+        self.assertCountEqual(built, hosted)
+        for entry in matrix.metadata()["hosted_matrix"]["include"]:
+            family = next(item for item in matrix.PACKAGE_FAMILIES if entry["slug"] in item["targets"])
+            self.assertEqual(entry["artifact"], "release-" + family["family"])
+            self.assertEqual(entry["build_runner"], family["build_runner"])
+            if family["install_here"]:
+                self.assertEqual((family["targets"], family["build_runner"]), ([entry["slug"]], entry["runner"]))
+
     def test_sb0x_server_image_fits_galaxy(self):
         self.assertEqual(sb0_server.image_layout(synthetic_sb0x())["image_memory_bytes"], 0x2000)
         with self.assertRaisesRegex(ValueError, "user image window"):
@@ -349,7 +391,7 @@ class ReleaseContracts(unittest.TestCase):
             sb0_server.image_layout(b"SB0K" + bytes(60))
 
     def test_release_packages_the_full_server_as_sb0x(self):
-        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/sb0.yml").read_text(encoding="utf-8")
         self.assertIn("python tools/build_sb0.py --format sb0x --optimize ReleaseSmall --output \"$binary\"", workflow)
         self.assertIn("--evidence compatibility/evidence/sb0x-server-runtime.json", workflow)
         self.assertIn("python tools/build_sb0.py --format sb0k --app channel", workflow)

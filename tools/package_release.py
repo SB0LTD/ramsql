@@ -25,7 +25,7 @@ from qualify_postgres import validate_bundle as validate_qualification_bundle
 
 HOSTED_RUNTIME_TESTS = ["tools/test_cli.py", "tools/test_server.py", "tools/test_clients.py",
                         "tools/test_auth.py", "tools/test_auth_mysql_tds.py", "tools/test_postgres_tls.py", "tools/test_persistence.py", "tools/test_checkpoint_runtime.py", "tools/test_capacity.py", "tools/test_beta.py", "tools/test_reviewer_runtime.py", "tools/test_workers.py", "tools/test_mixed_concurrency.py", "tools/test_wide_schema.py", "tools/test_machine_capacity.py", "tools/test_streamed_joins.py", "tools/test_database_cluster.py",
-                        "tools/test_lazy_blocks.py", "tools/test_statement_reuse.py", "tools/test_pk_path.py", "tools/test_response_path.py", "tools/test_abandoned.py", "tools/test_result_streaming.py"]
+                        "tools/test_lazy_blocks.py", "tools/test_statement_reuse.py", "tools/test_pk_path.py", "tools/test_response_path.py", "tools/test_abandoned.py", "tools/test_result_streaming.py", "tools/test_package_install.py"]
 
 
 def sha256(data: bytes) -> str:
@@ -257,11 +257,18 @@ def package(args: argparse.Namespace) -> dict:
         files["provenance.json"] = (json_bytes(provenance), 0o644)
     if args.verification:
         report = json.loads(args.verification.read_text(encoding="utf-8"))
-        if report.get("image_sha256") != sha256(binary) or report.get("passed") is not True:
+        untested = (getattr(args, "allow_untested_runtime", False) and report.get("status") == "not_tested"
+                    and report.get("passed") is False)
+        if report.get("image_sha256") != sha256(binary) or (report.get("passed") is not True and not untested):
             raise ValueError("runtime evidence must pass and identify this exact image SHA-256")
-        provenance["verification"]["runtime"] = "passed"
-        provenance["verification"]["evidence"] = "runtime-test.json"
-        files["runtime-test.json"] = (json_bytes(report), 0o644)
+        if untested:
+            # A package a pull request builds to prove packaging works. It says
+            # that nothing ran, and `assemble` refuses it.
+            provenance["verification"]["runtime"] = "not_tested"
+        else:
+            provenance["verification"]["runtime"] = "passed"
+            provenance["verification"]["evidence"] = "runtime-test.json"
+            files["runtime-test.json"] = (json_bytes(report), 0o644)
         files["provenance.json"] = (json_bytes(provenance), 0o644)
     contents = [{"path": name, "sha256": sha256(data), "bytes": len(data), "mode": oct(mode)}
                 for name, (data, mode) in sorted(files.items())]
@@ -319,7 +326,7 @@ def archive_contents(path: Path, prefix: str) -> dict[str, tuple[bytes, int]]:
     return files
 
 
-def verify_package(directory: Path, slug: str, revision: str) -> dict:
+def verify_package(directory: Path, slug: str, revision: str, allow_untested_runtime: bool = False) -> dict:
     entry = target(slug)
     record = json.loads((directory / f"artifact-{slug}.json").read_text(encoding="utf-8"))
     version = source_version()
@@ -368,14 +375,19 @@ def verify_package(directory: Path, slug: str, revision: str) -> dict:
     if entry["kind"] == "native-sb0":
         if (directory / entry["binary"]).read_bytes() != binary:
             raise ValueError("raw native image differs from packaged image")
-        report = json.loads(files["runtime-test.json"][0])
-        if report.get("passed") is not True or report.get("image_sha256") != sha256(binary):
-            raise ValueError("native image lacks matching passed runtime evidence")
+        untested = (allow_untested_runtime and "runtime-test.json" not in files
+                    and provenance["verification"]["runtime"] == "not_tested")
+        if not untested:
+            if "runtime-test.json" not in files:
+                raise ValueError("native image lacks runtime evidence")
+            report = json.loads(files["runtime-test.json"][0])
+            if report.get("passed") is not True or report.get("image_sha256") != sha256(binary):
+                raise ValueError("native image lacks matching passed runtime evidence")
     return {"record": record, "files": files, "binary": binary, "archive": archive_name}
 
 
 def verify(args: argparse.Namespace) -> dict:
-    checked = verify_package(args.input, args.target, args.revision)
+    checked = verify_package(args.input, args.target, args.revision, getattr(args, "allow_untested_runtime", False))
     entry = target(args.target)
     result = {"schema": 1, "passed": True, "verification": "archive_contents_and_binary_identity",
               "target": args.target, "revision": args.revision, "version": source_version(),
@@ -509,6 +521,8 @@ def main() -> None:
     single.add_argument("--optimize", choices=("ReleaseSafe", "ReleaseSmall", "ReleaseFast"), default="ReleaseSafe")
     single.add_argument("--verification", type=Path)
     single.add_argument("--local-launcher", type=Path)
+    single.add_argument("--allow-untested-runtime", action="store_true",
+                        help="pull requests only: accept a not_tested report; the package says so and cannot be released")
     single.add_argument("--toolchain-manifest", type=Path,
                         help="exact native source-built Sig provenance; hosted builds use the verified release")
     all_targets = commands.add_parser("assemble")
@@ -520,6 +534,8 @@ def main() -> None:
     check.add_argument("--revision", required=True)
     check.add_argument("--install-bin", type=Path)
     check.add_argument("--report", type=Path)
+    check.add_argument("--allow-untested-runtime", action="store_true",
+                       help="pull requests only: accept a native image whose package says it was not tested")
     runtime = commands.add_parser("runtime-report")
     runtime.add_argument("--verification", type=Path, required=True)
     runtime.add_argument("--report", type=Path, required=True)

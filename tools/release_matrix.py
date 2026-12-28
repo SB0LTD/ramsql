@@ -49,6 +49,16 @@ HOSTED_RUNNERS = {
     "x86_64-windows": "windows-latest", "aarch64-windows": "windows-11-arm",
 }
 
+# One build job per family (.github/workflows/packages.yml), used unchanged by
+# pull requests and by the release. Linux builds natively and also installs
+# its package there; macOS and Windows are cross-compiled on Linux.
+PACKAGE_FAMILIES = [
+    {"family": "linux-x64", "build_runner": "ubuntu-latest", "targets": ["x86_64-linux"], "install_here": True},
+    {"family": "linux-arm64", "build_runner": "ubuntu-24.04-arm", "targets": ["aarch64-linux"], "install_here": True},
+    {"family": "macos", "build_runner": "ubuntu-latest", "targets": ["aarch64-macos", "x86_64-macos"], "install_here": False},
+    {"family": "windows", "build_runner": "ubuntu-latest", "targets": ["x86_64-windows", "aarch64-windows"], "install_here": False},
+]
+
 
 def target(slug: str) -> dict:
     for entry in TARGETS:
@@ -60,6 +70,25 @@ def target(slug: str) -> dict:
 def compiler_host(host: str) -> dict:
     suffix, digest = COMPILER_HOSTS[host]
     return {"tag": SIG_TAG, "asset": SIG_TAG + "-" + suffix, "sha256": digest}
+
+
+def package_artifact(slug: str) -> str:
+    """The workflow artifact that carries this hosted target's package."""
+    for family in PACKAGE_FAMILIES:
+        if slug in family["targets"]:
+            return "release-" + family["family"]
+    raise ValueError(f"no package family builds {slug}")
+
+
+def python_arch(entry: dict) -> str:
+    # Windows ARM runs the native server with x64 Python clients under emulation.
+    return "x64" if entry["runtime"] == "windows" or entry["arch"] == "x86_64" else "arm64"
+
+
+def install_matrix(slugs: list[str]) -> dict:
+    """Machines that install a package and log in for the first time."""
+    return {"include": [{"slug": slug, "runner": HOSTED_RUNNERS[slug], "python_arch": python_arch(target(slug)),
+                         "artifact": package_artifact(slug)} for slug in slugs]}
 
 
 def source_version(root: Path = ROOT) -> str:
@@ -84,8 +113,9 @@ def metadata(tag: str | None = None) -> dict:
             "hosted_matrix": {"include": [dict(entry, runner=HOSTED_RUNNERS[entry["slug"]],
                                           build_runner=HOSTED_RUNNERS[entry["slug"]] if entry["runtime"] == "linux" else "ubuntu-latest",
                                           build_compiler=compiler_host("Linux/ARM64" if entry["slug"] == "aarch64-linux" else "Linux/X64"),
-                                          python_arch="x64" if entry["runtime"] == "windows" or entry["arch"] == "x86_64" else "arm64")
+                                          python_arch=python_arch(entry), artifact=package_artifact(entry["slug"]))
                                           for entry in TARGETS if entry["kind"] == "hosted"]},
+            "package_matrix": {"include": [dict(family, targets=" ".join(family["targets"])) for family in PACKAGE_FAMILIES]},
             "native_matrix": {"include": [entry for entry in TARGETS if entry["kind"] == "native-sb0"]},
             "native_sig_revision": NATIVE_SIG_REVISION,
             "native_sig_bootstrap": NATIVE_SIG_BOOTSTRAP,
