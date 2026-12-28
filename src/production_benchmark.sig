@@ -26,7 +26,7 @@ const Reader=struct {
         return .{.kind=kind,.rows=rows,.columns=columns,.digest=digest,.source=try self.take(n)};
     }
 };
-fn mix(h:u64,value:u64) u64 {return h*%1099511628211 ^ value;}
+fn mix(h:u64,value:u64) u64 {return (h*%1099511628211) ^ value;}
 fn execute(request:Request) !void {
     // Flat reads/DML do not enter the aggregate workspace reset path.
     // Do not attribute the preceding physical post-check to those requests.

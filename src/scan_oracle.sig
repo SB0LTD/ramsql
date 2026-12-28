@@ -78,7 +78,7 @@ var fact_rows: usize = 0;
 var customer_count: usize = 50000;
 
 fn hash(i: u64, factor: u64) u64 {
-    return i * factor % 2147483647;
+    return (i * factor) % 2147483647;
 }
 const regions = [_][]const u8{ "North", "South", "East", "West", "Central" };
 const segments = [_][]const u8{ "Consumer", "Corporate", "Home Office", "Small Business" };

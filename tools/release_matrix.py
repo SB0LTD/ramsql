@@ -12,18 +12,18 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-SIG_TAG = "sig-0.6.15-zig0.18.0.31a9c70"
+SIG_TAG = "sig-0.7.1-zig0.18.0.496e03f"
 SIG_ASSET = SIG_TAG + "-x86_64-linux.tar.xz"
-SIG_SHA256 = "2e1126c941a043592657d15e62887ceb29ebb646ae3cd899e309732a6d5f8f01"
+SIG_SHA256 = "426767d21a73549db4f64fa49720ed26633e0b9af01f445397f2ed032bea0ddf"
 COMPILER_HOSTS = {
     "Linux/X64": ("x86_64-linux.tar.xz", SIG_SHA256),
-    "Linux/ARM64": ("aarch64-linux.tar.xz", "473737742afcd5fb8a53cee7f76a78fcf2caa4a5cd545b04f0af4af6496d2867"),
-    "macOS/ARM64": ("aarch64-macos.tar.xz", "31313cd24e3d5965e2c727d51be01cdfa42b06b71b769a8c73d6d3acba94a53c"),
-    "Windows/X64": ("x86_64-windows.zip", "fb662b2869d374f1a89aceddda14a678d80220ced0c3cd5917c5a044e60b87b1"),
+    "Linux/ARM64": ("aarch64-linux.tar.xz", "1740c4fe3f17cc7ae8ef28e26c2938e43b27f2c97a1396759faf2f1ab8f2ac16"),
+    "macOS/ARM64": ("aarch64-macos.tar.xz", "959403ec96d62d26874876a2bb875eda5e35c85d8b9d39e078212199a1cfa927"),
+    "Windows/X64": ("x86_64-windows.zip", "3af2bc4a17795368e249d7aad9654441934d51bb46e88b5926f022d44a4a4ceb"),
 }
 # Full source pin for the native compiler candidate. Database and loader QEMU
 # probes must pass before it can produce a release bundle; never use a branch.
-NATIVE_SIG_REVISION = "31a9c70a16026ec033bcc1b9ba90fce9c73d997e"
+NATIVE_SIG_REVISION = "496e03f569318a4a325810c076b643067a33e3a1"
 NATIVE_SIG_BOOTSTRAP = {
     "tag": SIG_TAG,
     "asset": SIG_ASSET,

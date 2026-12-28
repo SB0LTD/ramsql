@@ -399,7 +399,7 @@ fn copyGeneration(source: CheckpointLayout, target: CheckpointLayout, selection:
     // Everything before the end of its intact frames was appended before
     // the copy began and never changes. The file itself is longer: the
     // writer fills its zero-filled reserve (wal_reserve_bytes) meanwhile.
-    const wal_length = try log.frameEnd(&wal, @as(u32, 1) << checkpoint_anchor_kind | @as(u32, 1) << change_kind);
+    const wal_length = try log.frameEnd(&wal, (@as(u32, 1) << checkpoint_anchor_kind) | (@as(u32, 1) << change_kind));
     const image_length = try image.length();
     if (image_length != snapshot.overhead + selection.image_bytes) return error.TruncatedSnapshot;
 

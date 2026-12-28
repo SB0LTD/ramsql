@@ -212,7 +212,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const text_bytes = ctx.option(usize, "text-bytes", "Bytes per text value") orelse 128;
     const transaction_bytes = ctx.option(usize, "transaction-bytes", "Minimum change-record encode and recovery buffer bytes (runtime --transaction-bytes)") orelse 1048576;
     const tx_writes = ctx.option(usize, "tx-writes", "Default write-set entries per transaction (runtime --tx-writes; large-object replay overlay)") orelse 4096;
-    const versions = ctx.option(usize, "versions", "Row-version slots per table (must exceed rows)") orelse rows * 2;
+    const versions = ctx.option(usize, "versions", "Row-version slots per table (must exceed rows)") orelse (rows * 2);
     const timezones = ctx.option(usize, "timezones", "Cached named time zones (16 KiB each)") orelse 8;
     const work_rows = ctx.option(usize, "work-rows", "Query workspace rows for sorts, groups, joins and CTEs (2 x 8 cells each)") orelse rows;
     const summary_groups = ctx.option(usize, "summary-groups", "Optional exact committed groups per supported column (0 disables group synopses; SQL falls back beyond budget)") orelse 256;

@@ -286,25 +286,6 @@ def channel_command(args, zpm, cache, output):
     return command
 
 
-def raise_stack_limit():
-    """Give the compiler a 64 MiB main stack where the system allows it.
-
-    Sig asks for 16 MiB. On a machine with few processors it generates code on
-    its main thread, and RamSQL's largest functions overflow that (SIGSEGV
-    without a message). Its worker threads already have larger stacks.
-    """
-    try:
-        import resource
-    except ImportError:  # Windows: the stack size is in the executable
-        return
-    wanted = 64 * 1024 * 1024
-    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-    if hard != resource.RLIM_INFINITY:
-        wanted = min(wanted, hard)
-    if soft != resource.RLIM_INFINITY and soft < wanted:
-        resource.setrlimit(resource.RLIMIT_STACK, (wanted, hard))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--format", choices=("sb0x", "sb0k"), required=True)
@@ -338,7 +319,6 @@ def main():
         command = channel_command(args, zpm, cache, output)
     version = subprocess.check_output([args.sig, "version"], text=True).strip()
     print(f"Building aarch64-sb0 native {args.format} ({app}) using {version}", flush=True)
-    raise_stack_limit()
     subprocess.run(command, cwd=ROOT, check=True)
     image = output.read_bytes()
     expected = args.format.upper().encode("ascii")
