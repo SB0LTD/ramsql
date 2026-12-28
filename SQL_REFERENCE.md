@@ -194,6 +194,31 @@ are OIDs that print as names only through `::text` (flag F14). DEFAULT and
 generation expressions are shown in PostgreSQL's canonical form for literals,
 function calls, operators and casts.
 
+### Column compression
+
+A column stores its values compressed only when it asks for it: `COMPRESSION
+pglz` or `lz4` in CREATE TABLE or ADD COLUMN, `ALTER TABLE ... ALTER COLUMN
+... SET COMPRESSION`, or `LIKE ... INCLUDING COMPRESSION`. It applies to text,
+varchar, char, json, jsonb, xml and bytea. A row wider than about 2 kB (or its
+table's `toast_tuple_target`) has its widest values compressed first, each
+only when that saves at least a quarter. Every read of such a value unpacks it
+first; reading the other columns does not touch it, and columns without a
+method are never compressed and cost nothing.
+
+- A column without a method, or with `COMPRESSION DEFAULT` in CREATE TABLE, is
+  not compressed (PostgreSQL would use `default_toast_compression`).
+  `SET COMPRESSION DEFAULT` on a column that has a method leaves the choice to
+  `default_toast_compression`.
+- ALTER changes how new values are stored; stored ones keep their form.
+  `SET STORAGE PLAIN` or `EXTERNAL` stops compressing new values.
+- A column that a primary key, unique, foreign key or exclusion constraint, an
+  index with entries (its key, INCLUDE list, expression or predicate) or a
+  partition key reads keeps plain values; adding such a key restores them.
+- `pg_column_compression()` names the method of a stored value, NULL for a
+  plain one; `pg_column_size()` gives the size it is stored in.
+- One statement holds the unpacked values it sorts, groups or joins in
+  `--value-scratch-bytes`; a filter needs room for one row's values.
+
 ### Server statistics views
 
 `ramsql_stat_server` and `ramsql_stat_memory` (pg_catalog, resolved

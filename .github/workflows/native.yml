@@ -398,6 +398,9 @@ jobs:
       - name: Open WAL, backup and checkpoint files written by the published 0.4.9 binary
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_upgrade.py
+      - name: Keep compressed columns through COPY, replay, backup and checkpoint
+        if: matrix.lane == 'durability'
+        run: python tools/test_compression.py
       - name: Test durable PostgreSQL database routing, isolation and restart
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_database_cluster.py
