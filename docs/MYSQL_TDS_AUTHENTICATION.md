@@ -57,6 +57,8 @@ SHA-256 HMAC rounds for the usual iteration count). TLS mode uses one worker.
   again.
 - A client that asks for `mysql_native_password` gets an AuthSwitchRequest
   to `caching_sha2_password`.
+- COM_CHANGE_USER is a full login over the open connection: the server sends
+  a new nonce, and a refused login closes the connection.
 - Use the client's verified TLS mode (`ssl={"ca": ...}` in PyMySQL,
   `ssl_ca` with `ssl_verify_cert` in mysql-connector). PyMySQL 1.2 otherwise
   upgrades to TLS without verifying the certificate when the server offers
@@ -101,7 +103,7 @@ RSA and Ed25519 keys are not supported. Tested clients
 | Client | Mode | Result |
 | --- | --- | --- |
 | PyMySQL 1.2 | verified TLS 1.3, full and fast authentication | works |
-| mysql-connector-python 26.10 (pure) | verified TLS 1.3, `caching_sha2_password` and `mysql_native_password` (switched) | authentication works; its post-login `SET NAMES ... COLLATE` and `SET @@session.autocommit` are not parsed by the MySQL dialect, so the suite skips them |
+| mysql-connector-python 26.10 (pure) | verified TLS 1.3, `caching_sha2_password` and `mysql_native_password` (switched) | authentication works. From 0.5.2 the suite runs its post-login `SET NAMES ... COLLATE` and `SET @@session.autocommit` as sent, and `COM_CHANGE_USER` |
 | python-tds 1.17 | TLS in PRELOGIN | python-tds pins TLS 1.2 (`pytds.tls.create_context`); with a TLS 1.3 context it works. Its own host check reads DNS SANs only |
 | Python `ssl` + python-tds | TDS 8 strict, ALPN `tds/8.0` | works |
 | Microsoft ODBC Driver 18 (pyodbc 5.5) | `Encrypt=strict` with `ServerCertificate` pinned; `Encrypt=yes`, `optional` and `no` (still fully encrypted) with `TrustServerCertificate`; packet sizes 512 and 32767 | all modes work on Windows 11, Windows Server 2025 (which offers only NIST key-exchange groups, so P-256 ECDHE) and Ubuntu x64/arm64 (CI run 48269040646). Wrong passwords, empty passwords, unknown users and integrated logins are refused. CI requires the driver on Linux and Windows (`--require-odbc`); TDS 7.x modes are reported per platform |
