@@ -540,6 +540,53 @@ fn activitySignal(_: *anyopaque, pid: i32, request: Raw.ActivitySignal) bool {
     return true;
 }
 
+/// KILL and COM_PROCESS_KILL of a MySQL connection (the ids are slot + 1).
+/// Runs inside the asking statement, so under the store lock, like
+/// activitySignal, and is delivered the same way: the target's statement
+/// ends with error 1317 at its next checkpoint; without QUERY its own
+/// reactor then rolls back and closes the connection.
+fn mysqlKill(context: *anyopaque, id: u64, query_only: bool, user: []const u8) mysql.KillResult {
+    if (id == 0 or id > clients.len) return .unknown;
+    const target = &clients[@intCast(id - 1)];
+    if (target.state.load(.acquire) != 2 or target.protocol != .mysql or !target.session.mysql.authenticated) return .unknown;
+    const key = target.cancel_key.load(.acquire);
+    if (key == 0) return .unknown;
+    // Without passwords every user is the same trusted one.
+    if (password_source != null) {
+        const session = &target.session.mysql;
+        if (!std.mem.eql(u8, session.user[0..session.user_len], user)) {
+            const asking: *Client = @ptrCast(@alignCast(context));
+            var no_password: [0]u8 = .{};
+            const role = asking.connection.store.database.roleLogin(user, &no_password) orelse return .denied;
+            if (!role.superuser) return .denied;
+        }
+    }
+    if (!query_only) target.terminate_request.store(key, .release);
+    if (parallel) {
+        target.cancel_request.store(key, .release);
+        reactors[target.reactor_owner.load(.acquire)].signal.notify();
+    } else target.connection.requestCancel();
+    return .killed;
+}
+
+/// COM_STATISTICS, with the counters this server keeps.
+fn mysqlStatistics(context: *anyopaque, out: []u8) []const u8 {
+    const asking: *Client = @ptrCast(@alignCast(context));
+    const uptime: u64 = @intCast(@max(@divFloor(monotonicClock() - monitor.start_monotonic_ns, std.time.ns_per_s), 0));
+    var connections: usize = 0;
+    for (clients) |*client| connections += @intFromBool(client.state.load(.acquire) == 2);
+    const statements: u64 = @intCast(@max(monitor.read(&monitor.counters.detached_statements) +| asking.connection.store.database.database_stats.statements, 0));
+    const rate = @as(f64, @floatFromInt(statements)) / @as(f64, @floatFromInt(@max(uptime, 1)));
+    return std.fmt.bufPrint(out, "Uptime: {d}  Threads: {d}  Questions: {d}  Queries per second avg: {d:.3}", .{ uptime, connections, statements, rate }) catch out[0..0];
+}
+
+/// A fresh caching_sha2_password nonce without zero bytes.
+fn mysqlNonce(_: *anyopaque, nonce: *[mysql.nonce_bytes]u8) bool {
+    entropy.fill(nonce) catch return false;
+    for (nonce) |*byte| byte.* = 0x21 + byte.* % 94;
+    return true;
+}
+
 fn activityRegistry() Raw.ActivityRegistry {
     return .{ .ptr = @ptrCast(&clients), .sessions = &activitySessions, .signal = &activitySignal,
         .server_stats = &serverStatsHook, .memory = &memoryRegionsHook };
@@ -809,7 +856,7 @@ fn observeLogin(client: *Client) void {
         },
         .mysql => |*session| {
             const method = if (password_source != null) "caching_sha2_password" else "trust";
-            if (session.authenticated) {
+            if (session.authenticated and !session.changing) {
                 loginOutcome(client, true, method, session.user[0..session.user_len], null);
             } else if (client.closing and session.user_len != 0) loginOutcome(client, false, method, session.user[0..session.user_len], null);
         },
@@ -1282,6 +1329,16 @@ const Client = struct {
         return false;
     }
 
+    /// The current request's response is written in parts: more follows once
+    /// the part before it is sent.
+    fn continuingResponse(self: *const Client) bool {
+        return switch (self.protocol) {
+            .postgres => self.session.postgres.continuingResponse(),
+            .mysql => self.session.mysql.continuingResponse(),
+            .mssql => false,
+        };
+    }
+
     fn sessionDeadline(self: *const Client) ?i64 {
         if (self.protocol != .postgres or self.connection.blocked() or self.closing) return null;
         // Like PostgreSQL, a COPY socket read defers ordinary transaction
@@ -1297,8 +1354,7 @@ const Client = struct {
     }
 
     fn pollResultStream(self: *Client, now: i64) void {
-        if (self.protocol != .postgres or !self.connection.resultStreamActive() or
-            !self.session.postgres.continuingResponse()) return;
+        if (!self.connection.resultStreamActive() or !self.continuingResponse()) return;
         lockStore();
         defer unlockStore();
         self.connection.store.now_ns = now;
@@ -1409,7 +1465,8 @@ const Client = struct {
     /// reactor between requests: the session's transaction is rolled back
     /// and its locks released, output up to `keep` (whole replies of earlier
     /// requests) stays queued, anything the interrupted request wrote after
-    /// it is dropped, and FATAL 57P01 ends the connection.
+    /// it is dropped, and FATAL 57P01 ends the connection. A MySQL session
+    /// (KILL, shutdown) ends the same way without a message.
     fn applyTerminate(self: *Client, keep: usize) void {
         self.terminate_request.store(0, .release);
         self.cancel_key.store(0, .release);
@@ -1429,6 +1486,9 @@ const Client = struct {
             self.output_len = unsent.len;
             self.output_sent = 0;
         }
+        // MySQL's KILL says nothing: the connection closes once what is
+        // queued has left.
+        if (self.protocol != .postgres) return;
         self.output_len += adminTerminateError(self.output[self.output_len..]) catch {
             self.close();
             return;
@@ -1560,7 +1620,10 @@ const Client = struct {
                 break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .cancel = r.cancel };
             },
             .mysql => |*session| blk: {
+                // COM_CHANGE_USER is another login, logged like the first.
+                const relogin = session.authenticated and !session.changing and !session.drain.active and input.len > 4 and input[4] == 0x11;
                 const r = try session.handle(&self.connection, input, output);
+                if (relogin and r.consumed != 0) self.login_logged = false;
                 break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .start_tls = r.start_tls };
             },
             .mssql => |*session| blk: {
@@ -2239,7 +2302,7 @@ const Client = struct {
     /// unsent output, no lock wait, not closing, plaintext. Its wait set
     /// entry (read interest only) is what a full pass would build.
     fn settled(self: *const Client) bool {
-        if (self.protocol == .postgres and self.session.postgres.continuingResponse()) return false;
+        if (self.continuingResponse()) return false;
         return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and self.commit_wait == 0 and
             self.output_len == 0 and !self.blocked and !self.closing and (if (self.transport) |transport| transport.quiescent() else true);
     }
@@ -2250,7 +2313,7 @@ const Client = struct {
     /// with kernel-side plans.
     fn movable(self: *const Client) bool {
         if (self.closing or self.upgrade != null or mapped_local_plans.len != 0) return false;
-        if (self.protocol == .postgres and (self.session.postgres.continuingResponse() or self.session.postgres.queuedSimpleQuery())) return false;
+        if (self.continuingResponse() or self.queuedSimpleQuery()) return false;
         return if (self.transport) |transport| transport.established() else true;
     }
 
@@ -2402,7 +2465,7 @@ const Client = struct {
             self.touched = pass_clock;
             return false;
         }
-        const continuing_query = self.protocol == .postgres and self.session.postgres.continuingResponse();
+        const continuing_query = self.continuingResponse();
         const more_input = frames == 32 and self.input_len != 0;
         self.releaseIdlePages();
         return !self.blocked and self.output_len == 0 and (more_input or continuing_query or self.queuedSimpleQuery());
@@ -4112,7 +4175,10 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     errdefer {client.socket=tcp.invalid_socket;client.close();}
     try provisionClient(client);
     if (tls_slots.len != 0 and protocol == .postgres) client.transport = try tls_slots[slot].open(&tls_credentials);
-    if (protocol == .mysql) try configureMysqlLogin(&client.session.mysql);
+    if (protocol == .mysql) {
+        try configureMysqlLogin(&client.session.mysql);
+        try configureMysqlConnection(client, slot);
+    }
     if (protocol == .mssql) {
         if (password_source) |source| try client.session.mssql.configureAuthentication(.{ .source = source, .bind_role = bind_catalog_role, .catalog = catalog_passwords });
         if (tls_slots.len != 0) try client.session.mssql.offerEncryption();
@@ -4174,15 +4240,26 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
 fn configureMysqlLogin(session: *MySQL) !void {
     if (password_source) |source| {
         var nonce: [mysql.nonce_bytes]u8 = undefined;
-        try entropy.fill(&nonce);
-        for (&nonce) |*byte| byte.* = 0x21 + byte.* % 94;
+        if (!mysqlNonce(session, &nonce)) return error.EntropyUnavailable;
         try session.configureAuthentication(.{ .source = source, .cache = &fast_auth, .bind_role = bind_catalog_role, .catalog = catalog_passwords }, &nonce);
     }
     if (tls_slots.len != 0) try session.offerTls();
 }
 
+/// The connection id (slot + 1, as a PostgreSQL backend's pid) and what
+/// KILL, COM_STATISTICS and COM_CHANGE_USER need of the server. The cancel
+/// key is KILL's: no client learns the secret.
+fn configureMysqlConnection(client: *Client, slot: usize) !void {
+    var secret: [4]u8 = undefined;
+    try entropy.fill(&secret);
+    client.cancel_secret = std.mem.readInt(u32, &secret, .little);
+    try client.session.mysql.configureConnection(@intCast(slot + 1), .{
+        .context = client, .kill = &mysqlKill, .statistics = &mysqlStatistics, .nonce = &mysqlNonce,
+    });
+}
+
 fn publishClient(client: *Client) void {
-    if (client.protocol == .postgres) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
+    if (client.protocol != .mssql) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
     client.state.store(2, .release);
     monitor.count(&monitor.counters.connections_total);
     if (parallel or inline_postgres) reactors[client.reactor_owner.load(.acquire)].signal.notify();
@@ -4279,7 +4356,8 @@ fn drainReactors() void {
         const now = monotonicClock();
         _ = shuttingDown(now);
         for (clients) |*client| {
-            if (client.state.load(.acquire) != 2 or client.protocol != .postgres) continue;
+            if (client.state.load(.acquire) != 2) continue;
+            // TDS sessions have no key; their reactors close them.
             const key = client.cancel_key.load(.acquire);
             if (key == 0 or client.terminate_request.load(.acquire) == key) continue;
             client.terminate_request.store(key, .release);

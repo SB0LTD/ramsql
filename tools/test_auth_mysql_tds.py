@@ -178,8 +178,9 @@ def mysql_raw_full_auth(port, ca, user, password):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         _, greeting = packet(raw)
         check(greeting[0] == 10 and greeting.endswith(b"caching_sha2_password\0"))
-        nonce = greeting[18:26] + greeting[45:57]
-        flags = int.from_bytes(greeting[27:29], "little") | int.from_bytes(greeting[32:34], "little") << 16
+        fixed = greeting[greeting.index(b"\0") + 1:]  # after the version text
+        nonce = fixed[4:12] + fixed[31:43]
+        flags = int.from_bytes(fixed[13:15], "little") | int.from_bytes(fixed[18:20], "little") << 16
         check(flags & 0x800 != 0, "CLIENT_SSL was not advertised")
         client = 0x200 | 0x8000 | 0x80000 | 8 | 0x800
         send(raw, 1, struct.pack("<IIB23x", client, 1 << 24, 45))
@@ -250,11 +251,6 @@ def mysql_contracts(port, ca, user, password):
     except ImportError:
         return
     clients_used.add("mysql-connector-python")
-    # After login, mysql-connector sends SET NAMES ... COLLATE and
-    # SET @@session.autocommit, which the RAMSQL MySQL dialect does not parse
-    # (a separate SQL-compatibility gap); skip those post-login statements.
-    from mysql.connector.connection import MySQLConnection
-    MySQLConnection._post_connection = lambda self: None
     options = dict(host="127.0.0.1", port=port, user=user, password=password, database="ramsql", use_pure=True,
                    ssl_ca=str(ca), ssl_verify_cert=True, connection_timeout=5)
     for plugin in ("caching_sha2_password", "mysql_native_password"):
@@ -266,6 +262,41 @@ def mysql_contracts(port, ca, user, password):
             cursor.close()
         finally:
             connection.close()
+    # COM_CHANGE_USER logs in again over the open connection, with a nonce of
+    # its own; a wrong password ends the connection, as MySQL does.
+    connection = mysql.connector.connect(**options)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("CREATE TEMPORARY TABLE before_change (id INT)")
+        cursor.close()
+        connection.cmd_change_user(user, password, "ramsql")
+        cursor = connection.cursor()
+        cursor.execute("SELECT label FROM my_auth WHERE id = 1")
+        check(cursor.fetchall() == [("mysql",)], "no session after COM_CHANGE_USER")
+        try:
+            cursor.execute("SELECT id FROM before_change")
+        except mysql.connector.Error as error:
+            check(error.errno == 1146, f"unexpected error {error}")
+        else:
+            check(False, "a temporary table outlived COM_CHANGE_USER")
+        cursor.close()
+        try:
+            connection.cmd_change_user(user, "wrong-password", "ramsql")
+        except mysql.connector.Error:
+            check(True)
+        else:
+            check(False, "COM_CHANGE_USER accepted a wrong password")
+        try:
+            connection.cmd_query("SELECT 1")
+        except (mysql.connector.Error, OSError):
+            check(True)
+        else:
+            check(False, "the connection survived a refused COM_CHANGE_USER")
+    finally:
+        try:
+            connection.close()
+        except (mysql.connector.Error, OSError):
+            pass
     refused(lambda: mysql.connector.connect(**(options | {"password": "wrong-password"})), mysql.connector.Error)
     refused(lambda: mysql.connector.connect(**(options | {"user": "no_such_user"})), mysql.connector.Error)
 
