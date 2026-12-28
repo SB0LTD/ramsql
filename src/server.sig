@@ -55,6 +55,10 @@ pub const table_banks = profile.table_banks;
 /// Tables the default --table-memory holds at --rows rows each: the slot
 /// count of the former default build, whose storage was reserved per slot.
 pub const default_bank_tables: usize = 8;
+/// Index runs of at least this many words (4 MiB: one index of a table of
+/// about 120,000 rows) take memory of their own when an index needs them
+/// and are not part of the planned table arena (BankPolicy.page_words).
+pub const bank_page_words: usize = 4 * 1024 * 1024 / 8;
 pub const default_initial_rows: usize = 16;
 /// Columns per table slot the default --schema-memory holds on average.
 pub const default_schema_columns: usize = 16;
@@ -4936,7 +4940,11 @@ fn bankPlan(options: Options) !BankSizing {
     const initial = options.initial_rows orelse @min(default_initial_rows, max_rows);
     if (initial == 0 or initial > max_rows) return error.InvalidServerOptions;
     const proportional: u128 = (@as(u128, initial) * max_versions + max_rows - 1) / max_rows;
-    const policy: Raw.BankPolicy = .{ .rows = initial, .versions = @intCast(@max(@as(u128, initial) + 1, proportional)), .max_rows = max_rows, .typed_rows = true };
+    var policy: Raw.BankPolicy = .{ .rows = initial, .versions = @intCast(@max(@as(u128, initial) + 1, proportional)), .max_rows = max_rows, .typed_rows = true };
+    // A planned arena holds no room for the large index runs tables might
+    // get: those take pages of their own as the indexes are created. An
+    // explicit --table-memory stays one arena for everything.
+    if (options.table_memory == null) policy.page_words = bank_page_words;
     if (!policy.valid()) return error.InvalidServerOptions;
     const indexes = config.external_indexes;
     const smallest = Raw.tableBankWords(policy, initial, 0, 0) catch return error.InvalidServerOptions;
@@ -4977,6 +4985,30 @@ fn bankPlan(options: Options) !BankSizing {
         schema_bytes = bytes;
     }
     return .{ .policy = policy, .max_versions = max_versions, .arena_words = arena_words, .schema = schema, .schema_bytes = schema_bytes };
+}
+
+/// Bytes of index runs the planned tables could take beyond the table
+/// arena: every table with every index, in pages of their own
+/// (BankPolicy.page_words). 0 with an explicit --table-memory.
+fn pagedRunBytes(options: Options, plan: *const StoragePlan) usize {
+    if (comptime !table_banks) return 0;
+    if (plan.bank_policy.page_words == 0) return 0;
+    var whole = plan.bank_policy;
+    whole.page_words = 0;
+    var words: usize = 0;
+    if (options.table_rows) |list| {
+        for (list, 0..) |rows, index| {
+            const versions = if (options.table_versions) |values| values[index] else rows * 2;
+            words +|= pagedRunWords(plan.bank_policy, whole, rows, versions);
+        }
+    } else words = default_bank_tables *| pagedRunWords(plan.bank_policy, whole, plan.max_rows, plan.versions);
+    return words *| 8;
+}
+
+fn pagedRunWords(policy: BankPolicy, whole: BankPolicy, rows: usize, versions: usize) usize {
+    const all = Raw.tableBankWords(whole, rows, versions, config.external_indexes) catch return 0;
+    const planned = Raw.tableBankWords(policy, rows, versions, config.external_indexes) catch return 0;
+    return all - planned;
 }
 
 fn storagePlan(options: Options) !StoragePlan {
@@ -5085,7 +5117,8 @@ fn storagePlan(options: Options) !StoragePlan {
     // Replay validates the largest record: a transaction's write set, or a
     // table rewrite (ALTER) listing every row. A record fits the change
     // buffer and spends at least 8 bytes (its rowid) per row.
-    const replay_entries = @max(write_entries, @min(max_rows, transaction_bytes / 8));
+    // --memory replays nothing, so its overlay is the smallest one.
+    const replay_entries = if (options.memory) 1 else @max(write_entries, @min(max_rows, transaction_bytes / 8));
     // Both bindings align inside their own slack: no padding that would
     // depend on the table layout.
     const replay_start = write_set_end;
@@ -5710,6 +5743,7 @@ fn autoPeak(options: Options, plan: *const StoragePlan, startup: machine_capacit
     var rows_bytes: u64 = 0;
     if (comptime table_banks) {
         rows_bytes = try std.math.mul(u64, try std.math.mul(u64, default_bank_tables, plan.versions), auto_typed_row_bytes);
+        rows_bytes = try std.math.add(u64, rows_bytes, pagedRunBytes(options, plan));
     } else for (plan.budgets) |budget| rows_bytes = try std.math.add(u64, rows_bytes, try std.math.mul(u64, budget.versions, auto_typed_row_bytes));
     return std.math.add(u64, peak, try std.math.mul(u64, databases, rows_bytes));
 }
@@ -5843,7 +5877,7 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
 fn mappedRowBytes(options: Options, plan: *const StoragePlan) usize {
     if (comptime !table_banks) return 0;
     const page = owned_pages.bpf_page_bytes;
-    const default = std.math.mul(usize, plan.table_bytes, 3) catch (std.math.maxInt(usize) - page);
+    const default = std.math.mul(usize, plan.table_bytes +| pagedRunBytes(options, plan), 3) catch (std.math.maxInt(usize) - page);
     return std.mem.alignForward(usize, options.table_map_row_bytes orelse default, page);
 }
 
