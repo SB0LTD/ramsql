@@ -184,8 +184,8 @@ definitions under the statement snapshot, so they follow transactional DDL:
 `information_schema.schemata`, `tables`, `columns`, `table_constraints` and
 `key_column_usage` (primary keys). pg_catalog views resolve unqualified;
 information_schema views must be qualified. Columns PostgreSQL declares as
-`"char"`, `regproc`, `int2vector`, `character_data` or `yes_or_no` are TEXT
-here (cast them with `::text` for identical RowDescription OIDs); system
+`"char"`, `regproc` or `int2vector` are TEXT here (cast them with `::text`
+for identical RowDescription OIDs); system
 columns, array/composite types, toast tables, NOT NULL constraints and other
 catalogs are absent. `current_database()`, `current_schema()`, `to_regtype`,
 `to_regclass`, `format_type(oid, typmod)`, `pg_get_expr` and the casts
@@ -193,6 +193,48 @@ catalogs are absent. `current_database()`, `current_schema()`, `to_regtype`,
 are OIDs that print as names only through `::text` (flag F14). DEFAULT and
 generation expressions are shown in PostgreSQL's canonical form for literals,
 function calls, operators and casts.
+
+The five domains of `information_schema` (`sql_identifier`,
+`cardinal_number`, `character_data`, `yes_or_no`, `time_stamp`) are types:
+they have `pg_type` and `pg_constraint` rows, `pg_typeof` and `format_type`
+name them, tables may have columns of them (`CREATE TABLE AS` keeps them)
+and their checks run when a value becomes one. On the wire a column of one
+reports its base type, as any domain does. They cannot be altered or
+dropped, a domain cannot be made over one, and the `information_schema`
+views themselves have no `pg_class` or `pg_attribute` rows. PostgreSQL
+assigns the types' OIDs when a cluster is made; RAMSQL's are fixed and
+differ.
+
+### Query identifiers
+
+`compute_query_id = on` gives every statement a `query_id`: a 64-bit hash
+of the parsed query with its names resolved and its constants left out, so
+`WHERE id = 1` and `WHERE id = 2` share one, as do `id` and `t.id`, `*` and
+the columns it stands for, and constant lists of any length. A relation
+counts by its alias or name, not its schema. A statement that is not a
+query, and one with a data-modifying `WITH` entry, hashes its words.
+RAMSQL's numbers are its own; PostgreSQL's differ.
+
+`EXPLAIN (VERBOSE)` prints it as `Query Identifier` and `pg_stat_activity`
+shows it for each session that has the setting `on` (or `regress`, which
+EXPLAIN leaves out). Nothing is computed when a statement runs: only
+EXPLAIN and a read of the view compute it, from the statement's text. The
+default, `auto`, computes it when a module asks; there is none, so it is the
+same as `off`. The view shows NULL for a session of another database and for
+another session's statement that is longer than the 1023 bytes the view
+keeps. As before, an autocommit read that runs beside the writer is not
+recorded in the view, so `query` and `query_id` stay those of the session's
+previous statement. EXPLAIN prints none for a statement too large to be parsed a second
+time beside its plan. The server log records no statements, so it has no
+such field.
+
+### Planner support functions
+
+`CREATE FUNCTION ... SUPPORT f` and `ALTER FUNCTION ... SUPPORT f` check and
+record the function (`pg_proc.prosupport`, `pg_get_functiondef`,
+`pg_depend`; dropping `f` needs `CASCADE`). RAMSQL's planner never calls it:
+a support function answers in PostgreSQL's planner structures, which RAMSQL
+does not have. Plans and results are the same with and without one.
 
 ### Server statistics views
 

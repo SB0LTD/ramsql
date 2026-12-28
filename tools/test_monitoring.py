@@ -16,7 +16,9 @@ Checks, with psycopg as an independent PostgreSQL client:
   checkpoint_publish events follow CHECKPOINT on a checkpoint database;
 - ramsql_stat_memory: the ledger row and per-database regions, used never
   above capacity;
-- --stats-interval: periodic stats events with the same counters.
+- --stats-interval: periodic stats events with the same counters;
+- pg_stat_activity.query_id: another session's identifier, the one EXPLAIN
+  (VERBOSE) prints, while that session has compute_query_id on.
 """
 import argparse
 import json
@@ -312,6 +314,41 @@ def checkpoints(binary, root):
         check(begin["mode"] in ("inline_rotation", "background") and float(publish["duration_ms"]) >= 0, f"checkpoint events: {begin} {publish}")
 
 
+def query_identifiers(binary):
+    """query_id across sessions: one per statement shape, NULL unless asked for."""
+    def printed(connection, statement):
+        lines = [row[0] for row in connection.execute("EXPLAIN (VERBOSE, COSTS OFF) " + statement).fetchall()]
+        found = [int(line.split(": ")[1]) for line in lines if line.startswith("Query Identifier: ")]
+        return found[0] if found else None
+
+    with Server(binary, ["--memory", "--insecure-local"]) as server, server.connect() as watched, server.connect() as reader:
+        watched.execute("CREATE TABLE shapes (id INT, label TEXT)")
+        pid = watched.info.backend_pid
+
+        def reported():
+            return reader.execute("SELECT query_id FROM pg_stat_activity WHERE pid = %s", (pid,)).fetchone()[0]
+
+        # In blocks: the view does not record an autocommit read that runs
+        # beside the writer.
+        watched.execute("BEGIN")
+        watched.execute("SELECT id FROM shapes WHERE id = 1")
+        check(reported() is None and printed(watched, "SELECT id FROM shapes") is None, "query_id without compute_query_id")
+        watched.execute("COMMIT")
+        watched.execute("SET compute_query_id = on")
+        watched.execute("BEGIN")
+        watched.execute("SELECT id FROM shapes WHERE id = 1")
+        first = reported()
+        watched.execute("SELECT id FROM shapes WHERE id = 200")
+        second = reported()
+        # The reader did not ask: its own row has none.
+        own = reader.execute("SELECT query_id FROM pg_stat_activity WHERE pid = pg_backend_pid()").fetchone()[0]
+        check(first is not None and first == second and own is None, f"query_id: {first} {second} {own}")
+        check(printed(watched, "SELECT shapes.id FROM shapes WHERE id = 3") == first, "EXPLAIN's identifier is the view's")
+        watched.execute("SELECT id FROM shapes WHERE id > 1")
+        check(reported() not in (None, first), "another operator, another query_id")
+        watched.execute("COMMIT")
+
+
 def shutdown(binary):
     """A server that stops on its own logs shutdown (startup_failed before ready)."""
     result = subprocess.run([str(binary), "--serve", "--data", "missing-monitoring.wal", "--insecure-local", "--port", "0"],
@@ -348,6 +385,7 @@ def main():
         levels(binary)
         durable(binary, root)
         checkpoints(binary, root)
+        query_identifiers(binary)
         shutdown(binary)
         capabilities(binary)
     print(json.dumps({"suite": "monitoring", "pass": True, "seconds": round(time.monotonic() - started, 2)}))
