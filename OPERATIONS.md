@@ -498,8 +498,11 @@ input checks a pending expiration when input resumes. The extended protocol
 currently publishes autocommit at Execute. A shared implicit transaction
 across Parse, Bind, Execute and Sync requires separate compatibility work.
 
-PG cancellation is tested. TDS ATTENTION acknowledges an idle protocol request;
-it is not a general asynchronous running-query cancellation implementation.
+PG cancellation is tested. A TDS Attention stops the session's request: one
+that is answering between two parts of its result, one that waits for a lock
+within a worker pass, and one that is executing at the engine's next
+cancellation check (the socket is looked at about every 50 ms). The answer
+ends with DONE_ATTN and the session goes on.
 
 ## Safety-checked build (opt-in, off by default)
 

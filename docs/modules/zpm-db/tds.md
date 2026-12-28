@@ -1,4 +1,4 @@
-# Module: `tds` (TDS 7.2-7.4 endpoint)
+# Module: `tds` (TDS 7.2-7.4 and 8.0 endpoint)
 
 | Field | Value |
 | --- | --- |
@@ -13,6 +13,45 @@
 > **Wave 0 update (2026-10-30).** NET-01 (TDS part) is fixed on ZPM branch `b1/net01-param-splice`. Negative SMALLINT, INT and BIGINT render as `(-n)`, and `expand` uses the same `splice()` rule as PostgreSQL. INV-TDS-5 holds. TDS suite assertions went from 2,661 to 2,733. Merged on 2026-10-30; see `PLAN.md` §18. Text below that describes the bug reflects the `2f060c2` baseline.
 
 > **Authentication update (2026-12-08, RamSQL 0.5.0).** Password logins over TLS against SCRAM-SHA-256 verifiers now exist; see [MySQL and TDS password logins](../../MYSQL_TDS_AUTHENTICATION.md). NET-05 is addressed there. Role passwords set in SQL (`pg_authid.rolpassword`) are used as well with role binding: see [role passwords set in SQL](../../MYSQL_TDS_AUTHENTICATION.md#role-passwords-set-in-sql). Line references below reflect the older baseline.
+
+> **0.5.2.** The codec was rewritten as a session of resumable steps in `tds.sig` and `tds_*.sig`. The next section describes it. Sections 1 to 11 are the audit of `2f060c2` and are kept as its record: NET-01, NET-05, NET-07, NET-11 and NET-14 no longer apply, and their line numbers point into the old file.
+
+## What a session can do
+
+| Area | Behaviour |
+| --- | --- |
+| Requests | SQL batches, several RPCs in one request, transaction manager requests (begin, commit, rollback, savepoints, chained begin), bulk load, Attention, RESETCONNECTION and RESETCONNECTIONSKIPTRAN |
+| Procedures | `sp_executesql`, `sp_prepare`, `sp_execute`, `sp_prepexec`, `sp_unprepare`; `sp_cursoropen`, `prepare`, `execute`, `prepexec`, `unprepare`, `fetch`, `close`; `sp_describe_first_result_set`, `sp_describe_undeclared_parameters`; `sp_reset_connection` |
+| Parameters | up to 2,100, by name or position, with defaults and OUTPUT (`SET @p = ...`, `SELECT @p = ...`). Integers, BIT, FLOAT, REAL, DECIMAL, MONEY, all character and binary types with `(max)`, UNIQUEIDENTIFIER, all date and time types, XML as text |
+| Results | the SQL Server type of each column, nullability as the binder proved it, NBCROW for sparse rows, CurCmd and counts in DONE, `SET NOCOUNT`, INFO for notices, SQL Server's error numbers, severities and lines. Large results are sent in parts, not collected first |
+| Session | `SET` options: honoured (NOCOUNT, FMTONLY, IMPLICIT_TRANSACTIONS, LOCK_TIMEOUT, TEXTSIZE, isolation level, DATEFORMAT, CURSOR_CLOSE_ON_COMMIT), accepted where RAMSQL behaves so already, refused (40510) where it does not |
+| Prepared statements | the text is kept, never a plan or a result; a full arena refuses the new statement (701) and drops none |
+| Bulk load | `INSERT BULK` runs as COPY; rows are inserted as packets arrive and all are undone when one fails |
+
+Differences from SQL Server:
+
+- DATETIME2(7), TIME(7) and DATETIMEOFFSET(7) values are rounded to
+  microseconds. DATETIMEOFFSET keeps the instant and is returned in UTC.
+- An error inside a transaction dooms it (`XACT_ABORT ON`), whatever the client
+  sets. The next COMMIT rolls back and says so (3930).
+- `SET TRANSACTION ISOLATION LEVEL` applies from the next transaction on.
+- Server cursors are static or forward only, and read only. Positioned
+  updates (`sp_cursor`) and `sp_cursoroption` are refused.
+- Bulk load without KEEP_NULLS stores NULL for a NULL value; SQL Server would
+  store the column's default.
+- COLMETADATA says nothing about base tables, identity or updatability, and
+  ORDER, TABNAME and COLINFO are not sent: the engine does not report them.
+- An Attention stops a running statement at the engine's next check; the
+  socket is looked at about every 50 ms.
+
+Refused with an error: MARS (PRELOGIN answers off), table-valued parameters,
+CLR types, Always Encrypted, `sp_prepexecrpc`, distributed transactions,
+integrated and federated logins.
+
+Limits per session: [CAPACITY](../../../CAPACITY.md). Tests: ZPM
+`tests/test_tds.sig`; `tools/test_tds_clients.py` runs unmodified pymssql,
+python-tds, ODBC Driver 18, mssql-jdbc, tedious, go-mssqldb and
+Microsoft.Data.SqlClient, and lists what each driver sends when it starts.
 
 ## 1. Purpose and scope
 

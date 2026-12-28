@@ -81,8 +81,10 @@ SHA-256 HMAC rounds for the usual iteration count). TLS mode uses one worker.
   LOGIN7 with integrated security or a FEDAUTH feature is refused (18456).
 - LOGIN7's `fExtension` flag only announces a FeatureExt block (Microsoft's
   drivers always send one, e.g. UTF-8 support and session recovery). RAMSQL
-  reads it bounds-checked and answers an empty FEATUREEXTACK, so every
-  requested feature is off.
+  reads it bounds-checked and acknowledges only what it provides; a feature
+  that FEATUREEXTACK does not name is off.
+- What a session can do after its login (RPC procedures, bulk load, types,
+  Attention, limits): [the TDS module](modules/zpm-db/tds.md#what-a-session-can-do).
 - Packet size follows SQL Server: 0 selects 4096 and other requests are
   clamped to 512..32767; the chosen size is reported in a packet-size
   ENVCHANGE.

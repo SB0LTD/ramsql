@@ -256,7 +256,7 @@ unmodified plain/custom dumps and restores in both directions.
 | --- | --- | --- |
 | PostgreSQL v3, default | psycopg 3/libpq | SCRAM; simple/extended queries, prepared statements, portals, text/binary values, COPY subset and cancellation |
 | MySQL protocol 10 | PyMySQL, mysql-connector | Local trust, or caching_sha2_password over TLS 1.3 against SCRAM verifiers; multi-statements, binary prepared statements and cursors, column metadata, KILL, session reset ([details](MYSQL_PROTOCOL.md)) |
-| TDS 7.2–7.4 | python-tds | Local trust, or encrypted SQL logins (TLS in PRELOGIN or TDS 8 strict) against SCRAM verifiers; SQL batches, typed results, transaction manager and bounded sp_executesql RPC |
+| TDS 7.2–7.4 | python-tds, Microsoft ODBC Driver 18; more drivers in `tools/test_tds_clients.py` | Local trust, or encrypted SQL logins (TLS in PRELOGIN or TDS 8 strict) against SCRAM verifiers; SQL batches, typed results, prepared statements, server cursors, output parameters, bulk load, transactions, connection reset and Attention ([scope](modules/zpm-db/tds.md#what-a-session-can-do)) |
 | Embedded Sig | `Database(Config)` | Caller-owned results/storage; serialized calls and interleaved READ COMMITTED transactions |
 
 ```sh
@@ -290,7 +290,7 @@ Check a downloaded release's provenance to determine which development changes
 it contains. These finite smoke and tooling suites do not establish complete
 PostgreSQL conformance. Routine, window, extension, catalog/application and
 other-dialect gaps remain; the broader 755-record upstream inventory still
-needs applicability review and semantic closure. Some TDS types, and PostgreSQL types MySQL does not have, render as text.
+needs applicability review and semantic closure. PostgreSQL types that MySQL or SQL Server does not have render as text there.
 Read the [SQL reference](../SQL_REFERENCE.md) and [usability audit](../compatibility/BETA_USABILITY.md)
 before importing a schema; wire compatibility does not establish dialect parity.
 

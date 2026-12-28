@@ -359,7 +359,11 @@ These are compiled constants with no option:
 | Large-object descriptors per transaction | 64 | 54000 |
 | Array dimensions | 6 (as PostgreSQL) | 54000 |
 | Reactor input buffer per connection | 65,536 bytes | backpressure |
-| MySQL / TDS request | 65,536 bytes | request refused |
+| MySQL request | 65,536 bytes | request refused |
+| TDS request (RPC, or a batch in UTF-16) | 262,144 bytes; a bulk load has no total limit | 8623, session continues |
+| TDS batch / one statement with its parameters | 131,072 / 65,536 bytes of UTF-8 | 8623, session continues |
+| TDS parameters per call | 2,100 (as SQL Server) | 8623 |
+| TDS prepared statements / server cursors per session | 512 (65,536 bytes of text) / 32 | 701 / 16914, session continues |
 | MySQL fast-authentication cache | one entry per catalog object slot (static) | least recently filled entry replaced |
 | `--stdin` line | 4,096 bytes | error |
 
