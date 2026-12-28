@@ -133,7 +133,20 @@ def main():
     asymmetric=json.loads(subprocess.check_output([str(binary),*large,'--table-rows',','.join(map(str, bank_rows)),
                                                '--table-versions',','.join(map(str, bank_versions))]))
     assert asymmetric['table_rows'] == bank_rows and asymmetric['table_versions'] == bank_versions
-    assert asymmetric['backing_bytes']<20*1024**3 and asymmetric['backing_bytes']<uniform['backing_bytes']/4
+    if caps.get('table_banks'):
+        # Listed tables are planned at their own sizes, not each at --rows:
+        # one 5,000,000-row table instead of eight. The rest of the storage
+        # (statement references, schema memory, write sets, a 1.6 GB replay
+        # overlay for the largest table, cursors) follows the largest table
+        # and is the same in both plans, so the ratio is taken on table
+        # memory and the whole region must differ by exactly that.
+        tables={name:plan['table_memory_bytes'] for name,plan in (('uniform',uniform),('asymmetric',asymmetric))}
+        assert tables['asymmetric']<tables['uniform']/4,tables
+        saved=uniform['backing_bytes']-asymmetric['backing_bytes']
+        assert abs(saved-(tables['uniform']-tables['asymmetric']))<=128,(saved,tables)
+        assert asymmetric['backing_bytes']<4*1024**3<uniform['backing_bytes'],(asymmetric['backing_bytes'],uniform['backing_bytes'])
+    else:
+        assert asymmetric['backing_bytes']<20*1024**3 and asymmetric['backing_bytes']<uniform['backing_bytes']/4
     with running_ramsql(binary,extra_arguments=('--rows','6000','--work-rows','128','--result-rows','4096')) as conn:
         with psycopg.connect(**conn,prepare_threshold=None) as db:
             seed(db)
