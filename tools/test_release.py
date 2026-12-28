@@ -124,7 +124,7 @@ class ReleaseContracts(unittest.TestCase):
 
     def test_native_source_and_bootstrap_are_separate_from_hosted_sdk(self):
         metadata = matrix.metadata()
-        revision = "496e03f569318a4a325810c076b643067a33e3a1"
+        revision = "a3fb6a1e1a0d477be5086a6bc0644555be4d6281"
         self.assertEqual(metadata["native_sig_revision"], revision)
         bootstrap = metadata["native_sig_bootstrap"]
         self.assertEqual(bootstrap["tag"], "sig-0.7.1-zig0.18.0.496e03f")
