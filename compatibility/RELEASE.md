@@ -19,7 +19,8 @@ restore, matched performance, operations, and storage power failure.
   files out of scope and every difference RamSQL keeps on purpose, each with its
   reason. Stock PostgreSQL 16 and 18 tools dump and restore in both directions.
 - **Matched performance:** the gated read workloads, measured against PostgreSQL
-  and IRDB on the same machines. Write throughput is measured, not gated.
+  and IRDB on the same kind of machine: at least 3.6x the faster of the two on each.
+  Against 0.5.1 on one machine, reads are within 3%. Write throughput is measured, not gated.
 
 `python tools/release_gate.py` reports passed, deferred and blocked gates.
 

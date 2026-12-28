@@ -74,18 +74,21 @@
     {
       "id": "matched_performance",
       "status": "passed",
-      "evidence": "https://github.com/benor1470/dbMeter/actions/runs/52149012919",
+      "evidence": "https://github.com/benor1470/dbMeter/actions/runs/52325264130",
       "focused_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45382392847",
       "published_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45386009603",
       "wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45389122488",
       "paired_wide_lookup_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45457930323",
       "wide_sales_evidence": "https://github.com/benor1470/dbMeter/actions/runs/45449777771",
       "requirement": "Qualify published artifacts across the original full suite and production-like read workloads, including multi-table reads. Write throughput (the transactions workload) is measured and reported, not gated (owner decision 2026-12-13: reads come first; writes are not a release gate).",
-      "qualified": "Run 52149012919 qualified RamSQL 42c3898 with Sig 0.6.15 (the 0.5.1 source; later commits change only the zpm pin, to a merge with the same code, and these records) on every gated read workload, three 60-second trials each, at least 2x the faster of PostgreSQL and IRDB with separated trials and p99 within 10%. Weakest lead per workload: primary-key lookups 4.92x, filters 4.63x and top-N 64.38x at 100K and 1M rows, sales-subset 7.16x and sales-full 7.82x. It also passed the original fetch-all correctness suite and the full 19-query BI mix (21.9x IRDB). The eight cache-proof workloads (a new verified answer every execution) are valid evidence and are not held to 2x: at 8 clients RamSQL leads the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse 2.75x at 1M sales rows, 2.72x at 4M, 1.62x at 8M and 1.57x at 16M. The 32M-row capacity case needs 14.48 GiB and does not start on the 15.6 GB test machine, as in the earlier qualification. Leads move between runs with the CPU GitHub assigns: run 52119545871 on the same code before the COPY fix, with Sig 0.6.14, measured 7.69x, 3.07x, 51.76x, 7.68x and 8.07x for the same five.",
+      "qualified": "Run 52325264130 qualified RamSQL 0af3c60 with Sig 0.7.1 (the 0.5.2 source; later commits change only tests, documents and the version number) on every gated read workload, three 60-second trials each, at least 2x the faster of PostgreSQL and IRDB with separated trials and p99 within 10%. Weakest lead per workload: primary-key lookups 4.61x, filters 3.61x and top-N 38.41x at 100K and 1M rows, sales-subset 9.66x and sales-full 7.45x. It also passed the original fetch-all correctness suite and the full 19-query BI mix (25.4x IRDB). The eight cache-proof workloads (a new verified answer every execution) are valid evidence and are not held to 2x: at 8 clients RamSQL leads the fastest reference 3.56x at 1M sales rows, 2.44x at 4M, 2.58x at 8M, 2.36x at 16M and 2.22x at 32M, which did not start on the 15.6 GB test machine in 0.5.1. PostgreSQL and IRDB trials of the gated workloads are reused from run 52149012919. On one machine, three pairs (run 52325270277), 0.5.2 against 0.5.1 is 0.98x and 0.97x on the sales mix at 1 and 8 clients and 1.03x and 1.00x on top products.",
+      "paired_with_previous_release": "https://github.com/benor1470/dbMeter/actions/runs/52325270277",
+      "qualified_051": "Run 52149012919 qualified RamSQL 42c3898 with Sig 0.6.15 (the 0.5.1 source; later commits change only the zpm pin, to a merge with the same code, and these records) on every gated read workload, three 60-second trials each, at least 2x the faster of PostgreSQL and IRDB with separated trials and p99 within 10%. Weakest lead per workload: primary-key lookups 4.92x, filters 4.63x and top-N 64.38x at 100K and 1M rows, sales-subset 7.16x and sales-full 7.82x. It also passed the original fetch-all correctness suite and the full 19-query BI mix (21.9x IRDB). The eight cache-proof workloads (a new verified answer every execution) are valid evidence and are not held to 2x: at 8 clients RamSQL leads the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse 2.75x at 1M sales rows, 2.72x at 4M, 1.62x at 8M and 1.57x at 16M. The 32M-row capacity case needs 14.48 GiB and does not start on the 15.6 GB test machine, as in the earlier qualification. Leads move between runs with the CPU GitHub assigns: run 52119545871 on the same code before the COPY fix, with Sig 0.6.14, measured 7.69x, 3.07x, 51.76x, 7.68x and 8.07x for the same five.",
       "consolidated_wave_correctness_evidence": "https://github.com/benor1470/dbMeter/actions/runs/46464531096",
       "consolidated_wave_scope": "Complete campaign 46464531096 on runtime c929d974 / Sig 0.6.6 passes every original JDBC, size/capacity, all six full fetch-all and both actual 1M/5M sales correctness suites on all three engines, with 119 frozen inputs. Full advantage decision 14/16: eight-client PK misses 2x (100K 1.83x, 1M 1.50x); single-client PK passes 2.07x/2.55x, as do every filter/top-N/sales case. Keep the unchanged all-16 >=2x/p99/trial-separation gate and dbMeter PR2 unmerged; application read cache disabled.",
       "writes_not_gated": "2026-12-13",
-      "passed_in": "0.5.1",
+      "passed_in": "0.5.2",
+      "evidence_051": "https://github.com/benor1470/dbMeter/actions/runs/52149012919",
       "previous_evidence": "https://github.com/benor1470/dbMeter/actions/runs/49245286829",
       "previously_qualified": "Run 49245286829 qualified RamSQL main 3dee99d (the 0.5.1 source; later main commits change only this file) on every gated read workload, three 60-second trials each, at least 2x the faster of PostgreSQL and IRDB with separated trials and p99 within 10%: size scaling at 100K and 1M rows for primary-key lookups (weakest 4.75x), filters (4.42x) and top-N (65.66x), sales-subset (7.56x) and sales-full (7.74x), plus the original fetch-all correctness suite, all eight cache-proof workloads (a new verified answer every execution) and the full 19-query BI mix (25.7x IRDB). Earlier read qualification on the same commit: run 49165624481.",
       "earlier_051_evidence": "https://github.com/benor1470/dbMeter/actions/runs/52119545871"
@@ -151,8 +154,8 @@
     "required": "Pass platform and release qualification and measure the original two eight-client lookup cases before another full campaign."
   },
   "release_declaration": {
-    "version": "0.5.1",
-    "date": "2026-12-27",
-    "decision": "The owner approved publishing 0.5.1 as a full release once every gate passes. No gate is deferred. Release notes state the scope and limitations."
+    "version": "0.5.2",
+    "date": "2026-12-28",
+    "decision": "The owner decided that 0.5.2 is released only when its whole backlog is done. No gate is deferred. Release notes state the scope and limitations."
   }
 }
