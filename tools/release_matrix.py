@@ -23,7 +23,7 @@ COMPILER_HOSTS = {
 }
 # Full source pin for the native compiler candidate. Database and loader QEMU
 # probes must pass before it can produce a release bundle; never use a branch.
-NATIVE_SIG_REVISION = "496e03f569318a4a325810c076b643067a33e3a1"
+NATIVE_SIG_REVISION = "d70558b4084cdb893eafa8658913b66b9a101ed5"
 NATIVE_SIG_BOOTSTRAP = {
     "tag": SIG_TAG,
     "asset": SIG_ASSET,

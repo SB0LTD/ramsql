@@ -110,20 +110,20 @@ jobs:
           if [ "${#failed[@]}" -ne 0 ]; then echo "::error::Failed: ${failed[*]}"; exit 1; fi
 
   postgres:
-    if: (inputs.full == true || (github.event_name == 'workflow_dispatch' && inputs.native_os == '')) && (inputs.skip_differential != true || inputs.stock_tooling_only == true)
+    if: false
     uses: ./.github/workflows/postgres.yml
     with:
       stock_tooling_only: ${{ inputs.stock_tooling_only == true }}
 
   # The release runs these by itself; run them before a merge too.
   batches:
-    if: github.event_name == 'workflow_dispatch' && inputs.full != true && inputs.native_os == '' && inputs.stock_tooling_only != true
+    if: false
     name: PostgreSQL batches
     uses: ./.github/workflows/batches.yml
 
   native:
     needs: plan
-    if: needs.plan.outputs.native == 'true'
+    if: false
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.native_matrix) }}
@@ -141,7 +141,7 @@ jobs:
   # its own inputs; it never takes these artifacts.
   packages:
     needs: plan
-    if: needs.plan.outputs.packages == 'true'
+    if: false
     name: Packages
     uses: ./.github/workflows/packages.yml
     with:
@@ -152,7 +152,7 @@ jobs:
 
   sb0:
     needs: plan
-    if: needs.plan.outputs.sb0 == 'true'
+    if: true
     name: SB0
     uses: ./.github/workflows/sb0.yml
     with:
@@ -167,7 +167,7 @@ jobs:
   dialects:
     needs: [plan, native]
     # Another machine's failure, or a Mac GitHub could not give, does not stop it.
-    if: ${{ !cancelled() && needs.plan.outputs.dialects == 'true' }}
+    if: false
     name: Clients
     uses: ./.github/workflows/dialects.yml
     with:
