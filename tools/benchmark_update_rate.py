@@ -16,10 +16,10 @@ at the end equal what the writers saw commit.
 With --url it measures that server instead (PostgreSQL, or a running RamSQL);
 the tables update_rate_* are created there and dropped at the end.
 
-The server it starts gets as many row slots per table as the largest table
-has rows (--rows; the server's default is 4,096) and twice as many version
-slots. Updates take no row slot. They need one version slot per row and one
-per update not yet published, so the load would run with rows + writers.
+The server it starts plans each of the four tables at its own size
+(--table-rows; by default a table holds 4,096 rows), with twice as many
+version slots. Updates take no row slot. They need one version slot per row
+and one per update not yet published, so rows + writers would do.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_mixed_concurrency import serve
 
-CUSTOMERS, STORES, CHUNK = 20000, 200, 10000
+CUSTOMERS, STORES, SIDE, CHUNK = 20000, 200, 1000, 10000
 TABLES = ('update_rate_sales', 'update_rate_customers', 'update_rate_stores', 'update_rate_side')
 READS = (
     'SELECT s.store_id, COUNT(*), SUM(s.amount) FROM update_rate_sales s GROUP BY s.store_id',
@@ -67,7 +67,7 @@ def load(psycopg, conn, rows):
         for low in range(0, CUSTOMERS, CHUNK):
             db.execute(f'INSERT INTO update_rate_customers SELECT i, i % 5, 0 FROM generate_series({low}, {low + CHUNK - 1}) i')
         db.execute(f'INSERT INTO update_rate_stores SELECT i, i % 8 FROM generate_series(0, {STORES - 1}) i')
-        db.execute('INSERT INTO update_rate_side SELECT i, 0 FROM generate_series(0, 999) i')
+        db.execute(f'INSERT INTO update_rate_side SELECT i, 0 FROM generate_series(0, {SIDE - 1}) i')
         return int(db.execute(TOTAL).fetchone()[0])
 
 
@@ -77,7 +77,7 @@ def percentile(ordered, share):
 
 def phase(psycopg, conn, rows, kinds, readers, writers, seconds, opening):
     """`writers` clients update the tables of `kinds` in turn."""
-    spans = dict(sales=rows, customers=CUSTOMERS, side=1000)
+    spans = dict(sales=rows, customers=CUSTOMERS, side=SIDE)
     lock = threading.Lock()
     done = {kind: 0 for kind in kinds}
     latencies, read_latencies = [], []
@@ -132,8 +132,8 @@ def phase(psycopg, conn, rows, kinds, readers, writers, seconds, opening):
 
 
 def capacity(rows):
-    """Row slots for the largest table, and work rows for joins with the largest dimension."""
-    return ('--rows', str(max(rows, CUSTOMERS)), '--work-rows', '65536')
+    """Row slots of each table in the order load() creates them, and work rows for joins with the customers."""
+    return ('--table-rows', f'{rows},{CUSTOMERS},{STORES},{SIDE}', '--work-rows', '65536')
 
 
 @contextmanager
