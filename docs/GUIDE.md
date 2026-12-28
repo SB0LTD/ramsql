@@ -266,6 +266,7 @@ unmodified plain/custom dumps and restores in both directions.
 This serves PostgreSQL:5432, MySQL:3306 and TDS:1433 from one store. MySQL/TDS
 use database `ramsql`; in insecure-local mode the password is empty and usernames
 do not create roles. With credentials and TLS, logins bind catalog roles.
+The MySQL port reads [MySQL 8 SQL](MYSQL_DIALECT.md).
 There is no Oracle, SQLite, DB2 or other dialect endpoint in 0.5.1.
 
 Implemented SQL includes typed CRUD/RETURNING, primary keys, defaults/generated
