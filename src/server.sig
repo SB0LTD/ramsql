@@ -1251,6 +1251,16 @@ const Client = struct {
         return false;
     }
 
+    /// The current request's response is written in parts: more follows once
+    /// the part before it is sent.
+    fn continuingResponse(self: *const Client) bool {
+        return switch (self.protocol) {
+            .postgres => self.session.postgres.continuingResponse(),
+            .mysql => false,
+            .mssql => self.session.mssql.continuing(),
+        };
+    }
+
     fn sessionDeadline(self: *const Client) ?i64 {
         if (self.protocol != .postgres or self.connection.blocked() or self.closing) return null;
         // Like PostgreSQL, a COPY socket read defers ordinary transaction
@@ -1266,8 +1276,7 @@ const Client = struct {
     }
 
     fn pollResultStream(self: *Client, now: i64) void {
-        if (self.protocol != .postgres or !self.connection.resultStreamActive() or
-            !self.session.postgres.continuingResponse()) return;
+        if (!self.connection.resultStreamActive() or !self.continuingResponse()) return;
         lockStore();
         defer unlockStore();
         self.connection.store.now_ns = now;
@@ -1389,8 +1398,11 @@ const Client = struct {
         return 1;
     }
 
+    /// Work that runs on without socket input: the rest of a simple Query,
+    /// or of a TDS request (its later statements, its rows, a parked one).
     fn queuedSimpleQuery(self: *const Client) bool {
-        return self.protocol == .postgres and self.session.postgres.queuedSimpleQuery();
+        if (self.protocol == .postgres) return self.session.postgres.queuedSimpleQuery();
+        return self.protocol == .mssql and self.session.mssql.continuing();
     }
 
     fn dispatch(self: *Client) !void {
@@ -1499,7 +1511,7 @@ const Client = struct {
             // A reactor serving this connection alone loses nothing by
             // waiting in place, and saves the two thread handoffs.
             if (current_reactor) |here| if (group_flusher.started and here.waker.opened() and here.set_len > 1 and reply.consumed != 0 and
-                !self.queuedSimpleQuery() and !(self.protocol == .postgres and self.session.postgres.continuingResponse()) and
+                !self.queuedSimpleQuery() and !self.continuingResponse() and
                 persistence.durable.load(.seq_cst) < target and !persistence.flush_failed.load(.acquire))
             {
                 self.commit_wait = target;
@@ -1516,7 +1528,7 @@ const Client = struct {
             // were durable. Hold it until they are, as a commit's own reply
             // is held (parked when the reactor has other clients).
             if (current_reactor) |here| if (group_flusher.started and here.waker.opened() and here.set_len > 1 and reply.consumed != 0 and
-                !self.queuedSimpleQuery() and !(self.protocol == .postgres and self.session.postgres.continuingResponse()))
+                !self.queuedSimpleQuery() and !self.continuingResponse())
             {
                 self.commit_wait = seen;
                 self.pending_reply = reply;
@@ -1600,7 +1612,7 @@ const Client = struct {
         if (reply.cancel) |key| cancelBackend(key);
         if (reply.consumed != 0) {
             self.consume(reply.consumed);
-        } else if (reply.written == 0 and self.input_len == self.input.len) return error.RequestTooLarge;
+        } else if (reply.written == 0 and self.input_len == self.input.len and !self.queuedSimpleQuery()) return error.RequestTooLarge;
         self.output_len += reply.written;
         self.closing = reply.close;
         if (reply.start_tls and !reply.close) {
@@ -1705,7 +1717,50 @@ const Client = struct {
         // The second check: this statement has run for 60 ms.
         self.peer_checks +|= 1;
         if (self.peer_checks > 1) if (current_reactor) |here| here.lendClients();
+        if (self.protocol == .mssql) return self.attentionArrived();
         return tcp.peerClosed(self.socket) and !self.terminateQueued();
+    }
+
+    /// The client of a running TDS statement sent an Attention, or is gone:
+    /// either ends the statement. An Attention comes on the connection
+    /// itself, behind the request, so the input is read here (peerGone's
+    /// timing). The session copied its request before it ran anything: the
+    /// input can move.
+    fn attentionArrived(self: *Client) bool {
+        if (self.input_len == self.input.len) return tcp.peerClosed(self.socket) or self.noteAttention();
+        if (self.transport) |transport| {
+            _ = transport.receive(self.socket) catch return true;
+            self.pullTls(transport) catch return true;
+            if (transport.peer_closed) return true;
+        } else {
+            if (self.input_start != 0) {
+                std.mem.copyForwards(u8, self.input[0..self.input_len], self.input[self.input_start..][0..self.input_len]);
+                self.input_start = 0;
+            }
+            const received = tcp.recv(self.socket, self.input[self.input_len..]) catch return true;
+            if (received) |count| {
+                if (count == 0) return true;
+                self.input_len += count;
+            }
+        }
+        return self.noteAttention();
+    }
+
+    /// Whether a whole Attention packet (type 6) is in the input, behind
+    /// the packets before it. The session is told: it ends the request
+    /// quietly and answers the packet when it reaches it.
+    fn noteAttention(self: *Client) bool {
+        var rest = self.input[self.input_start..][0..self.input_len];
+        while (rest.len >= 8) {
+            const size = std.mem.readInt(u16, rest[2..4], .big);
+            if (size < 8 or size > rest.len) return false;
+            if (rest[0] == 6) {
+                self.session.mssql.noteAttention();
+                return true;
+            }
+            rest = rest[size..];
+        }
+        return false;
     }
 
     /// A client that sent Terminate before closing (a fire-and-forget
@@ -2089,7 +2144,7 @@ const Client = struct {
     /// unsent output, no lock wait, not closing, plaintext. Its wait set
     /// entry (read interest only) is what a full pass would build.
     fn settled(self: *const Client) bool {
-        if (self.protocol == .postgres and self.session.postgres.continuingResponse()) return false;
+        if (self.continuingResponse()) return false;
         return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and self.commit_wait == 0 and
             self.output_len == 0 and !self.blocked and !self.closing and (if (self.transport) |transport| transport.quiescent() else true);
     }
@@ -2100,7 +2155,7 @@ const Client = struct {
     /// with kernel-side plans.
     fn movable(self: *const Client) bool {
         if (self.closing or self.upgrade != null or mapped_local_plans.len != 0) return false;
-        if (self.protocol == .postgres and (self.session.postgres.continuingResponse() or self.session.postgres.queuedSimpleQuery())) return false;
+        if (self.continuingResponse() or self.queuedSimpleQuery()) return false;
         return if (self.transport) |transport| transport.established() else true;
     }
 
@@ -2251,7 +2306,7 @@ const Client = struct {
             self.touched = pass_clock;
             return false;
         }
-        const continuing_query = self.protocol == .postgres and self.session.postgres.continuingResponse();
+        const continuing_query = self.continuingResponse();
         const more_input = frames == 32 and self.input_len != 0;
         self.releaseIdlePages();
         return !self.blocked and self.output_len == 0 and (more_input or continuing_query or self.queuedSimpleQuery());
@@ -4289,6 +4344,8 @@ const Reactor = struct {
                             pollWorkerInterrupts(client, client.connection.id);
                         if (!client.blocked) continue;
                         if (cluster_options.database_cluster) client.connection.store.now_ns = now;
+                        // A TDS client cancels on its own connection.
+                        if (client.protocol == .mssql and client.noteAttention()) client.connection.requestCancel();
                         if (!client.connection.wakeReady()) continue;
                         var position = woken_count;
                         while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1)
@@ -6633,6 +6690,7 @@ fn runServer(requested: Options) !void {
         for (clients[0..options.max_clients], 0..) |*client, index| {
             if (client.socket == tcp.invalid_socket or !client.blocked) continue;
             if (options.database_cluster) client.connection.store.now_ns = now;
+            if (client.protocol == .mssql and client.noteAttention()) client.connection.requestCancel();
             if (!client.connection.wakeReady()) continue;
             var position = woken_count;
             while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1) woken[position] = woken[position - 1];
