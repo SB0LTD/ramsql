@@ -57,6 +57,7 @@ import argparse
 import base64
 import datetime
 import decimal
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -201,6 +202,8 @@ def run_dbapi(table, connect, mark, error_number, bulk=None, set_timeout=None, e
             holder = connect(False)
             holder.cursor().execute(f"UPDATE {table} SET ratio = 1 WHERE id = 1")
             set_timeout(db, 1)
+            cursor.close()
+            cursor = db.cursor()  # pyodbc gives the timeout to new cursors only
             started = time.monotonic()
             out["canceled"] = failure(f"UPDATE {table} SET ratio = 2 WHERE id = 1") is not None and time.monotonic() - started < 20
             set_timeout(db, 0)
@@ -1088,12 +1091,17 @@ def compare(driver, answers, reference):
 
 def run_driver(name, target, directory, reference):
     table = f"tds_clients_{re.sub('[^a-z]', '', name.lower())}_{os.getpid()}"
+    # The Python drivers run in this process, where one that never returns
+    # would hold the whole job: say where it stands, and end.
+    faulthandler.dump_traceback_later(900, exit=True)
     try:
         version, answers = DRIVERS[name](target, table, directory)
     except Skipped as reason:
         return {"status": "skipped", "reason": str(reason)}
     except Exception as error:  # noqa: BLE001 (a driver's own exception type)
         return {"status": "failed", "reason": f"{type(error).__name__}: {error}"[:3000]}
+    finally:
+        faulthandler.cancel_dump_traceback_later()
     steps = compare(name, answers, reference)
     failed = [step for step, state in steps.items() if state.startswith("failed")]
     return {"status": "failed" if failed else "passed", "version": version, "steps": steps}
