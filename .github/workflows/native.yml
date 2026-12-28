@@ -404,6 +404,9 @@ jobs:
       - name: Keep compressed columns through COPY, replay, backup and checkpoint
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_compression.py
+      - name: Reopen every catalog class from a checkpoint
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
+        run: python tools/test_checkpoint_catalog.py
       - name: Test durable PostgreSQL database routing, isolation and restart
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_database_cluster.py

@@ -528,7 +528,7 @@ See [reproduction commands](../benchmarks/production-20261026/README.md) and
 
 ## Build, test and review
 
-Use the complete [Sig 0.6.12 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.12-zig0.17.0.0d06e29).
+Use the complete [Sig 0.7.1 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.7.1-zig0.18.0.496e03f).
 `sig build` resolves ZPM through its immutable archive and SHA-256 pin.
 Prepare the pinned public runtime/build support from
 [`toolchains/sig-runtime.json`](../toolchains/sig-runtime.json) first. This verifies
@@ -537,7 +537,7 @@ compiler/toolchain untouched. Only the selected library and build-support trees
 are extracted; compiler repository test fixtures are not package dependencies.
 
 ```sh
-python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.12/lib \
+python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.7.1/lib \
   --output .sig-cache/prepared-sdk
 export SIG_LIB_DIR="$PWD/.sig-cache/prepared-sdk/lib"
 ```

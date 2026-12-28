@@ -19,6 +19,12 @@ Built with Sig 0.7.1.
 - A database that held only plain tables, one of them with a storage setting
   such as `fillfactor`, did not open again after `CHECKPOINT`. Its data is
   intact: this version opens it.
+- One element or a slice of an aggregate's array, such as
+  `(array_agg(x ORDER BY y))[1]`, was refused as a nested aggregate call. An
+  element of an array column named like an aggregate or window function, such as
+  `rank[1]`, was refused too.
+- SQL Server clients that use FreeTDS (pymssql, PHP, Ruby) were disconnected when
+  a statement did not fit in one packet, about 2,000 characters.
 
 **Reads and writes together**
 
