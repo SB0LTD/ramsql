@@ -49,8 +49,9 @@ engine: the T-SQL dialect and its catalog):
              transaction manager requests, sp_executesql [codec]
   SqlClient  RESETCONNECTION on a pooled connection, transaction manager
              requests, sp_executesql [codec]; SqlBulkCopy first runs a batch
-             with @variables, sys.all_columns, dynamic EXEC and
-             sp_tablecollations_100 [engine; see KNOWN_GAPS]
+             with @@TRANCOUNT, the columns under SET FMTONLY ON (from
+             version 7 on through @variables, sys.all_columns and dynamic
+             EXEC) and sp_tablecollations_100 [codec]
 """
 import argparse
 import base64
@@ -111,9 +112,7 @@ STEPS = {
     "Microsoft.Data.SqlClient": COMMON + CANCEL + ("output", "pooled", "bulk"),
 }
 # Reported as gaps, never as passed; anything else that differs is a failure.
-KNOWN_GAPS = {
-    ("Microsoft.Data.SqlClient", "bulk"): "SqlBulkCopy's metadata batch uses dynamic EXEC and sp_tablecollations_100",
-}
+KNOWN_GAPS = {}
 
 
 class Skipped(Exception):

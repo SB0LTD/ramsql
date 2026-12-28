@@ -385,6 +385,13 @@ of them, each a bound plan plus up to 256 bytes of statement text). They let
 a client that cycles through its set of prepared lookups skip parsing and
 binding (OPERATIONS.md).
 
+The metadata has room for one protocol session, whichever the client speaks;
+PostgreSQL's (about 1.1 MiB) sets the size. By its declarations, a TDS session
+takes about 1.04 MB: the request 262,144 bytes, its text 131,072, parameter
+text 131,072, one statement with its values 65,536, working memory 131,072,
+2,100 parameters 75,600, prepared statements and cursors 75,304, and the
+result's column descriptions 141,792. Pages are touched on first use.
+
 The result region also holds `result_value_bytes_per_client`
 (`--max-value-bytes`) for the out-of-line values of one result, and the
 response buffer twice that; both are included in the two figures above.
