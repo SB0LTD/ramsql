@@ -67,7 +67,7 @@ async function socialCards() {
   const file = `og-benchmarks-${run}.jpg`;
   for (const old of fs.readdirSync(pub)) if (/^og-benchmarks-.*\.jpg$/.test(old) && old !== file) fs.unlinkSync(path.join(pub, old));
   const s = await shot('og-bench.html', file, { w: 1200, h: 630, type: 'jpeg', quality: 84, ready: true });
-  const description = `RamSQL ${s.version} vs the fastest of IRDB and PostgreSQL, a fresh verified answer every execution: ` +
+  const description = `RamSQL ${s.version} vs the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse, a fresh verified answer every execution: ` +
     s.lines.map(l => `${l.label} ${l.x}×`).join(', ') + `. Public CI run ${run}.`;
   const alt = `RamSQL ${s.version} cache-proof benchmark results: ` + s.lines.map(l => `${l.label} ${l.x}x`).join(', ');
   const html = path.join(pub, 'benchmarks/index.html');

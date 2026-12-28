@@ -50,9 +50,9 @@ documentation and is not shipped in release archives.
 
 ## 5. Current status and evidence
 
-> **0.5.0 update.** The site now shows 0.5.0 with download links to the
-> v0.5.0 release, labels every benchmark number with the binary it measured
-> (0.4.9 or 0.4.8; `/benchmarks` reads `ramsql_version` from each summary),
+> **0.5.1 update.** The site shows 0.5.1 with download links to the v0.5.1
+> release. Every benchmark number comes from one dbMeter run (52149012919) on
+> the 0.5.1 release source (`/benchmarks` reads `ramsql_version` from each summary). It
 > says PostgreSQL compatibility is partial and MySQL/SQL Server experimental,
 > and no longer calls RamSQL alpha. The table below is the earlier audit.
 

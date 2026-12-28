@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1"><img alt="Release 0.5.1" src="https://img.shields.io/badge/release-0.5.1-7b5cff?style=flat-square"></a>
-  <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof, measured on 0.4.9: 4.18x IRDB" src="https://img.shields.io/badge/cache--proof%20(0.4.9)-4.18%C3%97%20IRDB-3dffa8?style=flat-square"></a>
+  <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof BI: at least 2.4x the fastest rival" src="https://img.shields.io/badge/cache--proof%20BI-2.4%C3%97%2B%20fastest%20rival-3dffa8?style=flat-square"></a>
   <img alt="Heap allocators: 0" src="https://img.shields.io/badge/heap%20allocators-0-38e8ff?style=flat-square">
   <img alt="Written in Sig" src="https://img.shields.io/badge/written%20in-Sig-ff4ecd?style=flat-square">
   <a href="LICENSE"><img alt="License: source-available" src="https://img.shields.io/badge/license-source--available-8b93a7?style=flat-square"></a>
@@ -28,32 +28,35 @@ memory you grant it. Clients connect over the PostgreSQL wire protocol.
 
 Every number below comes from public CI in [dbMeter](https://github.com/benor1470/dbMeter),
 the reviewers' own benchmark harness. Each engine runs on the same GitHub Actions runner,
-every answer is checked, and one wrong answer voids the run. Each table names the
-binary it measured: these runs used the 0.4.9 and 0.4.8 releases.
+every answer is checked, and one wrong answer voids the run. All of them measured
+RamSQL 0.5.1 in one [CI run](https://github.com/benor1470/dbMeter/actions/runs/52149012919).
 
-**Cache-proof BI suite: RamSQL 0.4.9** ([CI run](https://github.com/benor1470/dbMeter/actions/runs/47993573496) ·
-[full results](https://ramsql.com/benchmarks)). Fourteen BI query templates are drawn
-at random, each with fresh parameters and an independently verified answer, so no
-result cache can help.
+**Cache-proof BI suite** ([full results](https://ramsql.com/benchmarks)). Fourteen BI
+query templates are drawn at random, each with fresh parameters and an independently
+verified answer, so no result cache can help. PostgreSQL is tuned for the machine, IRDB
+is shown in the faster of its two setups, and DuckDB runs inside the test client,
+without a network.
 
-| Queries/s, 1M sales rows | RamSQL | IRDB 1.10.821 | PostgreSQL 18.3 | vs fastest |
-| --- | ---: | ---: | ---: | ---: |
-| BI mix, 8 clients | **1,293** | 309 | 19 | **4.18×** |
-| BI mix, 1 client | **656** | 203 | 12 | **3.23×** |
-| 48 clients on 4 vCPUs | **1,292** | 326 | 44 | **3.96×** |
-| Skewed data, 8 clients | **1,273** | 284 | 17 | **4.48×** |
-| 4M rows, 8 clients | **238** | 98 | 5.6 | **2.44×** |
+| Queries/s | RamSQL | IRDB 1.10.821 | DuckDB 2.0.1 | ClickHouse 26.8 | PostgreSQL 18.3 | vs fastest |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mix, 1M rows, 1 client | **377** | 155 | 146 | 52 | 32 | **2.43×** |
+| Mix, 1M rows, 8 clients | **660** | 240 | 229 | 77 | 61 | **2.75×** |
+| 48 clients on 4 vCPUs | **931** | 266 | 250 | 76 | 79 | **3.50×** |
+| Skewed data, 8 clients | **1,193** | 266 | 301 | 87 | 76 | **3.97×** |
+| 4M rows, 8 clients | **341** | 139 | 110 | 42 | 27 | **2.46×** |
 
-**Reviewer BI queries: RamSQL 0.4.8** ([CI run](https://github.com/benor1470/dbMeter/actions/runs/47901464317)).
-These are the reviewers' original queries with 8 clients. IRDB has its result cache on.
+**Reviewer BI queries.** These are the reviewers' original queries with 8 clients. IRDB
+has its result cache on. The full mix (2M rows) compares RamSQL's slowest trial with
+IRDB's fastest.
 
 | Case | RamSQL | Fastest reference | Ratio |
 | --- | ---: | ---: | ---: |
-| Full 19-query BI mix | **2,485 q/s** | 86 (IRDB) | **28.7×** |
-| Sales mix, 1M rows | **6,142 q/s** | 435 (IRDB) | **14.1×** |
-| Sales mix, 5M rows | **692 q/s** | 85 (IRDB) | **8.1×** |
-| Primary-key lookup, 1M rows | **880,195 q/s** | 169,229 (PostgreSQL) | **5.2×** |
-| Top-N sort, 1M rows | **4,707 q/s** | 38 (IRDB) | **124×** |
+| Full 19-query BI mix | **1,718 q/s** | 78 (IRDB) | **21.9×** |
+| Sales mix, 1M rows | **4,622 q/s** | 344 (IRDB) | **13.4×** |
+| Sales mix, 5M rows | **737 q/s** | 94 (IRDB) | **7.8×** |
+| Primary-key lookup, 1M rows | **600,510 q/s** | 122,162 (PostgreSQL) | **4.9×** |
+| Filtered scan, 1M rows | **3,988 q/s** | 679 (IRDB) | **5.9×** |
+| Top-N sort, 1M rows | **4,350 q/s** | 39 (IRDB) | **112×** |
 
 Benchmarks are finite measurements on recorded hardware and versions; read the
 evidence for the release you evaluate.
@@ -79,19 +82,19 @@ Sig gives every buffer a declared size, so RamSQL can compute its exact memory p
 before it starts and then never ask the operating system for more.
 
 ```sh
-ramsql --machine-capacity --memory-budget 8589934592 --os-headroom 1073741824 \
-  --table-rows 1000000,131072,... --work-rows 262144 --max-clients 56 --workers 4
+ramsql --machine-capacity --memory --table-rows 1000000,131072,... \
+  --work-rows 262144 --max-clients 56 --workers 4 ...
 ```
 
 ```jsonc
-{ // excerpt, RamSQL 0.4.9 sized for the 1M-row BI schema
-  "available_physical": 15559868416,
-  "process_budget_bytes": 8589934592,
-  "backing_bytes": 5752162320,
+{ // excerpt, RamSQL 0.5.1 sized for the 1M-row BI schema
+  "available_physical": 15657308160,
+  "process_budget_bytes": 14611037440,
+  "backing_bytes": 1032312352,
   "query_workspace_bytes": 1019215872,
-  "client_metadata_bytes": 77701120,
-  "startup_region_bytes": 6885781504,   // 6.9 GB charged at startup...
-  "startup_fits": true,                 // ...inside the 8 GiB grant
+  "client_metadata_bytes": 87554880,
+  "startup_region_bytes": 2206523392,   // 2.2 GB charged at startup...
+  "startup_fits": true,                 // ...inside the 14.6 GB budget
   "pressure": false,
   "read_workers": 4
 }
