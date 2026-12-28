@@ -57,6 +57,9 @@ def main():
     with Server(binary, max_clients=2, extra_arguments=options) as server:
         client = PG(server.raw())
         try:
+            # An index over 150,000 rows takes several seconds in a checked
+            # build on a small machine; the client's 3 s are for short answers.
+            client.sock.settimeout(60)
             client.startup()
 
             def one(sql, *values):
