@@ -8,7 +8,8 @@
 //!   SQL machinery, and times it;
 //! - checks that both produce the same answer;
 //! - reports ns/row and scan bytes/row of each, and the ratio.
-//! Usage: ramsql-scan-oracle subset|full|filter [repeat]. Memory: OS pages.
+//! Usage: ramsql-scan-oracle subset|full|filter [repeat] [query|all]
+//! [rows|batch] (batch: folds go a zone at a time, scan_batch.sig). Memory: OS pages.
 const std = @import("std");
 const sql = @import("sql");
 const sig = @import("sig");
@@ -804,7 +805,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (try args.next()) |text| {
         const n = @min(text.len, only_buffer.len);
         @memcpy(only_buffer[0..n], text[0..n]);
-        only = only_buffer[0..n];
+        // `all` runs every query, for the argument after it.
+        if (!std.mem.eql(u8, only_buffer[0..n], "all")) only = only_buffer[0..n];
+    }
+    // `rows` keeps every fold row by row, `batch` folds a zone at a time.
+    if (try args.next()) |text| {
+        if (std.mem.eql(u8, text, "rows")) {
+            db.workspace.query.batch_min_rows = std.math.maxInt(usize);
+        } else if (std.mem.eql(u8, text, "batch")) {
+            db.workspace.query.batch_min_rows = 0;
+        } else return error.UnknownFoldMode;
     }
     const facts: usize = if (full) 5_000_000 else 1_000_000;
     var budgets: [16]DB.TableBudget = @splat(.{ .rows = 1, .versions = 2 });

@@ -362,6 +362,9 @@ jobs:
       - name: Require thousands of tables and 1600-column tables in table and schema memory
         if: matrix.lane == 'durability'
         run: python tools/test_wide_schema.py
+      - name: Require a planned large table to cost what it holds, and its indexes when created
+        if: matrix.lane == 'durability'
+        run: python tools/test_large_table_memory.py
 
       - name: Test durable commits, process crashes, corruption and offline restore
         if: matrix.lane == 'durability'

@@ -119,7 +119,8 @@ up to a power of two). Write sets, overlay and cursor rows are carved from the
 storage region that `backing_bytes` reports. The overlay covers
 `max(--tx-writes, min(largest table rows, --transaction-bytes / 8))` rows,
 because a record never exceeds the change buffer and spends at least 8 bytes
-per row. A transaction that writes
+per row. A `--memory` server replays nothing and plans the smallest overlay: at
+32,000,000 rows the full one was 1.6 GB. A transaction that writes
 large-object pages stays within `-Dtx-writes` entries.
 
 The change buffer must hold a transaction's whole encoded change record:
@@ -489,6 +490,14 @@ database (each database of a `--database-cluster` too) binds two regions:
   total; a region too small for the table slots and one table of
   `-Dcolumns` columns is a startup error.
 
+Index runs of 4 MiB and more (one index of a table of about 120,000 rows)
+are not part of the default `--table-memory`: when such an index is created
+its run takes pages of its own, charged to the memory budget and returned
+when the index or table goes, and so does the second copy of a large table
+that `CREATE INDEX` makes while it runs. If the budget cannot hold them the
+statement fails with 53200 and nothing changes. An explicit
+`--table-memory` is one arena for everything, large indexes included.
+
 Both regions are reserved address space: pages become resident as tables
 use them, and `--capabilities` reports `table_memory_bytes`,
 `schema_memory_bytes`, `new_table_bank_bytes` and `full_table_bank_bytes`.
@@ -542,6 +551,43 @@ hold full-width rows: at 1,600 columns an 8 MiB stack overflowed on a
 PL/pgSQL call and a row trigger, while 136 MiB ran them and ended twelve
 levels of recursion over 1,600-column subqueries with 54001 (stack depth
 limit exceeded).
+
+## A large table, byte by byte
+
+What one row costs in a table of 32,000,000 rows with versions
+`rows + 65,536` and no secondary index. The example is the benchmark's fact
+table (8 columns: 2 BIGINT, 5 INT, 1 DATE; `-Dcolumns=9`, typed rows,
+`--memory`). These are layout calculations, not measurements.
+
+| part | bytes per row | at 32M rows | when |
+| --- | ---: | ---: | --- |
+| version (48 bytes; 32 with `-Dcompact-version-stamps`) | 48.1 | 1.54 GB | start |
+| row slot | 16 | 0.51 GB | start |
+| row index and key index (4-byte slots, powers of two at most half full) | 16.8 | 0.54 GB | start |
+| live flag of the scan projection | 1 | 0.03 GB | start |
+| statement row references | 16 | 0.51 GB | start |
+| packed row (7 words) | 56.1 | 1.80 GB | CREATE TABLE |
+| scan projection (8 bytes per compiled column; about 20 of the 72 are ever written, because values are kept at 1, 2 or 4 bytes) | 72 | 2.30 GB | CREATE TABLE |
+| block presence filters (a half byte per compiled column) | 4.5 | 0.14 GB | CREATE TABLE |
+| non-NULL bits (one per column) | 1.1 | 0.04 GB | CREATE TABLE |
+| zone maps | 0.14 | 0.01 GB | CREATE TABLE |
+| **total per row** | **about 232** | **7.4 GB** | |
+
+Parts that do not grow with the rows, at the benchmark's settings
+(`--max-clients 56 --workers 4 --work-rows 262144 --result-rows 32768`):
+statement workspace 1.02 GB, cursor pool 0.68 GB, client metadata 0.09 GB,
+value heap and scratch 0.08 GB, write sets 0.03 GB. The whole is about
+9.3 GB charged. Less is resident: the unwritten parts of the projection
+(1.7 GB), the cursor pool and most of the workspace stay untouched.
+
+Each secondary index adds about 35 bytes per version (1.1 GB at 32M), and
+creating one holds a second copy of the table's bank (2.6 GB) while it runs.
+
+Two parts are gone since 0.5.1, which is why 32,000,000 rows did not start on
+a machine with 15.6 GB: room for eight indexes on every planned table (282
+bytes per row, 9.0 GB) and the replay overlay of a server that never replays
+(1.6 GB, all of it written at startup).
+`tools/test_large_table_memory.py` holds the plan to 136 bytes per row.
 
 ## Typed row storage
 
