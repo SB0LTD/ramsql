@@ -294,6 +294,7 @@ modes write no events.
 | `shutdown` | info (error when the server stopped on an error) | reason (the shutdown request's source after a graceful stop, `stopped`, or the error), uptime_s; written when the serving loop returns, before `ramsql: shutdown complete`. A second signal, SIGKILL or a crash writes none |
 | `auth_success` | info (debug for `trust` logins of `--insecure-local`) | role, database, client_addr, client_port, method (scram-sha-256, caching_sha2_password, sql_login, trust), protocol |
 | `auth_failure` | warning | the same fields; PostgreSQL wrong passwords, unknown roles and roles refused after the password (NOLOGIN, CONNECTION LIMIT, no CONNECT); MySQL and TDS logins the server refused |
+| `auth_timeout` | warning | client_addr, client_port (absent while the startup packet is still incomplete), protocol, suppressed (others folded into this line: at most one line per second): a connection was closed because its login took too long. Connections that never sent a byte before the startup packet are not reported |
 | `connection_rejected` | warning | reason (`connection_limit`, `memory_limit` or the admission error), protocol, max_connections, suppressed (refusals folded into this line: at most one line per second) |
 | `checkpoint_begin` | info | mode (inline_rotation, background), wal_sequence, image_rows (inline) |
 | `checkpoint_publish` | info | generation, duration_ms, stall_ms (time writers waited: the whole rotation inline; the cut and the final hand-off with the worker) |
@@ -447,7 +448,15 @@ Non-loopback listeners admit remote clients, so:
   handshake, TDS PRELOGIN/LOGIN7) N ms after it took a client slot, even if
   it keeps sending bytes. Connections waiting in the pre-startup queue (and
   TLS handshakes) keep their shorter admission deadline of
-  `min(--idle-ms, 1000)` ms.
+  `min(--idle-ms, 1000)` ms. Time in which the server itself was too busy to
+  read the client's answer is not counted. The client is told before the
+  connection closes, also when only part of its startup packet arrived:
+  PostgreSQL clients get FATAL `57014` `canceling authentication due to
+  timeout`, MySQL clients error 1043 (`08S01`) `Bad handshake`, TDS clients
+  error 17830. (PostgreSQL itself writes these words to its log only and
+  closes without a message.) Nothing is sent during an unfinished TLS
+  handshake, before the first byte on a TLS listener, or to a client that
+  does not read: the server never waits to deliver the message.
 - On Windows every listener sets `SO_EXCLUSIVEADDRUSE`: no other process can
   bind the same port and address, not even with `SO_REUSEADDR` or a more
   specific address under a wildcard. A second server on a live port fails with
@@ -464,7 +473,14 @@ milliseconds. It defaults to zero and supports `SET LOCAL`, `SHOW` and `RESET`.
 A nonzero value starts after `ReadyForQuery` in an open or failed transaction
 block. Expiry rolls the transaction back, releases its locks, sends fatal
 SQLSTATE `25P03`, and closes the connection. Running and lock-waiting statements
-use their own limits. `--idle-ms` remains a separate server-side socket limit.
+use their own limits. `--idle-ms` remains a separate server-side socket limit:
+a PostgreSQL session it ends gets FATAL `57P05` `terminating connection due to
+idle-session timeout`, MySQL and TDS sessions are closed without a message.
+
+A CancelRequest (`PQcancel`, Ctrl-C in psql, `pg_cancel_backend`) ends a
+running statement with `57014`, with or without a `statement_timeout`. One that
+arrives while the statement still waits for its turn behind another writer
+takes effect as soon as the statement begins.
 
 PostgreSQL `transaction_timeout` starts at the beginning of an explicit or
 implicit engine transaction. It runs during execution, lock waits and time
