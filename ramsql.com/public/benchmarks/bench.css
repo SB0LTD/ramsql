@@ -21,8 +21,8 @@
 .evidence{white-space:nowrap;padding:9px 18px;font-size:14px}
 .scroll-x{overflow-x:auto;margin:0 30px}
 .bench table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
-.bench th{text-align:left;color:var(--mut);font-weight:500;font-size:13px;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
-.bench td{padding:10px 12px;border-bottom:1px solid rgba(255,255,255,.04);white-space:nowrap}
+.bench th{text-align:left;color:var(--mut);font-weight:500;font-size:13px;padding:10px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
+.bench td{padding:10px 9px;border-bottom:1px solid rgba(255,255,255,.04);white-space:nowrap}
 .bench .num{text-align:right}
 .bench td strong{font-size:15px}
 .bench h3{font-size:14px;font-weight:600;margin:22px 30px 8px}

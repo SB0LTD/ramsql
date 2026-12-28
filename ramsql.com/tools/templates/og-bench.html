@@ -32,7 +32,7 @@ h1{margin-top:24px;font-size:60px;line-height:1.02;font-weight:800;letter-spacin
   <div class="foot" id="foot"></div>
 </div>
 <script>
-const NAMES = { postgres: 'PostgreSQL', irdb: 'IRDB', 'irdb-nocache': 'IRDB' };
+const NAMES = { postgres: 'PostgreSQL', irdb: 'IRDB', 'irdb-nocache': 'IRDB', duckdb: 'DuckDB', clickhouse: 'ClickHouse' };
 const PICK = [['mix', 8, 'BI mix'], ['concurrency', 48, '48 clients'], ['skew', 8, 'Skewed data'], ['scale', 8, '4M rows'], ['mix', 1, 'Single client']];
 const n = v => v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1);
 (async () => {
@@ -45,16 +45,16 @@ const n = v => v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1);
     if (!row || row.ratio_to_fastest === undefined) continue;
     const us = row.engines.ramsql.median_qps;
     const [refKey, ref] = Object.entries(row.engines).filter(([k]) => k !== 'ramsql').sort((a, b) => b[1].median_qps - a[1].median_qps)[0];
-    lines.push({ label, clients, us, ref: ref.median_qps, refName: NAMES[refKey] || refKey, x: row.ratio_to_fastest });
+    lines.push({ label, clients, us, ref: ref.median_qps, refName: NAMES[refKey] || refKey, x: us / ref.median_qps });
   }
   const first = lines[0], any = suites[index.suites[0]];
   document.getElementById('ver').textContent = any.ramsql_version;
-  document.getElementById('h').innerHTML = `<span class="g">${first.x.toFixed(2)}&times;</span> faster than ${first.refName}`;
+  document.getElementById('h').innerHTML = `<span class="g">${first.x.toFixed(2)}&times;</span> the fastest of four rivals`;
   document.getElementById('rows').innerHTML = lines.map(l => `<div class="row"><div class="n">${l.label}<small>${n(l.us)} vs ${n(l.ref)} q/s &middot; ${l.refName}</small></div>
     <div class="bars"><div class="bar us" style="width:100%"></div><div class="bar" style="width:${Math.max(1.5, 100 * l.ref / l.us).toFixed(1)}%"></div></div><div class="x">${l.x.toFixed(2)}&times;</div></div>`).join('');
   const run = (index.run_url || '').split('/').pop();
   const day = new Date(index.published.replace(' UTC', 'Z').replace(' ', 'T')).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
-  document.getElementById('foot').textContent = `Same GitHub runner · PostgreSQL ${(String(any.postgres_image).match(/[0-9][0-9.]*/) || ['?'])[0]} · IRDB with cache · 3 × 60 s trials · run ${run} · ${day}`;
+  document.getElementById('foot').textContent = `Same GitHub runner · PostgreSQL ${(String(any.postgres_image).match(/[0-9][0-9.]*/) || ['?'])[0]} · IRDB · DuckDB · ClickHouse · 3 × 60 s trials · run ${run} · ${day}`;
   window.ogSummary = { run, version: any.ramsql_version, lines: lines.map(l => ({ label: l.label, clients: l.clients, x: +l.x.toFixed(2) })) };
   await document.fonts.ready;
   document.body.dataset.ready = '1';
