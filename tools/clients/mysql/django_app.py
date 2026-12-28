@@ -3,14 +3,21 @@ of tools/test_mysql_clients.py. Arguments: HOST PORT USER PASSWORD DATABASE.
 Prints one "name<TAB>value" line for each observation."""
 import datetime
 import decimal
+import os
 import sys
+import types
 
 import django
 from django.conf import settings
 
+# The models below belong to this application; Django follows relations only
+# between the models of installed ones.
+sys.modules["clients"] = types.ModuleType("clients")
+sys.modules["clients"].__path__ = [os.path.dirname(os.path.abspath(__file__))]
+
 host, port, user, password, database = sys.argv[1:]
 settings.configure(
-    USE_TZ=False, DEFAULT_AUTO_FIELD="django.db.models.BigAutoField", INSTALLED_APPS=[],
+    USE_TZ=False, DEFAULT_AUTO_FIELD="django.db.models.BigAutoField", INSTALLED_APPS=["clients"],
     DATABASES={"default": {"ENGINE": "django.db.backends.mysql", "HOST": host, "PORT": int(port), "USER": user,
                            "PASSWORD": password, "NAME": database, "OPTIONS": {"charset": "utf8mb4"}}})
 django.setup()

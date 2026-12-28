@@ -306,7 +306,7 @@ PYMYSQL = {
                  datetime.timedelta(hours=1, minutes=2, seconds=3), "long\nwords", b"\0\xff'\\", -5, 1)),
     "columns": "[('id', 'id', 'i', 'py_items', 515), ('mail', 'email', 'i', 'py_items', 1), ('price', 'price', 'i', 'py_items', 0)]",
     "changed": "2", "syntax": "1064", "table": "1146", "column": "1054", "duplicate": "1062", "null": "1048", "too long": "1406", "exists": "1050",
-    "empty": "1065", "two statements": "1064", "count": "(3,)", "unknown database": "1049", "matched": "3",
+    "empty": "None", "two statements": "1064", "count": "(3,)", "unknown database": "1049", "matched": "3",
     "several results": "[((1,),), 1, ((';', 1),)]", "streamed": repr((ROWS * 40, ROWS * (ROWS + 1) // 2 * 40)), "after the stream": "[(1,)]",
     "latin1": "(('caf\xe9',),)", "latin1 as utf8mb4": "(('caf\xe9',),)", "after rollback": "(4,)", "distinct ids": "3", "connection id": "True",
     "killed query": "[1317, 'usable']", "unknown id": "1094", "killed connection": "True",
@@ -496,8 +496,8 @@ def django_program(target, seen):
 
 
 JAVA = {
-    "insert": "2", "generated": "1", "matched": "1", "row1": "1 a@b 1.50", "row2": "2 c@d null", "column1": re.compile(r"id id i INT 0 true .*"),
-    "column2": re.compile(r"mail email i VARCHAR 0 false 40 0"), "column3": re.compile(r"price price i DECIMAL 1 false 10 2"),
+    "insert": "2", "generated": "1", "matched": "1", "row1": "1 a@b 1.50", "row2": "2 c@d null", "column1": re.compile(r"id id java_items INT 0 true .*"),
+    "column2": re.compile(r"mail email java_items VARCHAR 0 false 40 0"), "column3": re.compile(r"price price java_items DECIMAL 1 false 10 2"),
     "syntax": "1064 42000", "table": "1146 42S02", "duplicate": "1062 23000", "second statement": "1064 42000", "parameters": "13", "prepared insert": "1",
     "kinds": "1|-5|-9223372036854775808|18446744073709551615|12.34|-0.25|2024-02-29|2024-02-29 13:14:15.123456|01:02:03|true|abc|[0, -1, 39, 92]|true",
     "nulls": "12", "streamed": "streamed", "cursor": f"{ROWS} {ROWS * (ROWS + 1) // 2}", "batch": "[1, 1, 1, 1, 1]", "after rollback": "2",

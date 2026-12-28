@@ -95,7 +95,9 @@ CASES = [
     ("outer apply", "SELECT b.Id, t.Title FROM Blogs b OUTER APPLY (SELECT TOP 1 p.Title FROM Posts p WHERE p.BlogId = b.Id ORDER BY p.Id DESC) t ORDER BY b.Id",
      [[[1, "second"], [2, "http://b"], [3, None]]]),
     ("cross apply", "SELECT b.Id, COUNT(*) FROM Blogs b CROSS APPLY (SELECT p.Id FROM Posts p WHERE p.BlogId = b.Id) t GROUP BY b.Id ORDER BY b.Id", [[[1, 2], [2, 1]]]),
-    ("string_agg", "SELECT STRING_AGG(Title, ',') WITHIN GROUP (ORDER BY Id DESC) FROM Posts WHERE BlogId = 1", [[["second,first"]]]),
+    # Without the GROUP BY, SQL Server 2022 ignores the order once it made the
+    # 1 a parameter (it is right again with OPTION (RECOMPILE)).
+    ("string_agg", "SELECT STRING_AGG(Title, ',') WITHIN GROUP (ORDER BY Id DESC) FROM Posts WHERE BlogId = 1 GROUP BY BlogId", [[["second,first"]]]),
     ("string_split", "SELECT value FROM STRING_SPLIT('a,b,c', ',')", [[["a"], ["b"], ["c"]]], "sorted"),
     ("openjson", "SELECT id, name FROM OPENJSON(N'[{\"id\":1,\"name\":\"x\"},{\"id\":2}]') WITH (id INT, name NVARCHAR(20)) ORDER BY id", [[[1, "x"], [2, None]]]),
     ("json_value", "SELECT JSON_VALUE('{\"a\":{\"b\":\"c\"}}', '$.a.b'), ISJSON('[1]'), ISJSON('no')", [[["c", 1, 0]]]),
