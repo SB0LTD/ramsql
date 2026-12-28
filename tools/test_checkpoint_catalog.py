@@ -30,7 +30,7 @@ PROBES = (
     "SELECT c.oid::text, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
     "WHERE n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') ORDER BY 1",
     "SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes "
-    "WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 3",
+    "WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 3, 1",
     "SELECT conname, contype::text, conrelid::regclass::text, pg_get_constraintdef(oid) FROM pg_constraint "
     "WHERE connamespace IN (SELECT oid FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema')) ORDER BY 1,3",
     "SELECT table_schema, table_name, column_name, data_type, column_default, is_nullable, is_generated "

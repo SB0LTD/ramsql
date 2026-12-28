@@ -132,7 +132,7 @@ class Target:
 
 def cell(value):
     if isinstance(value, decimal.Decimal):
-        return str(value)
+        return f"{value:.2f}"  # python-tds drops trailing zeros
     if isinstance(value, datetime.datetime):
         return value.strftime("%Y-%m-%d %H:%M:%S.") + f"{value.microsecond // 1000:03d}"
     if isinstance(value, (bytes, bytearray)):
@@ -140,7 +140,7 @@ def cell(value):
     return value
 
 
-def run_dbapi(table, connect, mark, error_number, bulk=None, set_timeout=None, errors=(Exception,)):
+def run_dbapi(table, connect, mark, error_number, bulk=None, set_timeout=None, errors=(Exception,), binary=bytes):
     """The steps over PEP 249. `connect(autocommit)`; `mark` is the
     placeholder; `set_timeout(connection, seconds)` when a timed-out
     statement leaves the connection usable."""
@@ -169,7 +169,7 @@ def run_dbapi(table, connect, mark, error_number, bulk=None, set_timeout=None, e
     cursor.execute(f"CREATE TABLE {table} {COLUMNS}")
     try:
         counts = []
-        for row in ((1, NAME, decimal.Decimal("12.50"), True, MOMENT, b"\x00\xff\x07", 9007199254740993, 1.5),
+        for row in ((1, NAME, decimal.Decimal("12.50"), True, MOMENT, binary(b"\x00\xff\x07"), 9007199254740993, 1.5),
                     (2, None, None, None, None, None, None, None)):
             cursor.execute(f"INSERT INTO {table} VALUES ({marks})", row)
             counts.append(cursor.rowcount)
@@ -213,6 +213,7 @@ def run_dbapi(table, connect, mark, error_number, bulk=None, set_timeout=None, e
             cursor.execute(f"CREATE TABLE {table}_bulk (id INT NOT NULL PRIMARY KEY, name NVARCHAR(50))")
             try:
                 bulk(db, f"{table}_bulk", [(i, f"row {i}") for i in range(1, 101)])
+                cursor = db.cursor()  # python-tds has one open cursor without MARS
                 cursor.execute(f"SELECT COUNT(*), SUM(id) FROM {table}_bulk")
                 out["bulk"] = list(cursor.fetchone())
             finally:
@@ -260,7 +261,7 @@ def run_pytds(target, table, _):
 
     version = getattr(pytds, "__version__", "unknown")
     return version, run_dbapi(table, connect, "%s", lambda error: getattr(error, "number", None) or getattr(error, "msg_no", None),
-                              bulk=bulk, errors=(pytds.Error,))
+                              bulk=bulk, errors=(pytds.Error,), binary=pytds.Binary)
 
 
 def run_pyodbc(target, table, _):

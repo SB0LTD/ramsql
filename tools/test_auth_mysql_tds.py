@@ -562,7 +562,7 @@ def role_contracts(binary, directory, ca, certificate, key):
     with Server(binary, ["--data", str(wal), "--auth-credentials-file", str(directory / "roles.credentials"), *tls]) as server:
         my, ms = server.ports["mysql"], server.ports["mssql"]
         with pymysql_connect(my, "app_reader", passwords["app_reader"], ca) as db, db.cursor() as cursor:
-            cursor.execute("SELECT current_user")
+            cursor.execute("SELECT SUBSTRING_INDEX(CURRENT_USER, '@', 1)")
             check(cursor.fetchone() == ("app_reader",), "MySQL session did not bind the catalog role")
             cursor.execute("SELECT id, value FROM role_data ORDER BY id")
             check(cursor.fetchall() == ((2, "visible"),), "row security was not applied to the MySQL role")
@@ -603,13 +603,15 @@ def role_contracts(binary, directory, ca, certificate, key):
             check(db.open)
         # ... until a role changes: the role generation makes the entry stale,
         # and a full login of the NOLOGIN role is refused as a locked account.
-        with pymysql_connect(my, "app_admin", passwords["app_admin"], ca) as db, db.cursor() as cursor:
-            cursor.execute("ALTER ROLE app_reader NOLOGIN")
+        with psycopg.connect(host="127.0.0.1", port=server.ports["postgres"], user="app_admin", password=passwords["app_admin"],
+                             dbname="ramsql", connect_timeout=5, sslmode="verify-ca", sslrootcert=str(ca)) as db:
+            db.execute("ALTER ROLE app_reader NOLOGIN")
         mysql_refused(my, "app_reader", passwords["app_reader"], None, "requires TLS")
         mysql_refused(my, "app_reader", passwords["app_reader"], ca, "Account is locked", code=3118)
         tds_refused(lambda: pytds_connect(ms, "app_reader", passwords["app_reader"], ca))
-        with pymysql_connect(my, "app_admin", passwords["app_admin"], ca) as db, db.cursor() as cursor:
-            cursor.execute("ALTER ROLE app_reader LOGIN")
+        with psycopg.connect(host="127.0.0.1", port=server.ports["postgres"], user="app_admin", password=passwords["app_admin"],
+                             dbname="ramsql", connect_timeout=5, sslmode="verify-ca", sslrootcert=str(ca)) as db:
+            db.execute("ALTER ROLE app_reader LOGIN")
         # The entry was dropped: plain TCP needs a new TLS login first.
         mysql_refused(my, "app_reader", passwords["app_reader"], None, "requires TLS")
         with pymysql_connect(my, "app_reader", passwords["app_reader"], ca) as db:
@@ -704,7 +706,7 @@ def catalog_password_contracts(binary, directory, ca, certificate, key):
             check(db.execute("SELECT session_user").fetchone() == (user,), "PostgreSQL did not bind the SQL-set role")
             settings = db.execute("SHOW search_path").fetchone()[0]
         with pymysql_connect(my, user, password, ca) as db, db.cursor() as cursor:
-            cursor.execute("SELECT current_user")
+            cursor.execute("SELECT SUBSTRING_INDEX(CURRENT_USER, '@', 1)")
             check(cursor.fetchone() == (user,), "MySQL did not bind the SQL-set role")
             cursor.execute("SELECT current_setting('search_path')")
             check(cursor.fetchone()[0] == settings, "ALTER ROLE SET differs over MySQL")
