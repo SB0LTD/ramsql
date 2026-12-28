@@ -85,6 +85,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROGRAMS = Path(__file__).resolve().parent / "clients" / "mysql"
 sys.path.insert(0, str(ROOT / ".sig-cache" / "client-deps"))
 ROWS = 500
+WORDS = 120  # bytes of each text: inline in every build (-Dtext-bytes is 128 or more)
 
 
 class Missing(Exception):
@@ -170,7 +171,7 @@ def prepare(target):
         cursor.execute("CREATE TABLE client_rows (id INT PRIMARY KEY, words VARCHAR(200))")
         for start in range(1, ROWS + 1, 100):
             cursor.executemany("INSERT INTO client_rows (id, words) VALUES (%s, %s)",
-                               [(index, "w" * 180) for index in range(start, start + 100)])
+                               [(index, "w" * WORDS) for index in range(start, start + 100)])
 
 
 # ---------------------------------------------------------------- PyMySQL
@@ -239,7 +240,7 @@ def pymysql_program(target, seen):
         for number, words in cursor:
             total += number
             count += 1
-            check(len(words) == 180, "a streamed row is damaged")
+            check(len(words) == WORDS, "a streamed row is damaged")
         seen.see("streamed", (count, total))
         cursor.execute("SELECT 1")
         seen.see("after the stream", cursor.fetchall())
@@ -290,7 +291,7 @@ def pymysql_kill(target, db, seen):
         cursor.execute(f"KILL {holder.thread_id()}")
         seen.see("unknown id", error_of(cursor, "KILL 4000000000"))
         # The killed connection's row lock is gone with it.
-        cursor.execute("UPDATE client_rows SET words = %s WHERE id = 1", ("w" * 180,))
+        cursor.execute("UPDATE client_rows SET words = %s WHERE id = 1", ("w" * WORDS,))
     try:
         with holder.cursor() as cursor:
             cursor.execute("SELECT 1")

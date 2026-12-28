@@ -88,6 +88,9 @@ Built with Sig 0.7.1.
 
 **Server**
 
+- A result with more long values than the server holds at once names
+  `--max-value-bytes`, the option that raises the limit. MySQL's "out of memory"
+  errors say what was full.
 - Cancelling a long read works without `statement_timeout`, and a cancel that
   arrives while a statement waits is kept.
 - Login and idle timeouts answer in each protocol's own form.
