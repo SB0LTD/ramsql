@@ -1661,13 +1661,13 @@ const Client = struct {
         // taking the writer gate again. A reply held for others' early
         // published commits (readsUndurable) fails with their flush.
         if (own and !published) {
-            const settled = self.settleCommit(failed or !group_flusher.started) catch |err| {
+            const done = self.settleCommit(failed or !group_flusher.started) catch |err| {
                 self.unpark();
                 return err;
             };
             // Still parked: the flusher publishes it when the reads of its
             // tables end, and wakes this reactor.
-            if (!settled) return false;
+            if (!done) return false;
         }
         self.unpark();
         if ((!own and !durable) or self.connection.stagedCommitFailed()) return error.StorageUnavailable;
