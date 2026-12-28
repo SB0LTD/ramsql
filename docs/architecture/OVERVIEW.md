@@ -119,7 +119,7 @@ publishes, undoes, reclaims or reorganizes storage (zpm
 | Boundary | Input | Controls today | Main gaps |
 | --- | --- | --- | --- |
 | Network: PostgreSQL | startup, SASL, query and extended messages, COPY | loopback-only bind, SCRAM, frame limits, admission | no TLS, no roles, no idle or auth timeouts (verify in B6) |
-| Network: MySQL and TDS | handshake, queries, RPC | loopback-only bind, requires `--insecure-local` | no authentication at all |
+| Network: MySQL and TDS | handshake, queries, RPC, bulk load | loopback-only bind with `--insecure-local`; else password logins over TLS 1.3 | no TLS 1.2 |
 | Filesystem | WAL, verifier file, TZif data | WAL validation, fail-closed recovery, exclusive lock | no permission check on the verifier file, no power-loss qualification |
 | Command line | budgets and paths | range checks (verify in A7) | overflow in capacity arithmetic to be property-tested |
 | Native SB0 | memory channel | trusted transport by design | no auth, TCP or durability on SB0 |
