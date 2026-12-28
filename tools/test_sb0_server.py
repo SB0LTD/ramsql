@@ -16,7 +16,9 @@ passed ones in compatibility/evidence/sb0x-server-runtime.json ("reports").
 --evidence REPORT (release CI, which cannot boot Galaxy): no boot; check
 --image against the header limits Galaxy's loader enforces and require that
 REPORT is a passed run of exactly that image, then write it to --report as
-the package's runtime evidence.
+the package's runtime evidence. With --allow-untested-image (pull requests,
+where most images are new) an image no committed run tested is reported as
+not_tested, with a warning, instead of stopping; its header is still checked.
 
 App disk (galaxy sb0_app_loader.sig, sb0_server_storage.sig): a 64 MiB FAT16
 volume with APP.SBX and APP.MFT (profile=server, one arg= line per server
@@ -89,7 +91,7 @@ def image_layout(image):
             "galaxy_window_bytes": GALAXY_USER_IMAGE_LIMIT - GALAXY_IMAGE_BASE}
 
 
-def check_evidence(image, image_path, evidence_path, report_path):
+def check_evidence(image, image_path, evidence_path, report_path, allow_untested=False):
     """CI cannot boot Galaxy, so the release ships local Galaxy runs of exact
     images. EVIDENCE is one passed report (or {"reports": [...]}, one per
     image). Since Sig 0.6.12 the native SB0X build is bit-identical across
@@ -107,6 +109,17 @@ def check_evidence(image, image_path, evidence_path, report_path):
                 or evidence["status"] != "passed"):
             raise SystemExit(f"{evidence_path}: not a passed sb0x-server report (missing {missing})")
     matching = [evidence for evidence in reports if evidence["image_sha256"] == digest]
+    if not matching and allow_untested:
+        reason = ("no committed Galaxy run tested this image; before a release run tools/test_sb0_server.py on Galaxy "
+                  f"with it and commit the report to {evidence_path}")
+        print(f"::warning title=SB0X server not run on Galaxy::Image {digest}: {reason}", flush=True)
+        if report_path:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(json.dumps({"suite": "sb0x-server", "status": "not_tested", "passed": False,
+                                               "reason": reason, "image_sha256": digest,
+                                               "ci_check": {"image_header_and_galaxy_limits": "passed", **layout}},
+                                              indent=2) + "\n", encoding="utf-8")
+        return 0
     if not matching:
         tested = ", ".join(evidence["image_sha256"] for evidence in reports) or "none"
         raise SystemExit(f"{image_path} (sha256 {digest}) is not an image {evidence_path} tested ({tested}): "
@@ -339,13 +352,17 @@ def main():
     parser.add_argument("--evidence", type=Path,
                         help="no Galaxy boot: check --image's header and Galaxy limits and that this passed "
                              "report tested exactly that image, then write it (plus the checks) to --report")
+    parser.add_argument("--allow-untested-image", action="store_true",
+                        help="with --evidence: report an image no committed run tested as not_tested; never for a release")
     parser.add_argument("--provenance", action="append", default=[], metavar="KEY=VALUE",
                         help="recorded in the report (compiler, Galaxy and source revisions)")
     args = parser.parse_args()
     if args.evidence:
         if not args.image:
             raise SystemExit("--evidence needs --image")
-        return check_evidence(args.image.read_bytes(), args.image, args.evidence, args.report)
+        return check_evidence(args.image.read_bytes(), args.image, args.evidence, args.report, args.allow_untested_image)
+    if args.allow_untested_image:
+        raise SystemExit("--allow-untested-image needs --evidence")
     if not args.stick:
         return skip(args.report, "no Galaxy server artifact (--stick or SB0_GALAXY_STICK, from "
                                  "galaxy/scripts/build-server-artifact.sh)")

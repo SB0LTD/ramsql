@@ -36,7 +36,10 @@ internals; the Sig contract suites run by `sig build test` do that.
   `test_postgres_compat.py` and `test_postgres_crash_compat.py`. Reference
   images are pinned by digest in `qualify_postgres.py:20-21`, but the default
   for a direct run is the tag `postgres:18-alpine` (`test_postgres_compat.py:495`).
-- psycopg is used by 13 test files, PyMySQL and pytds only by `test_clients.py`.
+- psycopg is used by 13 test files; PyMySQL and pytds by `test_clients.py` and `test_auth_mysql_tds.py`.
+- `test_mysql_clients.py` runs every MySQL driver and object mapper
+  `install_client_drivers.py` and `clients/requirements.txt` provide; its
+  Java, Node, Go, .NET and Django programs are in `tools/clients/mysql`.
 - Import tangle: benchmarks import tests (`benchmark.py:26`,
   `benchmark_pk_scaling.py:19`, `benchmark_postgres.py:41`), release code
   imports test code (`package_release.py:24` imports `qualify_postgres`;

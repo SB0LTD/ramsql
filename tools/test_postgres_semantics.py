@@ -1493,7 +1493,8 @@ SUITES["q10"] = (
 # P01 (design §5.14/§5.15(d), step 3.9): pg_catalog and information_schema.
 # User OIDs are compared relationally (joins, regclass), built-in OIDs by
 # value. Columns PostgreSQL declares as "char", regproc, int2vector,
-# character_data or yes_or_no are cast to text (RAMSQL reports them as text).
+# character_data or yes_or_no are cast to text; p01_information_domains
+# reads the last two as they are.
 BUILTIN_TYPES = ("bool", "name", "int8", "int2", "int4", "text", "oid", "json", "float4", "float8", "date",
                  "timestamp", "timestamptz", "interval", "numeric", "jsonb")
 CATALOG_TABLE = ("CREATE TABLE compat (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, amount NUMERIC(10,2), "
@@ -1538,6 +1539,17 @@ SUITES["p01"] = (
         "SELECT oid, nspname FROM pg_namespace WHERE nspname IN ('pg_catalog', 'public') ORDER BY oid",
         "SELECT current_database(), current_schema()",
         "SELECT table_catalog = current_database() FROM information_schema.tables WHERE table_name = 'aux'")),
+    Case("p01_information_domains", "p01", 3.9, feature="information_schema's domains as types: views' columns, catalog rows, stored columns and checks", setup=CATALOG_TABLE, statements=(
+        "SELECT table_name, table_type, is_insertable_into FROM information_schema.tables WHERE table_name = 'compat'",
+        "SELECT pg_typeof(table_name)::text, pg_typeof(data_type)::text, pg_typeof(is_nullable)::text, pg_typeof(ordinal_position)::text, pg_typeof(ordinal_position + 1)::text FROM information_schema.columns WHERE table_name = 'compat' AND column_name = 'id'",
+        "SELECT typname, typtype::text, typbasetype::regtype::text, typtypmod, typnotnull, typdefault FROM pg_type WHERE typnamespace = 'information_schema'::regnamespace AND typtype = 'd' ORDER BY typname",
+        "SELECT conname, contypid::regtype::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace = 'information_schema'::regnamespace AND contypid <> 0 ORDER BY conname",
+        "SELECT c.relname, t.table_type FROM pg_class c JOIN information_schema.tables t ON t.table_name = c.relname WHERE t.table_schema = 'public'",
+        "CREATE TABLE aux AS SELECT column_name, ordinal_position, is_nullable FROM information_schema.columns WHERE table_name = 'compat'",
+        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = 'aux'::regclass AND a.attnum > 0 ORDER BY a.attnum",
+        "SELECT column_name, ordinal_position, is_nullable FROM aux ORDER BY ordinal_position",
+        "SELECT (-1)::information_schema.cardinal_number",
+        "UPDATE aux SET is_nullable = 'maybe'")),
     Case("p01_sequences", "p01", 3.9, feature="pg_sequence for identity and standalone sequences", setup=CATALOG_TABLE + (
             "CREATE SEQUENCE p01_seq INCREMENT BY 5 START WITH 10 MAXVALUE 1000 CYCLE",), sequences=("p01_seq",), statements=(
         "SELECT seqtypid, seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle FROM pg_sequence WHERE seqrelid = 'compat_id_seq'::regclass",

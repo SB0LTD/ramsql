@@ -79,6 +79,7 @@ evidence is black-box Python against the built binary:
   concurrent prepared reads, worker scratch reuse.
 - `tools/test_machine_capacity.py`: 53200 under `--memory-budget`.
 - `tools/test_clients.py`: psycopg, PyMySQL, python-tds.
+- `tools/test_mysql_clients.py`: MySQL drivers and object mappers.
 
 ## 6. Findings
 

@@ -196,8 +196,8 @@ definitions under the statement snapshot, so they follow transactional DDL:
 `information_schema.schemata`, `tables`, `columns`, `table_constraints` and
 `key_column_usage` (primary keys). pg_catalog views resolve unqualified;
 information_schema views must be qualified. Columns PostgreSQL declares as
-`"char"`, `regproc`, `int2vector`, `character_data` or `yes_or_no` are TEXT
-here (cast them with `::text` for identical RowDescription OIDs); system
+`"char"`, `regproc` or `int2vector` are TEXT here (cast them with `::text`
+for identical RowDescription OIDs); system
 columns, array/composite types, toast tables, NOT NULL constraints and other
 catalogs are absent. `current_database()`, `current_schema()`, `to_regtype`,
 `to_regclass`, `format_type(oid, typmod)`, `pg_get_expr` and the casts
@@ -205,6 +205,73 @@ catalogs are absent. `current_database()`, `current_schema()`, `to_regtype`,
 are OIDs that print as names only through `::text` (flag F14). DEFAULT and
 generation expressions are shown in PostgreSQL's canonical form for literals,
 function calls, operators and casts.
+
+### Column compression
+
+A column stores its values compressed only when it asks for it: `COMPRESSION
+pglz` or `lz4` in CREATE TABLE or ADD COLUMN, `ALTER TABLE ... ALTER COLUMN
+... SET COMPRESSION`, or `LIKE ... INCLUDING COMPRESSION`. It applies to text,
+varchar, char, json, jsonb, xml and bytea. A row wider than about 2 kB (or its
+table's `toast_tuple_target`) has its widest values compressed first, each
+only when that saves at least a quarter. Every read of such a value unpacks it
+first; reading the other columns does not touch it, and columns without a
+method are never compressed and cost nothing.
+
+- A column without a method, or with `COMPRESSION DEFAULT` in CREATE TABLE, is
+  not compressed (PostgreSQL would use `default_toast_compression`).
+  `SET COMPRESSION DEFAULT` on a column that has a method leaves the choice to
+  `default_toast_compression`.
+- ALTER changes how new values are stored; stored ones keep their form.
+  `SET STORAGE PLAIN` or `EXTERNAL` stops compressing new values.
+- A column that a primary key, unique, foreign key or exclusion constraint, an
+  index with entries (its key, INCLUDE list, expression or predicate) or a
+  partition key reads keeps plain values; adding such a key restores them.
+- `pg_column_compression()` names the method of a stored value, NULL for a
+  plain one; `pg_column_size()` gives the size it is stored in.
+- One statement holds the unpacked values it sorts, groups or joins in
+  `--value-scratch-bytes`; a filter needs room for one row's values.
+
+The five domains of `information_schema` (`sql_identifier`,
+`cardinal_number`, `character_data`, `yes_or_no`, `time_stamp`) are types:
+they have `pg_type` and `pg_constraint` rows, `pg_typeof` and `format_type`
+name them, tables may have columns of them (`CREATE TABLE AS` keeps them)
+and their checks run when a value becomes one. On the wire a column of one
+reports its base type, as any domain does. They cannot be altered or
+dropped, a domain cannot be made over one, and the `information_schema`
+views themselves have no `pg_class` or `pg_attribute` rows. PostgreSQL
+assigns the types' OIDs when a cluster is made; RAMSQL's are fixed and
+differ.
+
+### Query identifiers
+
+`compute_query_id = on` gives every statement a `query_id`: a 64-bit hash
+of the parsed query with its names resolved and its constants left out, so
+`WHERE id = 1` and `WHERE id = 2` share one, as do `id` and `t.id`, `*` and
+the columns it stands for, and constant lists of any length. A relation
+counts by its alias or name, not its schema. A statement that is not a
+query, and one with a data-modifying `WITH` entry, hashes its words.
+RAMSQL's numbers are its own; PostgreSQL's differ.
+
+`EXPLAIN (VERBOSE)` prints it as `Query Identifier` and `pg_stat_activity`
+shows it for each session that has the setting `on` (or `regress`, which
+EXPLAIN leaves out). Nothing is computed when a statement runs: only
+EXPLAIN and a read of the view compute it, from the statement's text. The
+default, `auto`, computes it when a module asks; there is none, so it is the
+same as `off`. The view shows NULL for a session of another database and for
+another session's statement that is longer than the 1023 bytes the view
+keeps. As before, an autocommit read that runs beside the writer is not
+recorded in the view, so `query` and `query_id` stay those of the session's
+previous statement. EXPLAIN prints none for a statement too large to be parsed a second
+time beside its plan. The server log records no statements, so it has no
+such field.
+
+### Planner support functions
+
+`CREATE FUNCTION ... SUPPORT f` and `ALTER FUNCTION ... SUPPORT f` check and
+record the function (`pg_proc.prosupport`, `pg_get_functiondef`,
+`pg_depend`; dropping `f` needs `CASCADE`). RAMSQL's planner never calls it:
+a support function answers in PostgreSQL's planner structures, which RAMSQL
+does not have. Plans and results are the same with and without one.
 
 ### Server statistics views
 

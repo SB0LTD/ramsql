@@ -1,0 +1,24 @@
+name: Report the run's outcome
+description: Name every job that failed or never ran, why, and how to run only those again; fail unless all selected jobs passed
+inputs:
+  self:
+    description: Name of the calling job
+    required: true
+  needs:
+    description: toJSON(needs)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Note a cancelled run
+      if: cancelled()
+      shell: bash
+      run: echo RUN_CANCELLED=true >> "$GITHUB_ENV"
+    - name: Report what passed, failed and never ran
+      if: always()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        NEEDS: ${{ inputs.needs }}
+        SELF: ${{ inputs.self }}
+      run: python3 tools/ci_outcome.py --self "$SELF"

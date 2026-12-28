@@ -127,18 +127,26 @@ still partial: qualify your own schema, drivers and workload before relying on i
   counters (one JSON line on stderr when it becomes idle);
   `tools/test_pk_path.py` uses them to keep a prepared primary-key request at
   exactly one receive and one send.
-- **Long reads.** A commit's publication, DDL and similar steps need every
-  running read out of the store. The writer keeps new reads waiting for up to
-  100 ms. If a read is still running then, the writer lets new reads in and
+- **Long reads.** A commit needs the running reads of the tables it changed
+  out of the store. A read that has run for 10 ms states which tables it
+  reads, and a commit to other tables does not wait for it. A read of a view
+  or the catalog, a sequence, or inside a transaction block states nothing,
+  and every commit waits for it. DDL, checkpoints and similar steps need every
+  running read out. A writer that has to wait keeps new reads waiting for up
+  to 100 ms. If the read is still running then, the writer lets new reads in and
   tries again when that read has ended. Where long reads always overlap, it
-  does so twice and then takes its turn, so they cannot keep it out. The write itself still
-  waits for the long read, and so do the statements that need the writer lane
-  while a schema change (or, in memory-only mode, a commit) waits in the
-  middle of its statement. A reactor held by a long statement or such a wait
+  does so twice and then takes its turn, so they cannot keep it out. Commits
+  to other tables are published past one that waits. An update of a table
+  under a long read still waits for that read, and so do the statements that
+  need the writer lane while a schema change (or a commit that is not grouped:
+  memory-only mode, NOTIFY, SERIALIZABLE) waits in the middle of its
+  statement. A reactor held by a long statement or such a wait
   gives its other connections to free reactors and gets them back afterwards.
   - **Assertion.** `--reactor-stats` counts `long_read_waits` and `lent`;
     `tools/test_reader_stall.py` measures short reads beside a long read and
-    waiting writes.
+    waiting writes, and checks which writes wait at all;
+    `tools/benchmark_update_rate.py` measures updates per second beside
+    analytic readers.
 - **Reader ownership (pending qualification).** Each parallel reactor uses
   its own 128-byte-separated ZPM reader indicator. Lookups no longer increment
   a shared reader count or a shared execution counter. Writer intent blocks
@@ -294,6 +302,7 @@ modes write no events.
 | `shutdown` | info (error when the server stopped on an error) | reason (the shutdown request's source after a graceful stop, `stopped`, or the error), uptime_s; written when the serving loop returns, before `ramsql: shutdown complete`. A second signal, SIGKILL or a crash writes none |
 | `auth_success` | info (debug for `trust` logins of `--insecure-local`) | role, database, client_addr, client_port, method (scram-sha-256, caching_sha2_password, sql_login, trust), protocol |
 | `auth_failure` | warning | the same fields; PostgreSQL wrong passwords, unknown roles and roles refused after the password (NOLOGIN, CONNECTION LIMIT, no CONNECT); MySQL and TDS logins the server refused |
+| `auth_timeout` | warning | client_addr, client_port (absent while the startup packet is still incomplete), protocol, suppressed (others folded into this line: at most one line per second): a connection was closed because its login took too long. Connections that never sent a byte before the startup packet are not reported |
 | `connection_rejected` | warning | reason (`connection_limit`, `memory_limit` or the admission error), protocol, max_connections, suppressed (refusals folded into this line: at most one line per second) |
 | `checkpoint_begin` | info | mode (inline_rotation, background), wal_sequence, image_rows (inline) |
 | `checkpoint_publish` | info | generation, duration_ms, stall_ms (time writers waited: the whole rotation inline; the cut and the final hand-off with the worker) |
@@ -447,7 +456,15 @@ Non-loopback listeners admit remote clients, so:
   handshake, TDS PRELOGIN/LOGIN7) N ms after it took a client slot, even if
   it keeps sending bytes. Connections waiting in the pre-startup queue (and
   TLS handshakes) keep their shorter admission deadline of
-  `min(--idle-ms, 1000)` ms.
+  `min(--idle-ms, 1000)` ms. Time in which the server itself was too busy to
+  read the client's answer is not counted. The client is told before the
+  connection closes, also when only part of its startup packet arrived:
+  PostgreSQL clients get FATAL `57014` `canceling authentication due to
+  timeout`, MySQL clients error 1043 (`08S01`) `Bad handshake`, TDS clients
+  error 17830. (PostgreSQL itself writes these words to its log only and
+  closes without a message.) Nothing is sent during an unfinished TLS
+  handshake, before the first byte on a TLS listener, or to a client that
+  does not read: the server never waits to deliver the message.
 - On Windows every listener sets `SO_EXCLUSIVEADDRUSE`: no other process can
   bind the same port and address, not even with `SO_REUSEADDR` or a more
   specific address under a wildcard. A second server on a live port fails with
@@ -464,7 +481,14 @@ milliseconds. It defaults to zero and supports `SET LOCAL`, `SHOW` and `RESET`.
 A nonzero value starts after `ReadyForQuery` in an open or failed transaction
 block. Expiry rolls the transaction back, releases its locks, sends fatal
 SQLSTATE `25P03`, and closes the connection. Running and lock-waiting statements
-use their own limits. `--idle-ms` remains a separate server-side socket limit.
+use their own limits. `--idle-ms` remains a separate server-side socket limit:
+a PostgreSQL session it ends gets FATAL `57P05` `terminating connection due to
+idle-session timeout`, MySQL and TDS sessions are closed without a message.
+
+A CancelRequest (`PQcancel`, Ctrl-C in psql, `pg_cancel_backend`) ends a
+running statement with `57014`, with or without a `statement_timeout`. One that
+arrives while the statement still waits for its turn behind another writer
+takes effect as soon as the statement begins.
 
 PostgreSQL `transaction_timeout` starts at the beginning of an explicit or
 implicit engine transaction. It runs during execution, lock waits and time
@@ -474,8 +498,11 @@ input checks a pending expiration when input resumes. The extended protocol
 currently publishes autocommit at Execute. A shared implicit transaction
 across Parse, Bind, Execute and Sync requires separate compatibility work.
 
-PG cancellation is tested. TDS ATTENTION acknowledges an idle protocol request;
-it is not a general asynchronous running-query cancellation implementation.
+PG cancellation is tested. A TDS Attention stops the session's request: one
+that is answering between two parts of its result, one that waits for a lock
+within a worker pass, and one that is executing at the engine's next
+cancellation check (the socket is looked at about every 50 ms). The answer
+ends with DONE_ATTN and the session goes on.
 
 ## Safety-checked build (opt-in, off by default)
 

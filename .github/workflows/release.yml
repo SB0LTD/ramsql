@@ -45,6 +45,7 @@ jobs:
     outputs:
       matrix: ${{ steps.meta.outputs.matrix }}
       hosted_matrix: ${{ steps.meta.outputs.hosted_matrix }}
+      package_matrix: ${{ steps.meta.outputs.package_matrix }}
       native_matrix: ${{ steps.meta.outputs.native_matrix }}
       native_sig_revision: ${{ steps.meta.outputs.native_sig_revision }}
       native_sig_bootstrap: ${{ steps.meta.outputs.native_sig_bootstrap }}
@@ -93,9 +94,9 @@ jobs:
         env:
           REQUESTED_PUBLISH: ${{ inputs.publish == true }}
         run: python tools/release_publication.py
-      - name: Explain read-only fork publication boundary
+      - name: Explain why a pull request publishes nothing
         if: steps.publication.outputs.publish_allowed != 'true'
-        run: echo 'Fork PR artifacts remain available; a maintainer can dispatch this revision in the base repository to publish a CI prerelease.'
+        run: echo 'This run qualifies the pull request and keeps its artifacts here. To publish a CI prerelease a maintainer dispatches this workflow on a branch.'
       - name: Require production evidence for stable versions
         if: steps.publication.outputs.prerelease != 'true'
         run: python tools/release_gate.py
@@ -105,6 +106,10 @@ jobs:
     name: Native operating system validation
     needs: metadata
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     with:
       full: true
       skip_differential: true
@@ -114,273 +119,45 @@ jobs:
     needs: [metadata, build]
     uses: ./.github/workflows/postgres.yml
     with:
-      artifact_name: release-x86_64-linux
+      artifact_name: release-linux-x64
       revision: ${{ needs.metadata.outputs.revision }}
 
+  # The same two files build and check every pull request. These builds start
+  # from this run's own revision and sources: no artifact and no compiler from
+  # another run is used, and the SB0X server needs its committed Galaxy run.
   build:
-    name: Build hosted ${{ matrix.slug }}
+    name: Packages
     needs: metadata
-    runs-on: ${{ matrix.build_runner }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.metadata.outputs.hosted_matrix) }}
-    env:
-      SIG_RELEASE_TAG: ${{ needs.metadata.outputs.sig_tag }}
-      SIG_RELEASE_ASSET: ${{ matrix.build_compiler.asset }}
-      SIG_RELEASE_SHA256: ${{ matrix.build_compiler.sha256 }}
-      SOURCE_REVISION: ${{ needs.metadata.outputs.revision }}
-      SOURCE_DATE_EPOCH: ${{ needs.metadata.outputs.epoch }}
-      TARGET_SLUG: ${{ matrix.slug }}
-      TARGET_TRIPLE: ${{ matrix.triple }}
-      TARGET_FORMAT: ${{ matrix.format }}
-      TARGET_BINARY: ${{ matrix.binary }}
+    uses: ./.github/workflows/packages.yml
+    with:
+      revision: ${{ needs.metadata.outputs.revision }}
+      epoch: ${{ needs.metadata.outputs.epoch }}
+      package_matrix: ${{ needs.metadata.outputs.package_matrix }}
       # Opt-in safety-checked build; tag pushes and default dispatches stay ReleaseFast.
-      RAMSQL_OPTIMIZE: ${{ inputs.optimize || 'ReleaseFast' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.metadata.outputs.revision }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install checksum-verified Sig with its matching library
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/$SIG_RELEASE_ASSET"
-          destination="$RUNNER_TEMP/sig-toolchain"
-          curl --fail --location --retry 3 \
-            "https://github.com/SB0LTD/sig/releases/download/$SIG_RELEASE_TAG/$SIG_RELEASE_ASSET" \
-            --output "$archive"
-          printf '%s  %s\n' "$SIG_RELEASE_SHA256" "$archive" | sha256sum --check --strict -
-          mkdir -p "$destination"
-          tar -xf "$archive" -C "$destination"
-          compiler="$(find "$destination" -type f -name sig -print -quit)"
-          library_marker="$(find "$destination" -type f -path '*/lib/std/std.sig' -print -quit)"
-          test -n "$compiler" && test -n "$library_marker"
-          chmod +x "$compiler"
-          library="$(dirname "$(dirname "$library_marker")")"
-          echo "SIG=$compiler" >> "$GITHUB_ENV"
-          echo "SIG_LIB_DIR=$library" >> "$GITHUB_ENV"
-          dirname "$compiler" >> "$GITHUB_PATH"
-          "$compiler" version
-      - name: Prepare pinned runtime and build support with matching standard library
-        run: python tools/prepare_sig_runtime.py --installed-lib "$SIG_LIB_DIR" --output "$RUNNER_TEMP/sig-runtime" --github-env "$GITHUB_ENV"
-      - name: Compile portable hosted server
-        if: matrix.kind == 'hosted'
-        shell: bash
-        run: |
-          set -euo pipefail
-          args=()
-          # An explicit target selects the portable CPU baseline, never the
-          # build runner's native ISA. Pinned build support honors no-libc.
-          args+=(-Dtarget="$TARGET_TRIPLE" -Dintegral-version-banks=true)
-          # Table banks (the default): 4,096 tables and 1,600 columns.
-          args+=(-Dtext-bytes=200)
-          if [[ "$TARGET_SLUG" == *-linux || "$TARGET_SLUG" == *-windows ]]; then
-            args+=(-Dlink-libc=false)
-          fi
-          # Keep ELF debug sections out of the hosted distribution binary.
-          if [[ "$TARGET_SLUG" == *-linux ]]; then args+=(-Dstrip=true); fi
-          if [[ "$TARGET_SLUG" == *-macos ]]; then args+=(-Dlink-libc=true); fi
-          case "$RAMSQL_OPTIMIZE" in ReleaseFast|ReleaseSafe) ;; *) echo "unsupported optimize mode: $RAMSQL_OPTIMIZE" >&2; exit 1 ;; esac
-          "$SIG" build -Doptimize="$RAMSQL_OPTIMIZE" \
-            --prefix ".sig-cache/release/$TARGET_SLUG" "${args[@]}"
-      - name: Build the pinned Linux PostgreSQL launcher
-        if: matrix.slug == 'x86_64-linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v llvm-mc-18 || ! command -v llvm-objcopy-18; then
-            sudo apt-get update
-            sudo apt-get install -y llvm-18
-          fi
-          read -r archive_url archive_sha < <(PYTHONPATH=tools python -c 'from package_release import dependency_provenance; p = dependency_provenance(); print(p["archive"], p["sha256"])')
-          archive="$RUNNER_TEMP/canonical-zpm.tar.gz"
-          curl --fail --location --retry 3 "$archive_url" --output "$archive"
-          printf '%s  %s\n' "$archive_sha" "$archive" | sha256sum --check --strict -
-          zpm="$RUNNER_TEMP/canonical-zpm"
-          mkdir -p "$zpm"
-          tar -xf "$archive" --strip-components=1 -C "$zpm"
-          bash "$zpm/tools/build-pg-local.sh" "$SIG" ".sig-cache/release/$TARGET_SLUG"
-      - name: Package deterministic archive with source, license and capability manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          extra=()
-          if [[ "$TARGET_SLUG" == x86_64-linux ]]; then
-            extra+=(--local-launcher ".sig-cache/release/$TARGET_SLUG/pg-local-launcher")
-          fi
-          python tools/package_release.py package --target "$TARGET_SLUG" \
-            --binary ".sig-cache/release/$TARGET_SLUG/bin/$TARGET_BINARY" \
-            --output dist --revision "$SOURCE_REVISION" --source-date-epoch "$SOURCE_DATE_EPOCH" \
-            --optimize "$RAMSQL_OPTIMIZE" "${extra[@]}"
-      - name: Upload verified platform artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.slug }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 14
+      optimize: ${{ inputs.optimize || 'ReleaseFast' }}
+      retention_days: 14
 
   native-toolchain:
-    name: Bootstrap pinned Sig and validate native SB0X and SB0K
+    name: SB0
     needs: metadata
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      NATIVE_SIG_REVISION: ${{ needs.metadata.outputs.native_sig_revision }}
-      SIG_RELEASE_TAG: ${{ fromJSON(needs.metadata.outputs.native_sig_bootstrap).tag }}
-      SIG_RELEASE_ASSET: ${{ fromJSON(needs.metadata.outputs.native_sig_bootstrap).asset }}
-      SIG_RELEASE_SHA256: ${{ fromJSON(needs.metadata.outputs.native_sig_bootstrap).sha256 }}
-      SOURCE_REVISION: ${{ needs.metadata.outputs.revision }}
-      SOURCE_DATE_EPOCH: ${{ needs.metadata.outputs.epoch }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.metadata.outputs.revision }}
-      - name: Require reviewed immutable native compiler source
-        shell: bash
-        run: |
-          if [[ ! "$NATIVE_SIG_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::Native compiler source pin is pending verified SB0 database and loader QEMU tests.'
-            exit 1
-          fi
-      - uses: actions/checkout@v4
-        with:
-          repository: SB0LTD/sig
-          ref: ${{ needs.metadata.outputs.native_sig_revision }}
-          path: .sig-cache/native-sig-source
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install checksum-verified published Sig bootstrap
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/$SIG_RELEASE_ASSET"
-          destination="$RUNNER_TEMP/sig-bootstrap"
-          curl --fail --location --retry 3 \
-            "https://github.com/SB0LTD/sig/releases/download/$SIG_RELEASE_TAG/$SIG_RELEASE_ASSET" --output "$archive"
-          printf '%s  %s\n' "$SIG_RELEASE_SHA256" "$archive" | sha256sum --check --strict -
-          mkdir -p "$destination"
-          tar -xf "$archive" -C "$destination"
-          compiler="$(find "$destination" -type f -name sig -print -quit)"
-          test -n "$compiler"
-          chmod +x "$compiler"
-          echo "SIG_BOOTSTRAP=$compiler" >> "$GITHUB_ENV"
-          "$compiler" version
-      - name: Build native code-generation compiler from pinned Sig source
-        shell: bash
-        run: |
-          set -euo pipefail
-          source="$GITHUB_WORKSPACE/.sig-cache/native-sig-source"
-          test "$(git -C "$source" rev-parse HEAD)" = "$NATIVE_SIG_REVISION"
-          mkdir -p "$RUNNER_TEMP/native-toolchain/bin"
-          bash "$source/ci/build-sb0-codegen.sh" "$SIG_BOOTSTRAP" \
-            "$RUNNER_TEMP/native-toolchain/bin/sig" "$RUNNER_TEMP/native-compiler-cache"
-          cp -a "$source/lib" "$RUNNER_TEMP/native-toolchain/lib"
-      - name: Verify native database code generation under QEMU
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v qemu-system-aarch64 >/dev/null; then
-            # Some hosted runners throttle this mirror to a few KiB/s. Keep
-            # Ubuntu's signed package validation and use its official archive.
-            if [[ -f /etc/apt/apt-mirrors.txt ]]; then
-              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
-            fi
-            sudo timeout 180 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-            sudo timeout 180 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install --no-install-recommends -y qemu-system-arm ipxe-qemu
-          fi
-          bash .sig-cache/native-sig-source/ci/test-sb0-database-codegen.sh \
-            "$RUNNER_TEMP/native-toolchain/bin/sig" "$RUNNER_TEMP/native-probe"
-      - name: Record exact compiler, source, library and bootstrap provenance
-        shell: bash
-        run: |
-          python - <<'PY'
-          import hashlib, json, os, subprocess, sys
-          from pathlib import Path
-          sys.path.insert(0, 'tools')
-          from package_release import native_bootstrap_toolchain
-          root = Path(os.environ['RUNNER_TEMP']) / 'native-toolchain'
-          compiler = root / 'bin/sig'
-          revision = os.environ['NATIVE_SIG_REVISION']
-          record = {'schema': 1, 'kind': 'source-build',
-                    'source_repository': 'https://github.com/SB0LTD/sig', 'source_revision': revision,
-                    'library_revision': revision, 'compiler_sha256': hashlib.sha256(compiler.read_bytes()).hexdigest(),
-                    'compiler_version': subprocess.check_output([str(compiler), 'version'], text=True).strip(),
-                    'bootstrap': native_bootstrap_toolchain(), 'llvm_backend': False,
-                    'build_command': 'ci/build-sb0-codegen.sh BOOTSTRAP OUTPUT CACHE',
-                    'database_codegen_qemu': 'passed'}
-          (root / 'toolchain.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
-          PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-sb0-toolchain
-          path: ${{ runner.temp }}/native-toolchain/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 14
+    uses: ./.github/workflows/sb0.yml
+    with:
+      revision: ${{ needs.metadata.outputs.revision }}
+      epoch: ${{ needs.metadata.outputs.epoch }}
+      native_sig_revision: ${{ needs.metadata.outputs.native_sig_revision }}
+      native_sig_bootstrap: ${{ needs.metadata.outputs.native_sig_bootstrap }}
+      compiler_cache: false
+      require_server_evidence: true
+      retention_days: 14
 
-      - name: Build, verify and package the SB0X server and the SB0K UART image
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/native-toolchain"
-          expected="$(python -c 'import json,os;from pathlib import Path;print(json.loads((Path(os.environ["RUNNER_TEMP"])/"native-toolchain/toolchain.json").read_text())["compiler_sha256"])')"
-          printf '%s  %s\n' "$expected" "$root/bin/sig" | sha256sum --check --strict -
-          export SIG="$root/bin/sig" SIG_LIB_DIR="$root/lib"
-          # The SB0 channel session (src/platform/sb0_app.sig) keeps its
-          # QEMU run on the public SB0 ABI conformance fixture; it is not
-          # packaged, the SB0X release is the full server below.
-          channel=".sig-cache/release/sb0x-channel"
-          python tools/build_sb0.py --format sb0x --app channel --optimize ReleaseSmall --output "$channel/ramsql.sb0x"
-          python tools/test_sb0.py --format sb0x --image "$channel/ramsql.sb0x" --report "$channel/runtime-test.json"
-          for format in sb0x sb0k; do
-            slug="aarch64-sb0-$format"
-            directory=".sig-cache/release/$slug"
-            binary="$directory/bin/ramsql.$format"
-            if [ "$format" = sb0x ]; then
-              # The full server (src/main.sig), build_sb0.py's default SB0X
-              # app. CI cannot boot Galaxy: test_sb0_server.py --evidence
-              # checks the header and Galaxy's loader limits and requires
-              # the committed Galaxy run to have tested this exact image.
-              python tools/build_sb0.py --format sb0x --optimize ReleaseSmall --output "$binary"
-              python tools/test_sb0_server.py --image "$binary" \
-                --evidence compatibility/evidence/sb0x-server-runtime.json --report "$directory/runtime-test.json"
-            else
-              # SB0K is always the UART session, executed here under QEMU.
-              python tools/build_sb0.py --format sb0k --app channel --optimize ReleaseSmall --output "$binary"
-              python tools/test_sb0.py --format sb0k --image "$binary" --report "$directory/runtime-test.json"
-            fi
-            python tools/package_release.py package --target "$slug" --binary "$binary" --output "dist/$slug" \
-              --revision "$SOURCE_REVISION" --source-date-epoch "$SOURCE_DATE_EPOCH" --optimize ReleaseSmall \
-              --verification "$directory/runtime-test.json" --toolchain-manifest "$root/toolchain.json"
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-aarch64-sb0-sb0x
-          path: dist/aarch64-sb0-sb0x/*
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-aarch64-sb0-sb0k
-          path: dist/aarch64-sb0-sb0k/*
-          if-no-files-found: error
-          retention-days: 14
-      - name: Preserve native validation diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-diagnostics
-          path: .sig-cache/release/
-          if-no-files-found: ignore
-          retention-days: 14
+  dialect-clients:
+    name: Clients
+    needs: [metadata, build]
+    uses: ./.github/workflows/dialects.yml
+    with:
+      artifact_name: release-linux-x64
+      packaged: true
+      revision: ${{ needs.metadata.outputs.revision }}
 
   hosted-runtime:
     name: Execute release artifact (${{ matrix.slug }})
@@ -411,7 +188,7 @@ jobs:
           architecture: ${{ matrix.python_arch }}
       - uses: actions/download-artifact@v4
         with:
-          name: release-${{ matrix.slug }}
+          name: ${{ matrix.artifact }}
           path: .sig-cache/release-input
       - name: Verify archive, provenance, hashes and architecture; install exact release binary
         run: |
@@ -421,6 +198,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install independent database clients
         run: python -m pip install -r tools/requirements-test.txt
+      - name: Install the package and log in for the first time
+        run: |
+          python tools/test_package_install.py --input .sig-cache/release-input `
+            --target $env:TARGET_SLUG --revision $env:SOURCE_REVISION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test command line and bounded SQL streams
         run: python tools/test_cli.py --expect-integral-version-banks
       - name: Test native machine planning and PostgreSQL memory admission
@@ -503,7 +285,7 @@ jobs:
         run: |
           python tools/package_release.py runtime-report --verification .sig-cache/verified-artifact.json `
             --report "runtime-evidence/runtime-$env:TARGET_SLUG.json" `
-            --tests tools/test_cli.py tools/test_server.py tools/test_clients.py tools/test_auth.py tools/test_auth_mysql_tds.py tools/test_postgres_tls.py tools/test_persistence.py tools/test_checkpoint_runtime.py tools/test_capacity.py tools/test_beta.py tools/test_reviewer_runtime.py tools/test_workers.py tools/test_mixed_concurrency.py tools/test_wide_schema.py tools/test_machine_capacity.py tools/test_streamed_joins.py tools/test_database_cluster.py tools/test_lazy_blocks.py tools/test_statement_reuse.py tools/test_pk_path.py tools/test_response_path.py tools/test_abandoned.py tools/test_result_streaming.py
+            --tests tools/test_cli.py tools/test_server.py tools/test_clients.py tools/test_auth.py tools/test_auth_mysql_tds.py tools/test_postgres_tls.py tools/test_persistence.py tools/test_checkpoint_runtime.py tools/test_capacity.py tools/test_beta.py tools/test_reviewer_runtime.py tools/test_workers.py tools/test_mixed_concurrency.py tools/test_wide_schema.py tools/test_machine_capacity.py tools/test_streamed_joins.py tools/test_database_cluster.py tools/test_lazy_blocks.py tools/test_statement_reuse.py tools/test_pk_path.py tools/test_response_path.py tools/test_abandoned.py tools/test_result_streaming.py tools/test_package_install.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
@@ -528,7 +310,7 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: release-x86_64-linux
+          name: release-linux-x64
           path: .sig-cache/benchmark-input
       - name: Install exact checksummed release image and independent client
         run: |
@@ -566,13 +348,11 @@ jobs:
       revision: ${{ needs.metadata.outputs.revision }}
 
   assemble:
-    name: Verify full matrix and attest release bundle
-    needs: [metadata, native-tests, build, native-toolchain, hosted-runtime, benchmark, postgres-qualification, postgres-copy-batches]
+    name: Verify full matrix and assemble release bundle
+    needs: [metadata, native-tests, build, native-toolchain, dialect-clients, hosted-runtime, benchmark, postgres-qualification, postgres-copy-batches]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     env:
       SOURCE_REVISION: ${{ needs.metadata.outputs.revision }}
     steps:
@@ -619,10 +399,6 @@ jobs:
           PY
       - name: Require every target and verify every checksum
         run: python tools/package_release.py assemble --output dist --revision "$SOURCE_REVISION"
-      - name: Attest exact bundle bytes
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: ramsql-release-bundle
@@ -630,10 +406,30 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Signs with this repository's identity, so never for a pull request.
+  attest:
+    name: Attest release bundle
+    needs: [metadata, assemble]
+    if: needs.metadata.outputs.publish_allowed == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ramsql-release-bundle
+          path: dist
+      - name: Attest exact bundle bytes
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+
   publish:
     name: Publish qualified release or CI prerelease
-    needs: [metadata, assemble]
-    if: needs.metadata.outputs.publish_allowed == 'true'
+    needs: [metadata, assemble, attest]
+    if: needs.metadata.outputs.publish_allowed == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -691,3 +487,20 @@ jobs:
           gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" \
             --target "$SOURCE_REVISION" --verify-tag --title "$title" \
             --notes-file "$notes" "${args[@]}"
+
+  result:
+    if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'full-qualification')
+    needs: [metadata, native-tests, build, native-toolchain, dialect-clients, hosted-runtime, benchmark, postgres-qualification, postgres-copy-batches, assemble, attest, publish]
+    name: Release result
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/report-outcome
+        with:
+          self: Release result
+          needs: ${{ toJSON(needs) }}

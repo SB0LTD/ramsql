@@ -46,7 +46,9 @@ Both are `sig build` steps; neither is part of the default build.
   on one thread, runs a hand-written loop over the same committed narrow
   columns (width-typed, no decode buffer, no SQL machinery), checks both give
   the same answer, and prints ns/row, scan bytes/row and their ratio:
-  `ramsql-scan-oracle subset|full|filter [repeat] [query]`. The filter mode
+  `ramsql-scan-oracle subset|full|filter [repeat] [query|all] [rows|batch]`.
+  The last argument keeps every fold row by row or a zone at a time (ZPM
+  `docs/SQL_BATCH_FOLDS.md`); without it the table's size decides. The filter mode
   also times the size suite's top-N and the result path in process (a wire
   session without sockets: server and DataRow-encode nanoseconds per
   returned row). A query name runs that query alone, for profiles.

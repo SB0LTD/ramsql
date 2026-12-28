@@ -1,0 +1,6 @@
+# Python drivers and object mappers the MySQL and SQL Server client tests use,
+# beside tools/requirements-test.txt. mysqlclient is built against libmysqlclient.
+mysqlclient==2.3.2
+pymssql==2.5.0
+SQLAlchemy==2.1.10
+Django==6.1.4

@@ -9,6 +9,22 @@ on:
       full:
         required: true
         type: boolean
+      # How the suite divides over machines (tools/ci_plan.py). Each value is a
+      # JSON list with one entry per job; an entry may name several shards,
+      # profiles or lanes, which then share that machine one after another.
+      contracts:
+        required: true
+        type: string
+      profiles:
+        required: true
+        type: string
+      runtime:
+        required: true
+        type: string
+      shared_build:
+        description: The runtime job builds the test binaries itself instead of taking them from a build job
+        required: true
+        type: boolean
 
 permissions:
   contents: read
@@ -18,49 +34,18 @@ env:
 
 jobs:
   native-build:
+    if: ${{ !inputs.shared_build }}
     name: Build native test binaries (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
     timeout-minutes: 30
-    defaults:
-      run:
-        shell: pwsh
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: ./.github/actions/setup-native-sig
-      - name: Select a portable target for the shared binaries
-        run: |
-          $arch = switch ($env:RUNNER_ARCH) {
-            'X64' { 'x86_64' }
-            'ARM64' { 'aarch64' }
-            default { throw "Unsupported shared runner architecture $env:RUNNER_ARCH" }
-          }
-          $platform = switch ($env:RUNNER_OS) {
-            'Linux' { 'linux-gnu' }
-            'macOS' { 'macos' }
-            'Windows' { 'windows' }
-            default { throw "Unsupported shared runner platform $env:RUNNER_OS" }
-          }
-          "SHARED_NATIVE_TARGET=$arch-$platform" >> $env:GITHUB_ENV
-      - name: Build RAMSQL
-        run: |
-          $arguments = @('build', '-Doptimize=ReleaseSafe', '-j2', "-Dtarget=$env:SHARED_NATIVE_TARGET")
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and test the reusable checkpoint crash fixture
-        if: inputs.full
-        run: |
-          $arguments = @('build', 'test-checkpoint-startup', '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2', '--benchmark', "-Dtarget=$env:SHARED_NATIVE_TARGET")
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Record native test binary checksums
-        env:
-          NATIVE_CI_FULL: ${{ inputs.full }}
-        run: python tools/native_ci_binary.py record
+      - uses: ./.github/actions/build-native-test-binaries
+        with:
+          full: ${{ inputs.full }}
       - uses: actions/upload-artifact@v4
         with:
           name: native-ci-${{ inputs.os }}
@@ -70,14 +55,15 @@ jobs:
 
   native-contracts:
     if: inputs.full
-    name: Native contracts (${{ inputs.os }}, ${{ matrix.shard }})
+    name: Native contracts (${{ inputs.os }}, ${{ matrix.shards }})
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 45
+    # 45 minutes for a group; a shared machine runs two.
+    timeout-minutes: ${{ inputs.shared_build && 90 || 45 }}
     strategy:
       fail-fast: false
       max-parallel: 16
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shards: ${{ fromJSON(inputs.contracts) }}
     defaults:
       run:
         shell: pwsh
@@ -90,27 +76,38 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .sig-cache/step_rss.bin
-          key: native-contract-rss-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ github.run_id }}
-          restore-keys: native-contract-rss-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-
-      - name: Compile and run this contract shard
+          key: native-contract-rss-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shards }}-${{ github.run_id }}
+          restore-keys: native-contract-rss-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shards }}-
+      - name: Compile and run these contract groups
         env:
-          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
         run: |
-          $arguments = @('build', "test-contracts-$env:SHARD", '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2', '--benchmark')
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # A failed group does not hide the result of the next one.
+          $failed = @()
+          foreach ($shard in $env:SHARDS.Split(' ')) {
+            Write-Host "::group::Contract group $shard"
+            $arguments = @('build', "test-contracts-$shard", '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2', '--benchmark')
+            if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
+            & $env:SIG @arguments
+            $status = $LASTEXITCODE
+            Write-Host '::endgroup::'
+            if ($status -ne 0) { $failed += $shard }
+          }
+          if ($failed.Count -ne 0) {
+            Write-Host "::error::Contract groups that failed: $($failed -join ', ')"
+            exit 1
+          }
 
   native-profiles:
     if: inputs.full
-    name: Native profile (${{ inputs.os }}, ${{ matrix.profile }})
+    name: Native profile (${{ inputs.os }}, ${{ matrix.profiles }})
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 35
+    timeout-minutes: ${{ inputs.shared_build && 75 || 35 }}
     strategy:
       fail-fast: false
       max-parallel: 16
       matrix:
-        profile: [debug, fast, replay, wide]
+        profiles: ${{ fromJSON(inputs.profiles) }}
     defaults:
       run:
         shell: pwsh
@@ -120,11 +117,12 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/setup-native-sig
+        id: sig
       - name: Install the PostgreSQL client for native server checks
-        if: matrix.profile == 'debug' || matrix.profile == 'wide'
+        if: contains(matrix.profiles, 'debug') || contains(matrix.profiles, 'wide')
         run: python -m pip install -r tools/requirements-test.txt
       - name: Require native workers to serve queries in a Debug build
-        if: matrix.profile == 'debug'
+        if: ${{ !cancelled() && steps.sig.outcome == 'success' && contains(matrix.profiles, 'debug') }}
         run: |
           $arguments = @('build', '-j2', '--benchmark', '--prefix', '.sig-cache/debug-workers')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
@@ -134,14 +132,14 @@ jobs:
           python tools/test_workers.py --smoke --binary $binary
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run the native benchmark and read profiler
-        if: matrix.profile == 'fast'
+        if: ${{ !cancelled() && steps.sig.outcome == 'success' && contains(matrix.profiles, 'fast') }}
         run: |
           $arguments = @('build', 'benchmark', 'profile-reads', '-Doptimize=ReleaseFast', '-j2', '--benchmark')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Validate production trace replay and corrupt input rejection
-        if: matrix.profile == 'replay'
+        if: ${{ !cancelled() && steps.sig.outcome == 'success' && contains(matrix.profiles, 'replay') }}
         run: |
           $arguments = @('build', 'ramsql-production-bench', '-Doptimize=ReleaseSafe', '-Dwork-rows=2048', '-j2', '--benchmark')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
@@ -151,7 +149,7 @@ jobs:
           python tools/test_production_replay.py --binary $binary
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Require configurable columns, returned rows and text through libpq
-        if: matrix.profile == 'wide'
+        if: ${{ !cancelled() && steps.sig.outcome == 'success' && contains(matrix.profiles, 'wide') }}
         run: |
           $arguments = @('build', '-Doptimize=ReleaseSafe', '-Dcolumns=16', '-Dresult-rows=1024', '-Dwork-rows=1024', '-Drows=1024', '-Dtext-bytes=256', '-Dclients=4', '-Dtables=4', '-j2', '--benchmark', '--prefix', '.sig-cache/beta-wide')
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
@@ -163,15 +161,16 @@ jobs:
 
   native-runtime:
     needs: native-build
-    name: Native runtime (${{ inputs.os }}, ${{ matrix.lane }})
+    # A shared machine has no build job: it builds the binaries it tests.
+    if: ${{ !cancelled() && (needs.native-build.result == 'success' || inputs.shared_build) }}
+    name: Native runtime (${{ inputs.os }}, ${{ matrix.lanes }})
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.shared_build && 75 || 25 }}
     strategy:
       fail-fast: false
       max-parallel: 16
       matrix:
-        # power: block-device fault qualification, Linux runners only (sudo, device mapper).
-        lane: ${{ fromJSON(inputs.full && (startsWith(inputs.os, 'ubuntu') && '["clients","reads","durability","power"]' || '["clients","reads","durability"]') || '["clients"]') }}
+        lanes: ${{ fromJSON(inputs.runtime) }}
     defaults:
       run:
         shell: pwsh
@@ -180,16 +179,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: ./.github/actions/build-native-test-binaries
+        if: inputs.shared_build
+        with:
+          full: ${{ inputs.full }}
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.shared_build }}
         with:
           name: native-ci-${{ inputs.os }}
           path: sig-out/bin
+      # From here on every step runs even after a failure, so that one failing
+      # test hides neither its lane's other tests nor another lane's.
       - name: Verify and enable the shared native test binaries
+        id: binaries
         env:
           NATIVE_CI_FULL: ${{ inputs.full }}
         run: python tools/native_ci_binary.py verify
       - name: Test release matrix and deterministic packaging
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: |
           python tools/test_ci_sample.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -204,47 +211,35 @@ jobs:
           python tools/test_production_workloads.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run demonstration
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: |
           $binary = if ($env:RUNNER_OS -eq "Windows") { "./sig-out/bin/ramsql.exe" } else { "./sig-out/bin/ramsql" }
           & $binary --demo
       - name: Test command line and bounded SQL streams
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: python tools/test_cli.py
       - name: Test native machine planning and PostgreSQL memory admission
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: python tools/test_machine_capacity.py
       - name: Test TCP framing, fairness, limits and session cleanup
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: python tools/test_server.py
       - name: Install independent database clients for tests
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
         run: python -m pip install -r tools/requirements-test.txt
       - name: Test PostgreSQL, MySQL and SQL Server clients
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: python tools/test_clients.py
       - name: Test SCRAM authentication with independent clients
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: python tools/test_auth.py
       - name: Test structured logging, statistics views and --stats-interval
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: python tools/test_monitoring.py
-      - name: Install Microsoft ODBC Driver 18 for SQL Server (Linux)
-        if: matrix.lane == 'clients' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! odbcinst -q -d 2>/dev/null | grep -qx '\[ODBC Driver 18 for SQL Server\]'; then
-            if ! grep -rqs 'packages.microsoft.com/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d/; then
-              . /etc/os-release
-              curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg
-              echo "deb [signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/${VERSION_ID}/prod ${VERSION_CODENAME} main"                 | sudo tee /etc/apt/sources.list.d/microsoft-prod.list
-            fi
-            sudo apt-get update
-            sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc
-          fi
-          odbcinst -q -d
+      - uses: ./.github/actions/setup-mssql-odbc
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') && runner.os == 'Linux' }}
       - name: Install Microsoft ODBC Driver 18 for SQL Server (Windows)
-        if: matrix.lane == 'clients' && runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') && runner.os == 'Windows' }}
         run: |
           if (-not (Get-OdbcDriver -Name 'ODBC Driver 18 for SQL Server' -Platform '64-bit' -ErrorAction SilentlyContinue)) {
             choco install sqlserver-odbcdriver -y --no-progress
@@ -252,19 +247,19 @@ jobs:
           }
           Get-OdbcDriver -Name 'ODBC Driver 18*' | Format-Table Name, Platform
       - name: Test MySQL and TDS password logins over TLS
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         # Microsoft's ODBC Driver 18 is mandatory where it is installed above.
         run: |
           if ($env:RUNNER_OS -eq 'macOS') { python tools/test_auth_mysql_tds.py }
           else { python tools/test_auth_mysql_tds.py --require-odbc }
       - name: Test listen addresses (non-loopback IPv4, IPv6), exclusive binds and the login deadline
-        if: matrix.lane == 'clients'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') }}
         run: python tools/test_listen.py --require-remote
       - name: Test shared-store writes and durable restart
-        if: matrix.lane == 'clients' && env.QUICK == 'true'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') && env.QUICK == 'true' }}
         run: python tools/test_workers.py --smoke
       - name: Run one sampled read-path regression suite
-        if: matrix.lane == 'clients' && env.QUICK == 'true'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') && env.QUICK == 'true' }}
         run: |
           $suite = python tools/ci_sample.py --key "$env:GITHUB_SHA" test_lazy_blocks.py test_statement_reuse.py test_pk_path.py test_response_path.py test_abandoned.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -272,10 +267,10 @@ jobs:
           python "tools/$suite"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test packaged credential onboarding with libpq
-        if: matrix.lane == 'clients' && env.QUICK != 'true'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'clients') && env.QUICK != 'true' }}
         run: python tools/test_beta.py
       - name: Test PostgreSQL idle transaction expiry and lock release
-        if: matrix.lane == 'reads'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         run: |
           $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
           [int[]]$workers = @(1, 4)
@@ -284,27 +279,27 @@ jobs:
           python tools/test_pg_transaction_timeout.py --binary $binary --report sig-out/transaction-timeout.json --workers @workers
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test retained read plans, lazy transactions and abandoned peers
-        if: matrix.lane == 'reads'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         run: |
           foreach ($script in @('test_lazy_blocks.py', 'test_statement_reuse.py', 'test_pk_path.py', 'test_response_path.py', 'test_abandoned.py')) {
             python "tools/$script"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Test bounded PostgreSQL results, snapshots and stalled readers
-        if: matrix.lane == 'reads'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         run: |
           $binary = if ($env:RUNNER_OS -eq 'Windows') { 'sig-out/bin/ramsql.exe' } else { 'sig-out/bin/ramsql' }
           [int[]]$workers = @(1, 4)
           python tools/test_result_streaming.py --binary $binary --report sig-out/result-streaming.json --workers @workers
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload bounded PostgreSQL result qualification
-        if: ${{ matrix.lane == 'reads' && always() }}
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         uses: actions/upload-artifact@v4
         with:
           name: result-streaming-${{ inputs.os }}
           path: sig-out/result-streaming.json
       - name: Install stock PostgreSQL and OpenSSL clients for TLS qualification
-        if: matrix.lane == 'reads'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         run: |
           if ($env:RUNNER_OS -eq 'Windows') {
             if ($env:PGBIN -and (Test-Path (Join-Path $env:PGBIN 'psql.exe'))) {
@@ -327,7 +322,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Test PostgreSQL TLS (SSLRequest and direct) with stock clients and multiple workers
-        if: matrix.lane == 'reads'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         run: |
           psql --version
           openssl version
@@ -338,36 +333,48 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Upload PostgreSQL TLS qualification reports
-        if: ${{ matrix.lane == 'reads' && !cancelled() }}
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         uses: actions/upload-artifact@v4
         with:
           name: postgres-tls-${{ inputs.os }}
           path: ${{ runner.temp }}/ramsql-tls-*.json
       - name: Require reviewer runtime capacity, join, loading and admission regressions
-        if: matrix.lane == 'reads'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         run: python tools/test_reviewer_runtime.py
       - name: Require bounded three-table aggregates over real SQL-loaded data
-        if: matrix.lane == 'reads'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'reads') }}
         run: python tools/test_streamed_joins.py
       - name: Require native worker shared-store and protocol safety
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: |
           python tools/test_workers.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/test_reader_stall.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_cancel_long_read.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Require consistent snapshots under mixed durable reads and writes
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: |
           python tools/test_mixed_concurrency.py --seconds 20
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/test_mixed_concurrency.py --seconds 20 --writers 8 --readers 24 --read-cache-bytes ''
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check updates and print their rate beside analytic readers
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
+        run: python tools/benchmark_update_rate.py --rows 100000 --seconds 5
       - name: Require thousands of tables and 1600-column tables in table and schema memory
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_wide_schema.py
+      - name: Require a planned large table to cost what it holds, and its indexes when created
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
+        run: python tools/test_large_table_memory.py
 
       - name: Test durable commits, process crashes, corruption and offline restore
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_persistence.py
       - name: Stop gracefully on SIGTERM and Ctrl-Break, pid file, health probe and Windows service
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         # GitHub's Windows runners are elevated: --service installs, starts
         # and stops a temporary service with sc.exe.
         run: |
@@ -376,32 +383,35 @@ jobs:
           python tools/test_lifecycle.py @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Kill RAMSQL at checkpoint publication and WAL handoff boundaries
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: |
           $suffix = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
           $arguments = @('--fixture', "sig-out/bin/contract-checkpoint-startup$suffix", '--concurrent')
           python tools/test_checkpoint_runtime.py @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Bound writer stalls while checkpoint generations are written
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_checkpoint_stall.py --sizes 10000,100000
       - name: Back up running checkpoint databases, retire superseded generations and kill retirement at every file
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: |
           $suffix = if ($env:RUNNER_OS -eq 'Windows') { '.exe' } else { '' }
           python tools/test_checkpoint_backup.py --fixture "sig-out/bin/contract-checkpoint-startup$suffix"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Open WAL, backup and checkpoint files written by the published 0.4.9 binary
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_upgrade.py
+      - name: Keep compressed columns through COPY, replay, backup and checkpoint
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
+        run: python tools/test_compression.py
       - name: Test durable PostgreSQL database routing, isolation and restart
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_database_cluster.py
       - name: Require larger runtime storage, durable reopen and restore
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_capacity.py
       - name: Install device-mapper fault targets, strace and xfsprogs
-        if: matrix.lane == 'power'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'power') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -414,12 +424,12 @@ jobs:
           fi
           sudo dmsetup targets
       - name: Replay power cuts at flush points, fail directory syncs and storage devices under live writers
-        if: matrix.lane == 'power'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'power') }}
         shell: bash
         run: |
           sudo python3 tools/test_power_failure.py --binary sig-out/bin/ramsql --require-log-writes --require-strace --report "$RUNNER_TEMP/power-failure.json"
       - name: Upload power-failure qualification report
-        if: ${{ matrix.lane == 'power' && !cancelled() }}
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'power') }}
         uses: actions/upload-artifact@v4
         with:
           name: power-failure-${{ inputs.os }}

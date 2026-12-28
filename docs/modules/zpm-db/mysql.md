@@ -10,6 +10,16 @@
 | Status | beta (local trust, or caching_sha2_password over TLS) |
 | Formatting (`sig fmt --check`) | `mysql.sig` dirty (measured at `2f060c2`, 2026-10-30; REPO-21) |
 
+> **Protocol update (RamSQL 0.5.2).** Prepared statements, cursors, column
+> metadata, multi-statements, session reset, KILL and the rest of the command
+> set now exist: see [the MySQL port](../../MYSQL_PROTOCOL.md). The module is
+> `mysql.sig` with `mysql_packet.sig`, `mysql_values.sig`,
+> `mysql_statements.sig`, `mysql_variables.sig` and `mysql_errors.sig`.
+> Sections 1 to 8 describe the older baseline. NET-07 (no trap on an unknown
+> cell) and NET-11 (error text from one table) are addressed, and the rest of
+> NET-12 (error 1153 for a long packet). INV-MYSQL-2 changed: a reply with
+> bytes written and nothing consumed is part of a longer answer.
+
 > **Authentication update (2026-12-08, RamSQL 0.5.0).** Password logins over TLS against SCRAM-SHA-256 verifiers now exist; see [MySQL and TDS password logins](../../MYSQL_TDS_AUTHENTICATION.md). NET-05 and NET-12 are addressed there. Role passwords set in SQL (`pg_authid.rolpassword`) are used as well with role binding: see [role passwords set in SQL](../../MYSQL_TDS_AUTHENTICATION.md#role-passwords-set-in-sql). Line references below reflect the older baseline.
 
 ## 1. Purpose and scope
