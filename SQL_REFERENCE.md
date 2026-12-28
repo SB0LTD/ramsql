@@ -135,12 +135,27 @@ IntervalStyle) are listed with their SQLSTATEs in
 TDS clients receive NUMERIC, REAL/DOUBLE, temporal and JSON values as text
 columns (no native DECIMAL/DOUBLE/DATETIME metadata).
 
+The MySQL port reads [MySQL 8 SQL](docs/MYSQL_DIALECT.md), not the subset of this
+page.
+
 MySQL and TDS sessions additionally accept integer 0/1 when assigning BOOLEAN
 values (INSERT/UPDATE), for common BIT client encodings; expressions are typed
 identically on every listener. Raw library configurations retain the ZPM
 defaults (ASC NULLS FIRST, 64-bit INTEGER outside the PostgreSQL dialect);
 select `integer_bits = 32` and `nulls_first_ascending = false` for PostgreSQL
 scalar semantics.
+
+SQL Server (TDS) sessions run T-SQL batches: variables, IF / WHILE /
+TRY ... CATCH, stored procedures, `sp_executesql`, IDENTITY and DEFAULT
+constraints, MERGE, OUTPUT, APPLY, PIVOT, JSON and string functions, table
+variables and #temp tables, `sys.*` and `INFORMATION_SCHEMA`, nested
+transactions, savepoints, XACT_ABORT and SQL Server's error numbers. Strings
+compare without letter case. The
+[dialect document](https://github.com/SB0LTD/zpm/blob/main/docs/tsql.md)
+lists the differences and what is refused (cursors, triggers, T-SQL
+functions and table-valued parameters among them).
+`tools/test_tsql_dialect.py` runs the same batches on RAMSQL and, when
+`RAMSQL_MSSQL_REFERENCE` names one, on a real SQL Server.
 
 Transactions are READ COMMITTED only, over row versions in one shared store
 (no per-connection copies). Every statement takes a new snapshot, so it sees

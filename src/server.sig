@@ -230,6 +230,9 @@ const config: sql.Config = storageConfig(.{
     .regress_helpers = profile.regress_helpers,
     .external_workspace = true,
     .external_results = true,
+    // MySQL connections: ZPM's MySQL dialect layer (configureStore binds
+    // its memory). PostgreSQL and TDS statements never enter it.
+    .mysql_dialect = true,
     .tables = profile.tables,
     .columns = profile.columns,
     .result_rows = profile.result_rows,
@@ -1417,9 +1420,9 @@ const Client = struct {
     /// message is sent as far as the socket takes it at once: a peer that
     /// does not read is closed without it, never waited for. It is left out
     /// as well where the client could not read it: behind an unsent or
-    /// partly sent reply, during a TLS handshake (no keys yet), and before
-    /// the first byte on a TLS listener (the client may be about to start
-    /// TLS). An idle MySQL or TDS session closes without words, as those
+    /// partly sent reply, during a TLS handshake (no keys yet), and on a TLS
+    /// listener to a client that sent nothing yet or began TLS out of turn
+    /// (canExplain). An idle MySQL or TDS session closes without words, as those
     /// servers do.
     fn expireConnection(self: *Client) void {
         const login = self.loginPending();
@@ -1453,7 +1456,12 @@ const Client = struct {
     fn canExplain(self: *const Client) bool {
         if (self.closing or self.commit_wait != 0 or self.output_len != 0 or self.upgrade != null) return false;
         const transport = self.transport orelse return true;
-        return transport.phase == .ssl_request or (transport.established() and !transport.needsWrite());
+        // Before TLS: only to a client that began a startup packet or an
+        // SSLRequest. The length they start with is below 16 MiB, so its
+        // first byte is 0; anything else, such as a TLS record sent after a
+        // refused GSSENCRequest, comes from a client that expects no plaintext.
+        if (transport.phase == .ssl_request) return transport.prefix_used != 0 and transport.prefix[0] == 0;
+        return transport.established() and !transport.needsWrite();
     }
 
     fn terminateRequested(self: *const Client) bool {
@@ -5475,8 +5483,9 @@ fn storagePlan(options: Options) !StoragePlan {
     const replay_start = write_set_end;
     const replay_scratch_end = try std.math.add(usize, replay_start, Raw.replayScratchBytes(replay_entries) catch return error.InvalidServerOptions);
     // Table banks: the replay overlay's column pool holds the definitions a
-    // record (or a base image, the whole schema) creates or alters.
-    const replay_columns: usize = if (comptime table_banks) schema_budget.columns else 0;
+    // record (or a base image, the whole schema) creates or alters: nothing
+    // with --memory, which reads neither.
+    const replay_columns: usize = if (comptime table_banks) (if (options.memory) 0 else schema_budget.columns) else 0;
     const replay_columns_start = if (comptime table_banks) std.mem.alignForward(usize, replay_scratch_end, @alignOf(Raw.Column)) else replay_scratch_end;
     const replay_end = try std.math.add(usize, replay_columns_start, try std.math.mul(usize, replay_columns, if (comptime table_banks) @sizeOf(Raw.Column) else 0));
     // One cursor or loop query holds at most --result-rows rows; twice that
@@ -6736,7 +6745,22 @@ fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anye
     }
 }
 
+/// The MySQL layer's memory: one statement at a time under lockStore,
+/// whichever database it is for, and a session per MySQL connection (a
+/// server with a MySQL listener has at most standard_capacity clients).
+/// All-zero .bss like the store's: a server without the listener never
+/// touches it.
+var mysql_workspace_memory: [@sizeOf(Store.MysqlWorkspace)]u8 align(@alignOf(Store.MysqlWorkspace)) = @splat(0);
+var mysql_session_memory: [@sizeOf([standard_capacity]Store.MysqlSessionSlot)]u8 align(@alignOf(Store.MysqlSessionSlot)) = @splat(0);
+const mysql_workspace: *Store.MysqlWorkspace = @ptrCast(&mysql_workspace_memory);
+const mysql_sessions: *[standard_capacity]Store.MysqlSessionSlot = @ptrCast(&mysql_session_memory);
+
 fn configureStore(target: *Store, options: Options) void {
+    if (options.protocol == .mysql or options.mysql_port != null) {
+        // (a cluster's later databases join the first one's)
+        if (target == store) mysql_workspace.init(mysql_sessions);
+        target.bindMysqlWorkspace(mysql_workspace);
+    }
     if (wall_clock.available) target.wall_clock = &wallClock;
     target.monotonic_clock = &monotonicClock;
     target.max_query_work = options.max_query_work;

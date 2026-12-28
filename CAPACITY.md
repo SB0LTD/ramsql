@@ -119,8 +119,9 @@ up to a power of two). Write sets, overlay and cursor rows are carved from the
 storage region that `backing_bytes` reports. The overlay covers
 `max(--tx-writes, min(largest table rows, --transaction-bytes / 8))` rows,
 because a record never exceeds the change buffer and spends at least 8 bytes
-per row. A `--memory` server replays nothing and plans the smallest overlay: at
-32,000,000 rows the full one was 1.6 GB. A transaction that writes
+per row. A `--memory` server replays nothing: it plans the smallest overlay (about
+3 KB; at 32,000,000 rows the full one was 1.6 GB) and no pool for replayed
+column definitions (20 MB). A transaction that writes
 large-object pages stays within `-Dtx-writes` entries.
 
 The change buffer must hold a transaction's whole encoded change record:
@@ -384,6 +385,13 @@ Client metadata includes the connection's retained prepared PK plans (eight
 of them, each a bound plan plus up to 256 bytes of statement text). They let
 a client that cycles through its set of prepared lookups skip parsing and
 binding (OPERATIONS.md).
+
+The metadata has room for one protocol session, whichever the client speaks;
+PostgreSQL's (about 1.1 MiB) sets the size. By its declarations, a TDS session
+takes about 1.04 MB: the request 262,144 bytes, its text 131,072, parameter
+text 131,072, one statement with its values 65,536, working memory 131,072,
+2,100 parameters 75,600, prepared statements and cursors 75,304, and the
+result's column descriptions 141,792. Pages are touched on first use.
 
 The result region also holds `result_value_bytes_per_client`
 (`--max-value-bytes`) for the out-of-line values of one result, and the

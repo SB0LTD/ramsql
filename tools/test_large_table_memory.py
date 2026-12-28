@@ -46,7 +46,12 @@ def main():
     grown = large['backing_bytes'] - small['backing_bytes']
     per_row = grown / 31_000_000
     assert per_row <= PLANNED_BYTES_PER_ROW, (per_row, small['backing_bytes'], large['backing_bytes'])
+    # The smallest overlay and no column definitions: --memory never replays.
+    # A server with a log keeps both.
     assert large['replay_overlay_bytes'] <= 4096, large['replay_overlay_bytes']
+    assert large['replay_column_pool_bytes'] == 0, large['replay_column_pool_bytes']
+    logged = plan(binary, 1_000_000)
+    assert logged['replay_column_pool_bytes'] > 0 and logged['replay_overlay_bytes'] > 1_000_000 * 48, logged['replay_overlay_bytes']
 
     options = ('--table-rows', ','.join(map(str, [ROWS] + [1024] * 7)), '--work-rows', '4096', '--result-rows', '1024')
     with Server(binary, max_clients=2, extra_arguments=options) as server:
