@@ -422,6 +422,10 @@ const ReactorStats = struct {
     surplus_charges: u64 = 0,
     locality_samples: u64 = 0,
     locality_handoffs: u64 = 0,
+    /// Writers that met a read of over 100 ms (enterGate), and clients given
+    /// to another reactor meanwhile (Reactor.lendClients).
+    long_read_waits: u64 = 0,
+    lent: u64 = 0,
     /// Statements parsed before the writer section, and how many of them
     /// the engine used (the rest were parsed again under the lock).
     preparsed: u64 = 0,
@@ -449,10 +453,10 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     const plans = readerCounts(reader);
     if (s.exclusive != 0) reportStorageStats();
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
-    var buffer: [896]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d},\"preparsed\":{d},\"preparse_used\":{d}}}}}\n", .{
+    var buffer: [1024]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d},\"preparsed\":{d},\"preparse_used\":{d},\"long_read_waits\":{d},\"lent\":{d}}}}}\n", .{
         index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
-        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs, s.preparsed, s.preparse_used,
+        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs, s.preparsed, s.preparse_used, s.long_read_waits, s.lent,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -1095,6 +1099,7 @@ const Client = struct {
     /// socket whether its client has gone (peerGone).
     peer_check_at: i64 = 0,
     peer_polls: u32 = 0,
+    peer_checks: u32 = 0,
     /// --reactor-stats: when the bytes of the request being answered
     /// arrived (0: none pending).
     request_at: i64 = 0,
@@ -1109,6 +1114,12 @@ const Client = struct {
     touched: i64 = 0,
     /// When this connection took its slot (the authentication deadline).
     admitted_at: i64 = 0,
+    /// The next statement waits for the store mutex of a writer that waits
+    /// for long reads (lockWriter). It has not begun.
+    deferred: bool = false,
+    /// Served by another reactor than its slot's (Reactor.lendClients), so
+    /// counted in `lent_clients`.
+    lent: bool = false,
     /// A statement of this client is parked on a lock.
     blocked: bool = false,
     /// The reactor counting this client among its lock waiters (setBlocked).
@@ -1229,6 +1240,10 @@ const Client = struct {
     fn activeAfterService(self: *Client) bool {
         const state = self.state.load(.acquire);
         if (state != 3) return state == 2;
+        if (self.lent) {
+            self.lent = false;
+            _ = lent_clients.fetchSub(1, .acq_rel);
+        }
         self.state.store(0, .release);
         // The acceptor may already be holding a replacement for this slot.
         // Keep every access to the retired Client before publishing state 0.
@@ -1379,6 +1394,7 @@ const Client = struct {
     }
 
     fn dispatch(self: *Client) !void {
+        self.deferred = false;
         if (self.commit_wait != 0) return;
         if (self.blocked or self.output_sent != 0 or self.closing or (self.input_len == 0 and !self.connection.copyBlocked() and !self.queuedSimpleQuery())) return;
         if (self.upgrade != null) return;
@@ -1408,7 +1424,11 @@ const Client = struct {
         const flushes = lazy_flushes;
         if (lane_held) lane_held = false else {
             const parsed = self.preparse();
-            lockWriter();
+            if (!lockWriter()) {
+                releasePreparseSlot();
+                self.deferred = true;
+                return;
+            }
             if (parsed != 0) installPreparsed(&self.connection.store.database, parsed);
         }
         reactor_stats.exclusive += 1;
@@ -1682,6 +1702,9 @@ const Client = struct {
         const now = monotonicClock();
         if (now < self.peer_check_at) return false;
         self.peer_check_at = now + peer_check_interval_ns;
+        // The second check: this statement has run for 60 ms.
+        self.peer_checks +|= 1;
+        if (self.peer_checks > 1) if (current_reactor) |here| here.lendClients();
         return tcp.peerClosed(self.socket) and !self.terminateQueued();
     }
 
@@ -1703,6 +1726,7 @@ const Client = struct {
     fn startPeerChecks(self: *Client) void {
         self.peer_check_at = activityClock() + peer_check_delay_ns;
         self.peer_polls = 0;
+        self.peer_checks = 0;
     }
     /// BEGIN / START TRANSACTION, and the COMMIT or ROLLBACK of a lazy
     /// block, as one simple Query: answered under the shared gate without
@@ -2070,6 +2094,16 @@ const Client = struct {
             self.output_len == 0 and !self.blocked and !self.closing and (if (self.transport) |transport| transport.quiescent() else true);
     }
 
+    /// Between two turns nothing of a client is tied to its reactor except
+    /// the counts Reactor.handOver moves. Left where it is: a client whose
+    /// result is still being produced, a TLS handshake, and a connection
+    /// with kernel-side plans.
+    fn movable(self: *const Client) bool {
+        if (self.closing or self.upgrade != null or mapped_local_plans.len != 0) return false;
+        if (self.protocol == .postgres and (self.session.postgres.continuingResponse() or self.session.postgres.queuedSimpleQuery())) return false;
+        return if (self.transport) |transport| transport.established() else true;
+    }
+
     fn wantsRead(self: *const Client) bool {
         if (self.output_len != 0 or self.input_len == self.input.len) return false;
         if (self.transport) |transport| return !self.closing and transport.canRead();
@@ -2211,6 +2245,11 @@ const Client = struct {
                 if (transport.peer_closed and self.input_len != 0 and self.output_len == 0) return true;
                 if (transport.more and self.input_len < self.input.len) return true;
             }
+        }
+        if (self.deferred) {
+            // Tried again on the reactor's next timed pass, at most 10 ms on.
+            self.touched = pass_clock;
+            return false;
         }
         const continuing_query = self.protocol == .postgres and self.session.postgres.continuingResponse();
         const more_input = frames == 32 and self.input_len != 0;
@@ -2884,7 +2923,9 @@ fn laneHelpers(workers: usize) usize {
 fn threadBytes(workers: usize) u64 {
     return if (workers > 1) (workers + laneHelpers(workers)) * worker_budget_each else 0;
 }
-var store_mutex: threads.Mutex = .{};
+/// Paused while its holder waits for long reads to end (enterGate): the
+/// statements that wait for it are put off, so their reactors serve others.
+var store_mutex: threads.PausableMutex = .{};
 var data_gate:threads.ReaderSlotGate(max_reactors)=.{};
 // Writers take store_mutex BEFORE the data gate, so a long statement that
 // yields the gate to readers (RB-12) still keeps every other writer out.
@@ -2895,7 +2936,7 @@ fn lockStore() void {
     if (mapped_table_epoch) |epoch| epoch.beginWrite();
     if (parallel) {
         statement_writer = true;
-        drainReaders();
+        excludeReaders(true);
     }
 }
 
@@ -2907,18 +2948,36 @@ fn lockStore() void {
 /// reclamation, undo, index deletes, bank moves, DDL, ...) first calls the
 /// engine's reader-exclusion hook (drainReaders), which drains the readers
 /// for the rest of the section.
-fn lockWriter() void {
-    lockStoreMutex();
+///
+/// False: another writer waits for long reads to end, which can take as
+/// long as they do. The statement has not begun; dispatch tries it again.
+fn lockWriter() bool {
+    if (parallel) {
+        if (!lockStoreMutexUnlessPaused()) return false;
+    } else lockStoreMutex();
     if (mapped_table_epoch) |epoch| epoch.beginWrite();
     if (parallel) statement_writer = true;
+    return true;
 }
 
 fn lockStoreMutex() void {
+    if (parallel) {
+        if (lockStoreMutexUnlessPaused()) return;
+        // This thread has to wait here; the clients it serves do not.
+        if (current_reactor) |here| here.lendClients();
+    }
     if (store_locking) {
         _ = store_waiters.fetchAdd(1, .seq_cst);
         store_mutex.lock();
         _ = store_waiters.fetchSub(1, .seq_cst);
     } else if (parallel) store_mutex.lock();
+}
+
+fn lockStoreMutexUnlessPaused() bool {
+    if (!store_locking) return store_mutex.lockUnlessPaused();
+    _ = store_waiters.fetchAdd(1, .seq_cst);
+    defer _ = store_waiters.fetchSub(1, .seq_cst);
+    return store_mutex.lockUnlessPaused();
 }
 
 /// The engine's reader-exclusion hook (sql.reader_exclusion), and the
@@ -2929,7 +2988,50 @@ fn lockStoreMutex() void {
 /// writer section, or when the readers are already out.
 fn drainReaders() void {
     if (!statement_writer or gate_held) return;
+    excludeReaders(false);
+}
+
+/// How long a writer keeps new readers waiting while the running ones
+/// finish. A read that goes on for longer is waited for with the gate open,
+/// so other reads pass. Where long reads always overlap that could go on
+/// for good: after two such waits the writer takes its turn.
+const reader_patience_ns = [_]i64{ 100 * std.time.ns_per_ms, 400 * std.time.ns_per_ms };
+
+/// Take the data gate exclusively. `at_start`: the writer section has done
+/// nothing yet, so other writers may run while this one waits. In the
+/// middle of a statement it keeps the store mutex, paused.
+fn enterGate(at_start: bool) void {
+    for (reader_patience_ns) |patience| {
+        if (data_gate.lockWriteUntil(&monotonicClock, monotonicClock() + patience)) return;
+        const long = data_gate.holders();
+        reactor_stats.long_read_waits += 1;
+        if (current_reactor) |here| here.lendClients();
+        if (!readerCanRun()) break;
+        if (at_start) {
+            if (mapped_table_epoch) |epoch| epoch.publish();
+            statement_writer = false;
+            store_mutex.unlock();
+        } else store_mutex.pause();
+        while (!data_gate.awaitHolders(&long, 50) and readerCanRun()) {
+            if (current_reactor) |here| here.lendClients();
+        }
+        if (at_start) {
+            lockStoreMutex();
+            if (mapped_table_epoch) |epoch| epoch.beginWrite();
+            statement_writer = true;
+        } else store_mutex.proceed();
+    }
     data_gate.lockWrite();
+}
+
+/// Opening the gate helps only while a reactor is free to run a read. With
+/// each of them in a long statement the writer just takes its turn.
+fn readerCanRun() bool {
+    return freeReactor(if (current_reactor) |here| here.index else reactor_count) != null;
+}
+
+fn excludeReaders(at_start: bool) void {
+    enterGate(at_start);
     gate_held = true;
     writer_active.store(true, .release);
     next_reader_yield = monotonicClock() + reader_yield_interval_ns;
@@ -3061,7 +3163,7 @@ fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
     const now = monotonicClock();
     if (!gate_held or now < next_reader_yield) return;
     next_reader_yield = now + reader_yield_interval_ns;
-    _ = data_gate.yieldWrite();
+    if (data_gate.openForReaders()) enterGate(false);
 }
 
 var memory_mutex:threads.Mutex=.{};
@@ -3352,7 +3454,7 @@ const OverflowCancel = struct {
             if (self.socket == tcp.invalid_socket) return;
             if (now >= self.deadline) { self.close(); return; }
             if (self.output_sent < self.output_len) {
-                const sent = tcp.send(self.socket, self.output[self.output_sent..self.output_len]) catch { self.close(); return; } orelse return;
+                const sent = (tcp.send(self.socket, self.output[self.output_sent..self.output_len]) catch { self.close(); return; }) orelse return;
                 if (sent == 0) { self.close(); return; }
                 self.output_sent += sent;
                 if (self.output_sent != self.output_len) return;
@@ -3378,7 +3480,7 @@ const OverflowCancel = struct {
                     }
                     if (reads == 4) return;
                     reads += 1;
-                    const got = tcp.recv(self.socket, self.bytes[self.used..target]) catch { self.close(); return; } orelse return;
+                    const got = (tcp.recv(self.socket, self.bytes[self.used..target]) catch { self.close(); return; }) orelse return;
                     if (got == 0) { self.close(); return; }
                     self.used += got;
                     self.active = true;
@@ -3517,7 +3619,7 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
             if (!transport.established()) continue;
         } else if (client.input_len < 16) {
             // Startup connections have not consumed any input yet.
-            const n = tcp.recv(client.socket, client.input[client.input_len..16]) catch continue orelse continue;
+            const n = (tcp.recv(client.socket, client.input[client.input_len..16]) catch continue) orelse continue;
             client.input_len += n;
         }
         if (pg.parseCancel(client.input[0..client.input_len])) |key| {
@@ -3569,7 +3671,7 @@ fn acceptConnections(listener: tcp.Socket, protocol: Protocol, max_clients: usiz
         // Backpressure (RB-22): with no pre-startup slot free, new plaintext
         // PostgreSQL connections stay in the kernel backlog.
         if (protocol == .postgres and tls_slots.len == 0 and !overflowRoom(monotonicClock())) break;
-        const socket = tcp.accept(listener) catch break orelse break;
+        const socket = (tcp.accept(listener) catch break) orelse break;
         if (protocol == .postgres and tls_slots.len == 0) {
             if (!queueOverflowCancel(socket)) tcp.close(socket);
             continue;
@@ -3635,7 +3737,12 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.result_rows_high = 0;
     client.output_high = 0;
     client.result_values_high = 0;
-    const owner = if (parallel) slot % reactor_count else 0;
+    const home = if (parallel) slot % reactor_count else 0;
+    // A reactor held by a long statement could not greet it.
+    const owner = if (parallel and reactors[home].held.load(.acquire)) freeReactor(home) orelse home else home;
+    client.lent = owner != home and !reactors[home].locality_enabled;
+    if (client.lent) _ = lent_clients.fetchAdd(1, .acq_rel);
+    client.deferred = false;
     client.reactor_owner.store(@intCast(owner), .monotonic);
     client.locality_preference = max_reactors;
     client.reader = if (parallel or inline_postgres) &reactors[owner].reader else null;
@@ -3936,12 +4043,37 @@ fn notePass(now: i64, last_pass: *i64, available_since: *i64) void {
     last_pass.* = now;
 }
 
+/// Clients served by another reactor than their slot's. While there are
+/// none each reactor looks at its own slots only (every reactor_count-th).
+var lent_clients: std.atomic.Value(u32) = .init(0);
+var lend_turn: std.atomic.Value(u32) = .init(0);
+
+/// A reactor that is not held by a long statement or a long wait, an idle
+/// one if there is one.
+fn freeReactor(except: usize) ?usize {
+    const start = lend_turn.fetchAdd(1, .monotonic);
+    var running: ?usize = null;
+    for (0..reactor_count) |step| {
+        const index = (start +% step) % reactor_count;
+        if (index == except or reactors[index].held.load(.acquire)) continue;
+        if (execution_activity.slots[index].value.load(.acquire) == 0) return index;
+        if (running == null) running = index;
+    }
+    return running;
+}
+
 const Reactor = struct {
     thread: threads.Thread = .{},
     signal: threads.Signal = .{},
     reader:Reader=.{},
     index: usize = 0,
     idle_ms: u32 = 30000,
+    /// This reactor's thread is in a long statement, or waits for one to
+    /// end. Its other clients were lent and it gets none until it is back.
+    held: std.atomic.Value(bool) = .init(false),
+    /// The client whose turn it is; clients were lent during this pass.
+    serving: ?*Client = null,
+    lent_any: bool = false,
     /// Start of the previous pass, and when the reactor last resumed after
     /// being held (idleNs).
     last_pass: i64 = 0,
@@ -4087,10 +4219,13 @@ const Reactor = struct {
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
         if (comptime locality_available) if (self.idle_priority) try threads.affinity.idlePriorityCurrent();
-        const first_slot = if (self.locality_enabled) 0 else self.index;
-        const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
             const epoch = self.signal.epoch.load(.acquire);
+            if (self.held.load(.monotonic)) self.held.store(false, .release);
+            self.lent_any = false;
+            const every_slot = self.locality_enabled or lent_clients.load(.acquire) != 0;
+            const first_slot = if (every_slot) 0 else self.index;
+            const stride = if (every_slot) 1 else reactor_count;
             var sockets: [capacity]tcp.Socket = undefined;
             var readable: [capacity]bool = undefined;
             var writable: [capacity]bool = undefined;
@@ -4130,7 +4265,7 @@ const Reactor = struct {
                 var slot = first_slot;
                 while (slot < clients.len) : (slot += stride) {
                     const client = &clients[slot];
-                    if (!self.owns(client)) continue;
+                    if (!self.owns(client, every_slot)) continue;
                     if (!client.activeAfterService()) continue;
                     check_waiters = check_waiters or client.blocked or client.cancel_request.load(.acquire) != 0;
                 }
@@ -4148,7 +4283,7 @@ const Reactor = struct {
                     slot = first_slot;
                     while (slot < clients.len) : (slot += stride) {
                         const client = &clients[slot];
-                        if (!self.owns(client)) continue;
+                        if (!self.owns(client, every_slot)) continue;
                         if (client.state.load(.acquire) != 2) continue;
                         if (client.cancel_request.load(.acquire) != 0)
                             pollWorkerInterrupts(client, client.connection.id);
@@ -4166,6 +4301,8 @@ const Reactor = struct {
                 }
                 for (woken[0..woken_count]) |index| {
                     const client = &clients[index];
+                    if (!self.owns(client, every_slot)) continue;
+                    self.serving = client;
                     client.setBlocked(false);
                     if (client.serve()) buffered = true;
                 }
@@ -4174,7 +4311,8 @@ const Reactor = struct {
                 slot = first_slot;
                 while (slot < clients.len) : (slot += stride) {
                     const client = &clients[slot];
-                    if (!self.owns(client)) continue;
+                    if (!self.owns(client, every_slot)) continue;
+                    self.serving = client;
                     if (!client.activeAfterService()) continue;
                     if (stopping) {
                         shutdownClient(client, now);
@@ -4185,7 +4323,7 @@ const Reactor = struct {
                     if (!client.activeAfterService()) continue;
                     client.noteLocalActivity(now);
                     if (client.blocked) client.touched = now;
-                    if (idleNs(now, client.touched, self.available_since) >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now)) {
+                    if (!client.deferred and (idleNs(now, client.touched, self.available_since) >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now))) {
                         client.close();
                         _ = client.activeAfterService();
                         continue;
@@ -4193,12 +4331,18 @@ const Reactor = struct {
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
                     if (comptime locality_available) if (observe_locality and client.commit_wait == 0 and !client.blocked and placement.migrate(self, client, now)) continue;
+                    if (client.lent and client.settled() and self.returnClient(client, slot % reactor_count)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
                     writable[active] = client.wantsWrite();
                     owners[active] = slot;
                     active += 1;
+                }
+                // Clients gathered above may be another reactor's by now.
+                if (self.lent_any) {
+                    self.settled = false;
+                    continue;
                 }
                 // Inline admission owns the listener: done once every
                 // connection has ended (parallel: the acceptor decides).
@@ -4233,6 +4377,8 @@ const Reactor = struct {
             var settled = !buffered;
             for (owners[0..active], readable[0..active], writable[0..active]) |owner, can_read, can_write| {
                 const client = &clients[owner];
+                if (self.lent_any and !self.owns(client, true)) { settled = false; continue; }
+                self.serving = client;
                 const touched = client.touched;
                 if (can_write) {
                     settled = false;
@@ -4250,8 +4396,54 @@ const Reactor = struct {
             if (progress) self.last_io = pass_clock;
         }
     }
-    fn owns(self: *const Reactor, client: *const Client) bool {
-        if (!self.locality_enabled) return true;
+    /// Give this reactor's clients, but the one being served, to reactors
+    /// that are free: its thread is about to be busy or asleep for long.
+    /// Called by that thread only, between any two steps of a statement.
+    fn lendClients(self: *Reactor) void {
+        if (!parallel) return;
+        self.held.store(true, .release);
+        for (clients, 0..) |*client, slot| {
+            if (client == self.serving or !self.owns(client, true) or client.state.load(.acquire) != 2 or !client.movable()) continue;
+            const target = freeReactor(self.index) orelse return;
+            self.handOver(client, slot, target);
+            self.lent_any = true;
+        }
+    }
+
+    /// A lent client goes back once its slot's reactor is free again.
+    fn returnClient(self: *Reactor, client: *Client, home: usize) bool {
+        if (reactors[home].held.load(.acquire)) return false;
+        self.handOver(client, home, home);
+        return true;
+    }
+
+    /// The new reactor owns every access to the client once it is published.
+    fn handOver(self: *Reactor, client: *Client, slot: usize, target: usize) void {
+        const other = &reactors[target];
+        if (client.waiter_reactor != null) {
+            _ = other.waiting.fetchAdd(1, .seq_cst);
+            client.waiter_reactor = other;
+            _ = self.waiting.fetchSub(1, .seq_cst);
+        }
+        if (client.commit_reactor != null) {
+            _ = other.parked.fetchAdd(1, .seq_cst);
+            client.commit_reactor = other;
+            _ = self.parked.fetchSub(1, .seq_cst);
+        }
+        client.reader = &other.reader;
+        const was = client.lent;
+        const lent = !self.locality_enabled and target != slot % reactor_count;
+        client.lent = lent;
+        if (lent and !was) _ = lent_clients.fetchAdd(1, .acq_rel);
+        client.reactor_owner.store(@intCast(target), .release);
+        if (was and !lent) _ = lent_clients.fetchSub(1, .acq_rel);
+        reactor_stats.lent += 1;
+        other.signal.notify();
+    }
+
+    /// `every_slot`: clients of other reactors are among those looked at.
+    fn owns(self: *const Reactor, client: *const Client, every_slot: bool) bool {
+        if (!every_slot and !self.lent_any) return true;
         // Acquire the state publication before reading this generation's
         // owner. Only that reactor can close or move an active slot.
         const state = client.state.load(.acquire);
@@ -4593,7 +4785,7 @@ fn valuePlan(options: Options) !ValuePlan {
     };
     if (max_value <= config.text_bytes or max_value > heap or max_value > config.max_value_bytes) return error.InvalidServerOptions;
     if (options.transaction_bytes) |bytes| if (max_value > bytes -| value_record_slack) return error.InvalidServerOptions;
-    const scratch = options.value_scratch_bytes orelse max_value * default_scratch_values;
+    const scratch = options.value_scratch_bytes orelse (max_value * default_scratch_values);
     if (scratch < max_value or scratch > 1 << 40) return error.InvalidServerOptions;
     return .{ .heap = heap, .scratch = scratch, .max_value = max_value, .result = max_value };
 }
@@ -5538,7 +5730,7 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
 fn mappedRowBytes(options: Options, plan: *const StoragePlan) usize {
     if (comptime !table_banks) return 0;
     const page = owned_pages.bpf_page_bytes;
-    const default = std.math.mul(usize, plan.table_bytes, 3) catch std.math.maxInt(usize) - page;
+    const default = std.math.mul(usize, plan.table_bytes, 3) catch (std.math.maxInt(usize) - page);
     return std.mem.alignForward(usize, options.table_map_row_bytes orelse default, page);
 }
 

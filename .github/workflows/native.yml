@@ -351,7 +351,9 @@ jobs:
         run: python tools/test_streamed_joins.py
       - name: Require native worker shared-store and protocol safety
         if: matrix.lane == 'durability'
-        run: python tools/test_workers.py
+        run: |
+          python tools/test_workers.py
+          python tools/test_reader_stall.py
       - name: Require consistent snapshots under mixed durable reads and writes
         if: matrix.lane == 'durability'
         run: |

@@ -9,6 +9,17 @@ Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 
 ## Unreleased
 
+Built with Sig 0.7.1.
+
+- A write that has to wait for a long read no longer holds back other reads.
+  Publishing a commit and changing the schema need every running read to end
+  first. New reads used to queue behind such a write for as long as the longest
+  read lasted; now they wait about 100 ms at most beside one long read. Where
+  long reads always overlap, a write still gets its turn after two such waits.
+- A statement that runs for more than 60 ms no longer delays the other
+  connections of its reactor: they move to a free reactor. This needs
+  `--workers 2` or more.
+
 ## 0.5.1 (2026-12-27)
 
 Built with Sig 0.6.15. The PostgreSQL compatibility gate passes: all 179
