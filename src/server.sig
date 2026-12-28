@@ -5475,8 +5475,9 @@ fn storagePlan(options: Options) !StoragePlan {
     const replay_start = write_set_end;
     const replay_scratch_end = try std.math.add(usize, replay_start, Raw.replayScratchBytes(replay_entries) catch return error.InvalidServerOptions);
     // Table banks: the replay overlay's column pool holds the definitions a
-    // record (or a base image, the whole schema) creates or alters.
-    const replay_columns: usize = if (comptime table_banks) schema_budget.columns else 0;
+    // record (or a base image, the whole schema) creates or alters: nothing
+    // with --memory, which reads neither.
+    const replay_columns: usize = if (comptime table_banks) (if (options.memory) 0 else schema_budget.columns) else 0;
     const replay_columns_start = if (comptime table_banks) std.mem.alignForward(usize, replay_scratch_end, @alignOf(Raw.Column)) else replay_scratch_end;
     const replay_end = try std.math.add(usize, replay_columns_start, try std.math.mul(usize, replay_columns, if (comptime table_banks) @sizeOf(Raw.Column) else 0));
     // One cursor or loop query holds at most --result-rows rows; twice that
