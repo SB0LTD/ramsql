@@ -151,7 +151,7 @@ def main():
         with tds.cursor() as cur:
             cur.execute('SELECT id, active, label FROM clients ORDER BY id')
             assert cur.fetchall()==[(1,True,'0123'),(2,False,'MySQL')]
-            cur.execute("INSERT INTO clients VALUES (3, TRUE, 'SQL Server')")
+            cur.execute("INSERT INTO clients VALUES (3, 1, 'SQL Server')")
             cur.execute('SELECT id, label FROM clients WHERE id = 3')
             assert cur.fetchone()==(3,'SQL Server')
             cur.execute('SELECT label FROM clients WHERE id = %s',(3,))

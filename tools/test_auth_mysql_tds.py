@@ -430,7 +430,7 @@ def odbc_contracts(port, certificate, user, password):
     with connect(strict) as db:
         cursor = db.cursor()
         cursor.execute("CREATE TABLE odbc_auth (id INT PRIMARY KEY, label TEXT)")
-        cursor.execute("INSERT INTO odbc_auth VALUES (1, 'x' || repeat('y', 9000))")
+        cursor.execute("INSERT INTO odbc_auth VALUES (1, 'x' + REPLICATE(CAST('y' AS VARCHAR(MAX)), 9000))")
         check(len(cursor.execute("SELECT label FROM odbc_auth").fetchone()[0]) == 9001, "ODBC large value across packets")
         # sp_prepexec, then sp_execute for the same text.
         for number in (2, 3, 4):
