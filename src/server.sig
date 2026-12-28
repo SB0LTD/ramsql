@@ -1126,6 +1126,8 @@ const Client = struct {
     peer_check_at: i64 = 0,
     peer_polls: u32 = 0,
     peer_checks: u32 = 0,
+    /// This read has been asked which tables it reads (stateReads).
+    reads_stated: bool = false,
     /// --reactor-stats: when the bytes of the request being answered
     /// arrived (0: none pending).
     request_at: i64 = 0,
@@ -1156,6 +1158,9 @@ const Client = struct {
     /// `pending_reply` and no further frame of this client runs; the
     /// reactor serves its other clients meanwhile (resumeCommit).
     commit_wait: u64 = 0,
+    /// The parked commit's record is durable, and a long read of a table it
+    /// changed keeps it from being visible: the flusher publishes it.
+    commit_left: bool = false,
     pending_reply: Reply = undefined,
     /// The reactor whose `parked` count this parked commit holds.
     commit_reactor: ?*Reactor = null,
@@ -1585,16 +1590,20 @@ const Client = struct {
             // waiting in place, and saves the two thread handoffs.
             if (current_reactor) |here| if (group_flusher.started and here.waker.opened() and here.set_len > 1 and reply.consumed != 0 and
                 !self.queuedSimpleQuery() and !(self.protocol == .postgres and self.session.postgres.continuingResponse()) and
-                persistence.durable.load(.seq_cst) < target and !persistence.flush_failed.load(.acquire))
+                !persistence.flush_failed.load(.acquire))
             {
                 self.commit_wait = target;
                 self.pending_reply = reply;
                 self.commit_reactor = here;
                 _ = here.parked.fetchAdd(1, .seq_cst);
-                group_flusher.signal.notify();
+                // Durable already: it is published here, unless a long read
+                // of its tables is in the way.
+                if (persistence.durable.load(.seq_cst) < target) {
+                    group_flusher.signal.notify();
+                } else _ = try self.resumeCommit();
                 return;
             };
-            try self.settleCommit();
+            _ = try self.settleCommit(true);
         } else if (self.readsUndurable()) |seen| {
             // Early lock release: this reply ends outside a transaction
             // block and may show commits published before their records
@@ -1645,14 +1654,23 @@ const Client = struct {
         if (!durable and !persistence.flush_failed.load(.acquire)) return false;
         const own = self.connection.stagedSequence() != 0;
         const published = published_through.load(.acquire) >= self.commit_wait;
-        self.unpark();
+        const failed = persistence.flush_failed.load(.acquire);
+        if (own and self.commit_left and !failed) return false;
         releaseLane();
         // The flusher already published it (publishDurable): reply without
         // taking the writer gate again. A reply held for others' early
         // published commits (readsUndurable) fails with their flush.
-        if (own) {
-            if (!published) try self.settleCommit();
-        } else if (!durable) return error.StorageUnavailable;
+        if (own and !published) {
+            const settled = self.settleCommit(failed or !group_flusher.started) catch |err| {
+                self.unpark();
+                return err;
+            };
+            // Still parked: the flusher publishes it when the reads of its
+            // tables end, and wakes this reactor.
+            if (!settled) return false;
+        }
+        self.unpark();
+        if ((!own and !durable) or self.connection.stagedCommitFailed()) return error.StorageUnavailable;
         try self.finishReply(self.pending_reply);
         return true;
     }
@@ -1664,11 +1682,12 @@ const Client = struct {
         const own = self.connection.stagedSequence() != 0;
         self.unpark();
         releaseLane();
-        if (own) self.settleCommit() catch {};
+        if (own) _ = self.settleCommit(true) catch {};
     }
 
     fn unpark(self: *Client) void {
         self.commit_wait = 0;
+        self.commit_left = false;
         if (self.commit_reactor) |reactor| _ = reactor.parked.fetchSub(1, .seq_cst);
         self.commit_reactor = null;
     }
@@ -1723,15 +1742,30 @@ const Client = struct {
 
     /// Called without the gate after this client's commit was staged. A
     /// failed flush fails every staged commit (none is acknowledged; the
-    /// clients are closed) and storage stays failed until restart.
-    fn settleCommit(self: *Client) !void {
+    /// clients are closed) and storage stays failed until restart. False,
+    /// only without `wait`: a long read of a table the commit changed is
+    /// running; the commit is left to the flusher.
+    fn settleCommit(self: *Client, wait: bool) !bool {
         const target = self.connection.stagedSequence();
         const flushed = group_commit.wait(target);
-        lockStore();
+        lockPublisher();
         defer unlockStore();
         const owner = self.connection.store;
         if (flushed) |_| {
-            owner.publishStagedThrough(persistence.durable.load(.acquire));
+            while (true) {
+                const waiting = publishReady(owner, persistence.durable.load(.acquire));
+                if (waiting == 0 or self.connection.stagedSequence() == 0) break;
+                if (!wait) {
+                    self.commit_left = true;
+                    publication_left.store(true, .release);
+                    group_flusher.signal.notify();
+                    notification_sequence.store(owner.database.notificationSequence(), .release);
+                    return false;
+                }
+                // Other writers run while this one waits; one of them may
+                // publish the commit.
+                excludeReaders(true, waiting);
+            }
             notification_sequence.store(owner.database.notificationSequence(), .release);
             maybeCheckpoint();
         } else |err| {
@@ -1745,6 +1779,7 @@ const Client = struct {
             if (self.connection.stagedSequence() != 0) owner.settleStaged() catch {};
             if (self.connection.stagedCommitFailed() or self.connection.stagedSequence() != 0) return error.StorageUnavailable;
         }
+        return true;
     }
 
     /// The read lane's execution poll. Its statement timer, a cancel
@@ -1797,6 +1832,7 @@ const Client = struct {
         self.peer_check_at = now + peer_check_interval_ns;
         // The second check: this statement has run for 60 ms.
         self.peer_checks +|= 1;
+        self.stateReads();
         if (self.peer_checks > 1) if (current_reactor) |here| here.lendClients();
         return tcp.peerClosed(self.socket) and !self.terminateQueued();
     }
@@ -1816,10 +1852,24 @@ const Client = struct {
         return false;
     }
 
+    /// A read still running at a peer check (10 ms and later) tells the
+    /// gate which tables it reads, once: commits to other tables no longer
+    /// wait for it. Shorter reads do nothing here and are waited for, which
+    /// takes no longer than they do. Lazy blocks never state anything: a
+    /// writer registers their snapshots when they are out.
+    fn stateReads(self: *Client) void {
+        if (self.reads_stated or !parallel or current_reactor == null or self.connection.transactionStatus() != 'I') return;
+        const context = self.connection.read_context orelse return;
+        const reader = self.reader orelse return;
+        self.reads_stated = true;
+        data_gate.declare(reader.slot, context.readScope() orelse return);
+    }
+
     fn startPeerChecks(self: *Client) void {
         self.peer_check_at = activityClock() + peer_check_delay_ns;
         self.peer_polls = 0;
         self.peer_checks = 0;
+        self.reads_stated = false;
     }
     /// BEGIN / START TRANSACTION, and the COMMIT or ROLLBACK of a lazy
     /// block, as one simple Query: answered under the shared gate without
@@ -2590,7 +2640,13 @@ fn groupFlusherEntry(_: ?*anyopaque) void {
             publishDurable();
             continue;
         }
-        flusher.signal.wait(epoch, 100);
+        if (publication_left.load(.acquire) or stuck_publication.due()) {
+            publishDurable();
+            continue;
+        }
+        // A departing reader does not signal this thread: look every
+        // millisecond while a commit waits for one.
+        flusher.signal.wait(epoch, if (stuck_publication.scope != 0) 1 else 100);
     }
 }
 
@@ -2606,15 +2662,111 @@ fn groupFlusherEntry(_: ?*anyopaque) void {
 /// staged commit (sequences only grow, across checkpoint rotations too).
 var published_through: std.atomic.Value(u64) = .init(0);
 
+/// A reactor left a durable commit unpublished (settleCommit).
+var publication_left: std.atomic.Value(bool) = .init(false);
+
+/// store_mutex is held (lockPublisher): publishes the durable staged
+/// commits of `owner` that no long read is in the way of. Returns the
+/// tables whose readers the others wait for (0: none is left).
+fn publishReady(owner: *Store, durable: u64) ReaderScope {
+    const waiting = owner.publishStagedReady(durable);
+    // With the gate shut, every reader still in has said what it reads: it
+    // is a long one.
+    if (waiting == 0 or held_scope != 0) return waiting;
+    // Those that have not are short, or will say so soon (stateReads).
+    const unstated = sql.reader_exclusion.unstated;
+    if (!data_gate.lockWriteUntilFor(&monotonicClock, monotonicClock() + reader_patience_ns[0], unstated)) return waiting;
+    readersOut(unstated);
+    return owner.publishStagedReady(durable);
+}
+
+/// Commits that wait for long reads of the tables they changed. The others
+/// publish past them, and the flusher goes on flushing. As in enterGate,
+/// new readers are kept waiting for them for a while only, and where long
+/// reads always overlap the commits take their turn in the end. Owned by
+/// the flusher; `take` and `look` run with store_mutex held.
+const StuckPublication = struct {
+    const Holders = @TypeOf(data_gate).Holders;
+    /// The tables whose readers are waited for (0: nothing is stuck).
+    scope: ReaderScope = 0,
+    /// Times new readers were kept waiting for these commits.
+    rounds: usize = 0,
+    /// The readers that outlasted the last time: the next turn comes when
+    /// all of them have left.
+    outlasted: Holders = @splat(0),
+    /// The readers in the way at the last look: when one of them leaves, a
+    /// commit may be free to publish.
+    seen: Holders = @splat(0),
+
+    fn due(self: *const StuckPublication) bool {
+        if (self.scope == 0) return false;
+        const now = data_gate.holdersOf(self.scope);
+        var any = false;
+        for (self.seen, now) |was, is| {
+            if (was == 0) continue;
+            any = true;
+            if (is != was) return true;
+        }
+        return !any;
+    }
+
+    /// publishReady left `waiting`. Returns what is still left.
+    fn look(self: *StuckPublication, waiting: ReaderScope, durable: u64) ReaderScope {
+        const more = (waiting & ~self.scope) != 0;
+        if (more) self.rounds = 0;
+        if (more or data_gate.awaitHoldersOf(&self.outlasted, 0, waiting)) return self.take(waiting, durable);
+        self.scope = waiting;
+        const now = data_gate.holdersOf(waiting);
+        // The gate is shut: only long reads are in.
+        if (held_scope != 0) self.seen = now
+        else for (&self.seen, self.outlasted, now) |*seen, was, is| {
+            seen.* = if (is == was) was else 0;
+        }
+        return waiting;
+    }
+
+    /// New readers wait while the running ones finish.
+    fn take(self: *StuckPublication, waiting: ReaderScope, durable: u64) ReaderScope {
+        openGate();
+        if (self.rounds < reader_patience_ns.len) {
+            const deadline = monotonicClock() + reader_patience_ns[self.rounds];
+            self.rounds += 1;
+            if (!data_gate.lockWriteUntilFor(&monotonicClock, deadline, waiting)) {
+                reactor_stats.long_read_waits += 1;
+                self.scope = waiting;
+                self.outlasted = data_gate.holdersOf(waiting);
+                self.seen = self.outlasted;
+                return waiting;
+            }
+        } else data_gate.lockWriteFor(waiting);
+        readersOut(waiting);
+        return store.publishStagedReady(durable);
+    }
+};
+var stuck_publication: StuckPublication = .{};
+
 fn publishDurable() void {
-    if (persistence.flush_failed.load(.acquire)) return;
-    lockStore();
+    const left = publication_left.swap(false, .acq_rel);
+    const stuck = &stuck_publication;
+    const waited = left or stuck.scope != 0;
+    if (persistence.flush_failed.load(.acquire)) {
+        stuck.* = .{};
+        if (waited) wakeParkedCommits();
+        return;
+    }
+    lockPublisher();
     const durable = persistence.durable.load(.acquire);
-    store.publishStagedThrough(durable);
+    var waiting = publishReady(store, durable);
+    if (waiting != 0) waiting = stuck.look(waiting, durable);
     notification_sequence.store(store.database.notificationSequence(), .release);
-    if (!store.storage_failed) published_through.store(durable, .release);
+    if (waiting == 0) {
+        stuck.* = .{};
+        if (!store.storage_failed) published_through.store(durable, .release);
+    }
     unlockStore();
     wakeLockWaiters();
+    // Their reactors were told of the flush, not of this.
+    if (waited) wakeParkedCommits();
 }
 
 /// Only called with the writer gate held. A failed staging attempt leaves
@@ -3037,8 +3189,16 @@ fn lockStore() void {
     if (mapped_table_epoch) |epoch| epoch.beginWrite();
     if (parallel) {
         statement_writer = true;
-        excludeReaders(true);
+        excludeReaders(true, everything);
     }
+}
+
+/// The writer section that publishes staged commits: store_mutex, like
+/// lockWriter, and no reader is waited for before a commit asks for it.
+fn lockPublisher() void {
+    lockStoreMutex();
+    if (mapped_table_epoch) |epoch| epoch.beginWrite();
+    if (parallel) statement_writer = true;
 }
 
 /// A statement's writer section (Client.dispatch): store_mutex only, so
@@ -3046,9 +3206,10 @@ fn lockStore() void {
 /// reading beside it. Versions it creates and deletions it marks are
 /// pending (invisible to them) and stored in an order they can follow.
 /// Whatever else the statement does to shared storage (publication,
-/// reclamation, undo, index deletes, bank moves, DDL, ...) first calls the
-/// engine's reader-exclusion hook (drainReaders), which drains the readers
-/// for the rest of the section.
+/// reclamation, undo, index deletes, bank moves, DDL, ...) first asks the
+/// engine's reader-exclusion hooks (reader_exclusion_hooks) for the readers
+/// it could disturb to be out: those of the tables it changes, or all of
+/// them. They and every new reader stay out for the rest of the section.
 ///
 /// False: another writer waits for long reads to end, which can take as
 /// long as they do. The statement has not begun; dispatch tries it again.
@@ -3081,15 +3242,50 @@ fn lockStoreMutexUnlessPaused() bool {
     return store_mutex.lockUnlessPaused();
 }
 
-/// The engine's reader-exclusion hook (sql.reader_exclusion), and the
-/// second half of lockStore: drain every reader and keep them out until
-/// unlockStore. Lazy blocks are materialized under it, so their snapshots
-/// and ACCESS SHARE locks are registered before any horizon is computed or
-/// a stronger table lock is taken. A no-op off the store_mutex holder's
-/// writer section, or when the readers are already out.
+/// Every reader out, as lockStore has them, until unlockStore.
 fn drainReaders() void {
-    if (!statement_writer or gate_held) return;
-    excludeReaders(false);
+    drainScope(everything, false);
+}
+
+const ReaderScope = sql.reader_exclusion.Scope;
+const everything = sql.reader_exclusion.everything;
+/// The engine's reader-exclusion hooks (sql.reader_exclusion): the readers
+/// that may read a table of `scope` out until unlockStore. Those that have
+/// said they read other tables (Client.stateReads) stay in; no new reader
+/// enters. Lazy blocks never say so and are always waited for, and they are
+/// materialized under it, so their snapshots and ACCESS SHARE locks are
+/// registered before any horizon is computed or a stronger table lock is
+/// taken. No-ops off the store_mutex holder's writer section, or when the
+/// readers are already out.
+const reader_exclusion_hooks: sql.reader_exclusion.Hooks = .{ .holds = &holdsScope, .drain = &drainScope, .try_drain = &tryDrainScope };
+
+fn holdsScope(scope: ReaderScope) bool {
+    return !statement_writer or sql.reader_exclusion.covers(held_scope, scope);
+}
+
+fn drainScope(scope: ReaderScope, editing: bool) void {
+    if (!statement_writer) return;
+    if (holdsScope(scope)) {
+        needed_scope |= scope;
+    } else if (editing and held_scope != 0) {
+        // Half an edit is done: the gate stays shut while the rest leave.
+        data_gate.awaitPassed(needed_scope | scope);
+        readersOut(needed_scope | scope);
+    } else excludeReaders(false, scope);
+}
+
+fn tryDrainScope(scope: ReaderScope) bool {
+    if (!statement_writer) return true;
+    const wanted = needed_scope | scope;
+    if (holdsScope(scope)) {
+        needed_scope = wanted;
+        return true;
+    }
+    if (held_scope != 0) {
+        if (!data_gate.passed(wanted)) return false;
+    } else if (!data_gate.tryLockWriteFor(wanted)) return false;
+    readersOut(wanted);
+    return true;
 }
 
 /// How long a writer keeps new readers waiting while the running ones
@@ -3098,13 +3294,14 @@ fn drainReaders() void {
 /// for good: after two such waits the writer takes its turn.
 const reader_patience_ns = [_]i64{ 100 * std.time.ns_per_ms, 400 * std.time.ns_per_ms };
 
-/// Take the data gate exclusively. `at_start`: the writer section has done
-/// nothing yet, so other writers may run while this one waits. In the
-/// middle of a statement it keeps the store mutex, paused.
-fn enterGate(at_start: bool) void {
+/// Shut the data gate and wait for the readers of `scope`. `at_start`: the
+/// writer section has nothing half done, so other writers may run while
+/// this one waits. In the middle of a statement it keeps the store mutex,
+/// paused.
+fn enterGate(at_start: bool, scope: ReaderScope) void {
     for (reader_patience_ns) |patience| {
-        if (data_gate.lockWriteUntil(&monotonicClock, monotonicClock() + patience)) return;
-        const long = data_gate.holders();
+        if (data_gate.lockWriteUntilFor(&monotonicClock, monotonicClock() + patience, scope)) return;
+        const long = data_gate.holdersOf(scope);
         reactor_stats.long_read_waits += 1;
         if (current_reactor) |here| here.lendClients();
         if (!readerCanRun()) break;
@@ -3113,7 +3310,7 @@ fn enterGate(at_start: bool) void {
             statement_writer = false;
             store_mutex.unlock();
         } else store_mutex.pause();
-        while (!data_gate.awaitHolders(&long, 50) and readerCanRun()) {
+        while (!data_gate.awaitHoldersOf(&long, 50, scope) and readerCanRun()) {
             if (current_reactor) |here| here.lendClients();
         }
         if (at_start) {
@@ -3122,7 +3319,7 @@ fn enterGate(at_start: bool) void {
             statement_writer = true;
         } else store_mutex.proceed();
     }
-    data_gate.lockWrite();
+    data_gate.lockWriteFor(scope);
 }
 
 /// Opening the gate helps only while a reactor is free to run a read. With
@@ -3131,12 +3328,38 @@ fn readerCanRun() bool {
     return freeReactor(if (current_reactor) |here| here.index else reactor_count) != null;
 }
 
-fn excludeReaders(at_start: bool) void {
-    enterGate(at_start);
-    gate_held = true;
+/// The readers of `scope` out, in the middle of a statement as well as
+/// those already out. The caller is between complete edits: readers may
+/// come in before this returns.
+fn excludeReaders(at_start: bool, scope: ReaderScope) void {
+    const wanted = if (at_start) scope else needed_scope | scope;
+    openGate();
+    enterGate(at_start, wanted);
+    readersOut(wanted);
+}
+
+/// The gate is shut and the readers of `scope` are out.
+fn readersOut(scope: ReaderScope) void {
+    needed_scope = scope;
+    held_scope = nowHeld(scope);
     writer_active.store(true, .release);
     next_reader_yield = monotonicClock() + reader_yield_interval_ns;
     flushLazyBlocks();
+}
+
+/// Mostly nobody is in at all: then a section holds more than it asked
+/// for, until it lets readers in.
+fn nowHeld(scope: ReaderScope) ReaderScope {
+    return if (data_gate.passed(everything)) everything else scope;
+}
+
+/// Let readers in again, if this section keeps any out.
+fn openGate() void {
+    if (held_scope == 0) return;
+    held_scope = 0;
+    needed_scope = 0;
+    writer_active.store(false, .release);
+    data_gate.unlockWrite();
 }
 
 /// Hand the statement this thread preparsed to the engine for this writer
@@ -3196,19 +3419,17 @@ fn unlockStore() void {
     }
     if (mapped_table_epoch) |epoch| epoch.publish();
     if (parallel) {
-        if (gate_held) {
-            writer_active.store(false, .release);
-            data_gate.unlockWrite();
-        }
-        gate_held = false;
+        openGate();
         statement_writer = false;
     }
     if (parallel or store_locking) store_mutex.unlock();
 }
-/// The store_mutex holder's writer section (lockStore or lockWriter) is
-/// open on this thread, and whether it holds the readers out.
+/// The store_mutex holder's writer section (lockStore, lockWriter or
+/// lockPublisher) is open on this thread, and the tables whose readers it
+/// holds out (0: the gate is open) and those of them it asked for.
 threadlocal var statement_writer: bool = false;
-threadlocal var gate_held: bool = false;
+threadlocal var held_scope: ReaderScope = 0;
+threadlocal var needed_scope: ReaderScope = 0;
 /// The exclusive lane a serve turn kept after a frame (Client.dispatch):
 /// its next frame runs on it without another reader drain. Released by
 /// releaseLane at the end of the turn, before anything else locks, and
@@ -3221,9 +3442,10 @@ fn releaseLane() void {
     maybeCheckpoint();
     unlockStore();
 }
-/// The store_mutex holder holds the readers out (lockStore, or a statement
-/// writer after drainReaders), including while it yields the data gate to
-/// readers at a checkpoint. Lazy blocks read serialized meanwhile.
+/// The store_mutex holder holds readers out (lockStore, or a statement
+/// writer after a reader-exclusion hook), including while it yields the
+/// data gate to readers at a checkpoint. Lazy blocks read serialized
+/// meanwhile.
 var writer_active: std.atomic.Value(bool) = .init(false);
 /// Incremented whenever a writer materialized lazy blocks (other sessions
 /// were installed in the shared engine meanwhile).
@@ -3262,9 +3484,12 @@ var next_reader_yield: i64 = 0;
 fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
     pollWorkerInterrupts(context, id);
     const now = monotonicClock();
-    if (!gate_held or now < next_reader_yield) return;
+    if (held_scope == 0 or now < next_reader_yield) return;
     next_reader_yield = now + reader_yield_interval_ns;
-    if (data_gate.openForReaders()) enterGate(false);
+    if (data_gate.openForReaders()) {
+        enterGate(false, needed_scope);
+        held_scope = nowHeld(needed_scope);
+    }
 }
 
 var memory_mutex:threads.Mutex=.{};
@@ -4583,7 +4808,7 @@ fn runInline(options: Options, listener: tcp.Socket) !void {
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
     // Statement writers run beside detached readers (lockWriter); the
     // engine drains them before anything they could observe half done.
-    sql.reader_exclusion.hook = &drainReaders;
+    sql.reader_exclusion.hooks = &reader_exclusion_hooks;
     reactor_count = options.workers;
     reactor_stats_enabled = options.reactor_stats;
     storage_stats_enabled = options.storage_stats;

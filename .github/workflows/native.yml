@@ -360,11 +360,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/test_mixed_concurrency.py --seconds 20 --writers 8 --readers 24 --read-cache-bytes ''
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check updates and print their rate beside analytic readers
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
+        run: python tools/benchmark_update_rate.py --rows 100000 --seconds 5
       - name: Require thousands of tables and 1600-column tables in table and schema memory
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_wide_schema.py
       - name: Require a planned large table to cost what it holds, and its indexes when created
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_large_table_memory.py
 
       - name: Test durable commits, process crashes, corruption and offline restore
@@ -399,7 +402,7 @@ jobs:
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_upgrade.py
       - name: Keep compressed columns through COPY, replay, backup and checkpoint
-        if: matrix.lane == 'durability'
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
         run: python tools/test_compression.py
       - name: Test durable PostgreSQL database routing, isolation and restart
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' && contains(matrix.lanes, 'durability') }}
