@@ -1,0 +1,30 @@
+{
+  "java": [
+    {
+      "file": "mysql-connector-j-26.10.0.jar",
+      "url": "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/26.10.0/mysql-connector-j-26.10.0.jar",
+      "sha256": "cef70caf532833c9ab8f41f74773ce22c08bf503fad215c9c2ee1e9db87e759e"
+    },
+    {
+      "file": "mssql-jdbc-13.6.3.jre11.jar",
+      "url": "https://repo1.maven.org/maven2/com/microsoft/sqlserver/mssql-jdbc/13.6.3.jre11/mssql-jdbc-13.6.3.jre11.jar",
+      "sha256": "68d62bf746aebd53379d85d98dcf52f71c1ea959341f3e649bd15eedd43964a6"
+    }
+  ],
+  "nuget": [
+    {
+      "id": "microsoft.data.sqlclient",
+      "version": "8.0.0",
+      "sha512": "8moZGxgSQ8P2lddDTCYeEJFDx/6SZFFNM00gqc02xBS3rauFwgN1ViXRg+tAwpPaO1j/hw7zt1wwrbmXS9uQWA=="
+    },
+    {
+      "id": "mysqlconnector",
+      "version": "3.1.0",
+      "sha512": "Xaeed9OfSVKHx9zruKFkSK7/5A1ps4t2kkG7Pr4G4je5pdWvYzSsBvjoilzY5tl/E9czTLzdRY6s4nVk8McLSw=="
+    }
+  ],
+  "servers": {
+    "mysql": "mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea",
+    "sqlserver": "mcr.microsoft.com/mssql/server:2022-CU27-ubuntu-22.04@sha256:4402d880dd4c34bfa7d8705e56a86cd6c88da80a1f6bbbe741f999e76264a090"
+  }
+}

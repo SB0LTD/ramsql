@@ -1,0 +1,47 @@
+name: Build native test binaries
+description: Build the ReleaseSafe server (and, for a full run, the checkpoint crash fixture) on this machine and record their checksums
+inputs:
+  full:
+    description: true for the full suite, which also needs the crash fixture
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup-native-sig
+    - name: Select a portable target for the shared binaries
+      shell: pwsh
+      run: |
+        $arch = switch ($env:RUNNER_ARCH) {
+          'X64' { 'x86_64' }
+          'ARM64' { 'aarch64' }
+          default { throw "Unsupported shared runner architecture $env:RUNNER_ARCH" }
+        }
+        $platform = switch ($env:RUNNER_OS) {
+          'Linux' { 'linux-gnu' }
+          'macOS' { 'macos' }
+          'Windows' { 'windows' }
+          default { throw "Unsupported shared runner platform $env:RUNNER_OS" }
+        }
+        "SHARED_NATIVE_TARGET=$arch-$platform" >> $env:GITHUB_ENV
+    - name: Build RAMSQL
+      shell: pwsh
+      run: |
+        $arguments = @('build', '-Doptimize=ReleaseSafe', '-j2', "-Dtarget=$env:SHARED_NATIVE_TARGET")
+        if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
+        & $env:SIG @arguments
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Build and test the reusable checkpoint crash fixture
+      if: inputs.full == 'true'
+      shell: pwsh
+      run: |
+        $arguments = @('build', 'test-checkpoint-startup', '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2', '--benchmark', "-Dtarget=$env:SHARED_NATIVE_TARGET")
+        if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
+        & $env:SIG @arguments
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Record native test binary checksums
+      shell: pwsh
+      env:
+        NATIVE_CI_FULL: ${{ inputs.full }}
+      run: |
+        python tools/native_ci_binary.py record
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

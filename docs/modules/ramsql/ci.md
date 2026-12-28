@@ -7,35 +7,102 @@
 | Layer | RAMSQL delivery infrastructure (GitHub Actions) |
 | Size | 265 lines, 12 KB |
 | Owner lane | `A4` (the only lane that edits `.github/workflows/*`, GIT_WORKFLOW §4) |
-| Status | runs on every PR to `main`; **not required for merge** |
+| Status | runs on every PR to `main`; **not required for merge** (require **CI result**) |
 | Formatting | not applicable; no `actionlint` or `zizmor` run |
+
+> **0.5.2 update.** Sections 1, 2 and 5 describe the workflows as they are now.
+> The findings and the line numbers in the other sections are the 2026-10-30
+> audit of the pinned revision above.
 
 ## 1. Purpose and scope
 
-`ci.yml` builds RAMSQL with a checksum-verified Sig release on four hosted
-runners, runs the Sig contract suites and the Python integration tests, and
-calls `postgres.yml` for PostgreSQL 16/18 differential qualification.
-`release.yml` reuses both files (see [release-pipeline.md](release-pipeline.md)).
-CI does not publish anything and has no write permissions.
+CI answers two questions before a merge: do the tests pass, and could this
+commit be released. The second used to be asked only by `release.yml`, when we
+published. Pull requests and pushes to `main` now build every release package
+and the SB0 images with the same workflow files the release calls. CI publishes
+nothing, signs nothing and uses no secret.
 
-## 2. Public surface
-
-| Item | Where | Contract |
+| File | Does | Called by |
 | --- | --- | --- |
-| Triggers | `ci.yml:3-13` | push to `main`, `pull_request` to `main`, `workflow_dispatch`, `workflow_call(skip_differential)` |
-| Job `postgres` | `ci.yml:19-21` | calls `postgres.yml` unless `skip_differential` is true |
-| Job `native` ("Native Sig (os)") | `ci.yml:23-181` | matrix `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, `windows-latest`; 75 min timeout |
-| `postgres.yml` trigger | `postgres.yml:3-12` | `workflow_call` only; inputs `artifact_name` (exact release artifact) and `revision` |
-| Job `differential` ("PG<ref> <mode>") | `postgres.yml:18-84` | matrix PG `16`, `18` × `memory`, `durable-scram`; `ubuntu-latest`; 45 min timeout; uploads `qualification/**` for 30 days |
+| `ci.yml` | plans the run, starts the parts below, reports the result | pull request, `main`, dispatch, `release.yml`, `rotation.yml` |
+| `native.yml` | contracts, profiles and runtime tests on one operating system | `ci.yml` |
+| `packages.yml` | the six hosted packages: build, package, verify, install, first login | `ci.yml`, `release.yml` |
+| `sb0.yml` | native Sig compiler, SB0X server, channel SB0X, SB0K, their checks and packages | `ci.yml`, `release.yml` |
+| `dialects.yml` | MySQL and SQL Server drivers against RAMSQL and the real servers | `ci.yml`, `release.yml` |
+| `postgres.yml`, `batches.yml` | PostgreSQL differential qualification | full runs, `release.yml` |
+| `conformance.yml` | PostgreSQL inventory and features | pull requests that move the ZPM pin |
+| `rotation.yml` | one broader lane every night | schedule |
 
-Steps of `native`, in order: install Sig (`:44-76`), prepare the runtime
-(`:78-79`), 5 tooling unit tests (`:81-92`), build ReleaseSafe (`:94-99`),
-`sig build test` ReleaseSafe without debug information (`-Dstrip=true`, which
-halves each contract compile's resident memory; see
-[build-graph.md](build-graph.md) §10) (`:101-106`), `--demo` (`:108-111`), 12 integration
-scripts (`:113-147`), benchmark smoke ReleaseFast (`:149-154`), production
-replay (`:156-164`), `profile-reads` build (`:166-171`), and a wide-profile
-libpq test (`:173-181`).
+## 2. What runs when
+
+`tools/ci_plan.py` compares the changed files with the base and selects jobs. A
+file it does not know selects everything.
+
+| Changed | Runs |
+| --- | --- |
+| Only documents, the website, recorded benchmarks | the plan job, which tests the release and CI tooling |
+| Only `tools/test_*.py`, other tools, `tests/` | the above and the Linux sample |
+| Only the MySQL or SQL Server client tests or drivers | the above and `dialects.yml` |
+| Only SB0 tools or the SB0X evidence | plan and `sb0.yml` |
+| `src/`, `build.sig`, `build.sig.zon`, `toolchains/`, `.github/`, anything else | everything in the table below |
+
+One pull request that changes source, in machine minutes. The first four rows
+are measured on runs 52269268762 and 52183793969 of 2026-12-27/28 plus set-up;
+the clients row is an estimate.
+
+| Job | Minutes |
+| --- | --- |
+| Plan, result | 2 |
+| Linux sample: ReleaseSafe build, clients | 10 |
+| Packages: linux-x64 8, linux-arm64 9, macos 19, windows 23, install on Windows 2 | 61 |
+| SB0 with the cached compiler (7 when the Sig pin moved) | 3 |
+| MySQL and SQL Server clients | about 8 |
+| **Total** | **about 84**, 25 minutes on the clock |
+
+A pull request uses no macOS machine. The macOS packages are built and verified
+on Linux; `main` also installs the Apple silicon and Windows ARM ones, and a
+full run installs all six. A newer push cancels the older run of the same
+branch.
+
+`gh workflow run ci.yml --ref <branch>` is the full run: four operating systems,
+both PostgreSQL references, every package. Run it on a release branch.
+
+### The result job, and macOS
+
+The last job, **CI result**, passes only if every selected job passed. It is the
+one to require in a branch rule. It lists each job that did not pass and why:
+
+- *failed*: the step that failed;
+- *no machine*: GitHub found no machine for the job and cancelled it (run
+  52269266668 lost six macOS jobs this way after 50 minutes in the queue). None
+  of its tests ran. The run is red because the commit is not fully tested, not
+  because a test failed;
+- *cancelled*: stopped by a person or a newer commit.
+
+It prints the command that runs only those jobs again and keeps the rest:
+
+```sh
+gh run rerun <run> --failed
+```
+
+GitHub gives an account few macOS machines at a time. The full suite asked for
+16; it now asks for 6. One machine builds the test binaries and runs the
+clients, reads and durability lanes, one runs the four profiles, and four run
+two contract groups each. No test was dropped, and one failure does not stop the
+other tests on the same machine. `tools/test_ci_plan.py` checks that the shared
+layout still names every group, profile and lane.
+
+### MySQL and SQL Server client tests
+
+`dialects.yml` runs these when they exist and lists the others as *not run*:
+`test_mysql_clients.py`, `test_mysql_dialect.py`, `test_tds_clients.py`,
+`test_tsql_dialect.py`. `tools/run_dialect_tests.py` documents how they are
+called (`--binary`, `--report`) and the environment they get. Drivers are pinned
+in `tools/clients`: Python by version, Java and .NET packages by hash, Node by
+lock file, Go by `go.sum`. The references are MySQL 8.4 and SQL Server 2022
+containers, pinned by digest, on loopback, with a random password per run. The
+SQL Server container is the free Developer edition; starting it accepts
+Microsoft's licence for it.
 
 ## 3. Dependencies and layering
 
@@ -67,17 +134,17 @@ libpq test (`:173-181`).
 
 ## 5. Current status and evidence
 
-- `gh run list` (2026-10-30) shows CI on every PR and on pushes to `main`. PRs
-  #31-#35 merged with 32 passing and 2 skipped checks. PRs #26-#28 (license and
-  site changes) ran only CI's 8 checks because `release.yml`'s path filter did
-  not match.
-- `gh api repos/SB0LTD/ramsql/branches/main/protection` returned "Branch not
-  protected", and the rulesets list is `[]`. Green CI is a convention, not a
-  gate.
-- All integration steps run in one job. The first failure stops later steps,
-  so a single failing test hides the results of the rest.
-- Builds are ReleaseSafe only. No Debug build, no `sig fmt`, no schedule, no
-  cache and no `concurrency` group in CI.
+- `main` had no protection and no ruleset at the audit. Green CI is a
+  convention, not a gate. **CI result** is made to be the required check.
+- Actions are pinned by major version tag (REPO-05 is open).
+- `tools/test_workflows.py` keeps the rules in this page: no
+  `pull_request_target`, no secret, write permission only in the release's
+  `attest` and `publish` jobs and never for a pull request, the release and pull
+  requests calling the same build files, and no artifact read from another run.
+- The compiler cache and the Sig archives are checked against their pins after
+  they are restored. A pull request's cache is not visible to `main`.
+- No workflow raises the compiler's stack limit. Sig 0.6.15 needed that; the main
+  thread of 0.7.1 has a 60 MiB stack.
 
 ## 6. Findings
 

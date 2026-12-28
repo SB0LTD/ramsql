@@ -1,0 +1,9 @@
+{
+  "name": "ramsql-client-drivers",
+  "private": true,
+  "description": "Unmodified Node drivers for the MySQL and SQL Server protocol tests (tools/install_client_drivers.py)",
+  "dependencies": {
+    "mysql2": "3.27.0",
+    "tedious": "20.6.0"
+  }
+}
