@@ -55,6 +55,10 @@ pub const table_banks = profile.table_banks;
 /// Tables the default --table-memory holds at --rows rows each: the slot
 /// count of the former default build, whose storage was reserved per slot.
 pub const default_bank_tables: usize = 8;
+/// Index runs of at least this many words (4 MiB: one index of a table of
+/// about 120,000 rows) take memory of their own when an index needs them
+/// and are not part of the planned table arena (BankPolicy.page_words).
+pub const bank_page_words: usize = 4 * 1024 * 1024 / 8;
 pub const default_initial_rows: usize = 16;
 /// Columns per table slot the default --schema-memory holds on average.
 pub const default_schema_columns: usize = 16;
@@ -226,6 +230,9 @@ const config: sql.Config = storageConfig(.{
     .regress_helpers = profile.regress_helpers,
     .external_workspace = true,
     .external_results = true,
+    // MySQL connections: ZPM's MySQL dialect layer (configureStore binds
+    // its memory). PostgreSQL and TDS statements never enter it.
+    .mysql_dialect = true,
     .tables = profile.tables,
     .columns = profile.columns,
     .result_rows = profile.result_rows,
@@ -422,6 +429,10 @@ const ReactorStats = struct {
     surplus_charges: u64 = 0,
     locality_samples: u64 = 0,
     locality_handoffs: u64 = 0,
+    /// Writers that met a read of over 100 ms (enterGate), and clients given
+    /// to another reactor meanwhile (Reactor.lendClients).
+    long_read_waits: u64 = 0,
+    lent: u64 = 0,
     /// Statements parsed before the writer section, and how many of them
     /// the engine used (the rest were parsed again under the lock).
     preparsed: u64 = 0,
@@ -449,10 +460,10 @@ fn reportReactorStats(index: usize, reader: *Reader) void {
     const plans = readerCounts(reader);
     if (s.exclusive != 0) reportStorageStats();
     if (!reactor_stats_enabled or (s.recv_data == 0 and s.sends == 0 and s.exclusive == 0)) return;
-    var buffer: [896]u8 = undefined;
-    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d},\"preparsed\":{d},\"preparse_used\":{d}}}}}\n", .{
+    var buffer: [1024]u8 = undefined;
+    const line = sig.fmt.bufPrint(&buffer, "{{\"reactor_stats\":{{\"reactor\":{d},\"recv_data\":{d},\"recv_empty\":{d},\"sends\":{d},\"waits\":{d},\"probes\":{d},\"yields\":{d},\"fast\":{d},\"exclusive\":{d},\"lazy\":{d},\"prepares\":{d},\"plan_hits\":{d},\"send_bytes\":{d},\"partial_sends\":{d},\"responses\":{d},\"turns\":{d},\"response_ns\":{d},\"session_ns\":{d},\"pages_released\":{d},\"surplus_charges\":{d},\"locality_samples\":{d},\"locality_handoffs\":{d},\"preparsed\":{d},\"preparse_used\":{d},\"long_read_waits\":{d},\"lent\":{d}}}}}\n", .{
         index, s.recv_data, s.recv_empty, s.sends, s.waits, s.probes, s.yields, s.fast, s.exclusive, s.lazy, plans.prepares, plans.plan_hits,
-        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs, s.preparsed, s.preparse_used,
+        s.send_bytes, s.partial_sends, s.responses, s.turns, s.response_ns, s.session_ns, s.pages_released, s.surplus_charges, s.locality_samples, s.locality_handoffs, s.preparsed, s.preparse_used, s.long_read_waits, s.lent,
     }) catch return;
     sig.io.File.stderr().writeStreamingAll(.{}, line) catch {};
 }
@@ -529,6 +540,53 @@ fn activitySignal(_: *anyopaque, pid: i32, request: Raw.ActivitySignal) bool {
         },
     }
     if (parallel) reactors[target.reactor_owner.load(.acquire)].signal.notify();
+    return true;
+}
+
+/// KILL and COM_PROCESS_KILL of a MySQL connection (the ids are slot + 1).
+/// Runs inside the asking statement, so under the store lock, like
+/// activitySignal, and is delivered the same way: the target's statement
+/// ends with error 1317 at its next checkpoint; without QUERY its own
+/// reactor then rolls back and closes the connection.
+fn mysqlKill(context: *anyopaque, id: u64, query_only: bool, user: []const u8) mysql.KillResult {
+    if (id == 0 or id > clients.len) return .unknown;
+    const target = &clients[@intCast(id - 1)];
+    if (target.state.load(.acquire) != 2 or target.protocol != .mysql or !target.session.mysql.authenticated) return .unknown;
+    const key = target.cancel_key.load(.acquire);
+    if (key == 0) return .unknown;
+    // Without passwords every user is the same trusted one.
+    if (password_source != null) {
+        const session = &target.session.mysql;
+        if (!std.mem.eql(u8, session.user[0..session.user_len], user)) {
+            const asking: *Client = @ptrCast(@alignCast(context));
+            var no_password: [0]u8 = .{};
+            const role = asking.connection.store.database.roleLogin(user, &no_password) orelse return .denied;
+            if (!role.superuser) return .denied;
+        }
+    }
+    if (!query_only) target.terminate_request.store(key, .release);
+    if (parallel) {
+        target.cancel_request.store(key, .release);
+        reactors[target.reactor_owner.load(.acquire)].signal.notify();
+    } else target.connection.requestCancel();
+    return .killed;
+}
+
+/// COM_STATISTICS, with the counters this server keeps.
+fn mysqlStatistics(context: *anyopaque, out: []u8) []const u8 {
+    const asking: *Client = @ptrCast(@alignCast(context));
+    const uptime: u64 = @intCast(@max(@divFloor(monotonicClock() - monitor.start_monotonic_ns, std.time.ns_per_s), 0));
+    var connections: usize = 0;
+    for (clients) |*client| connections += @intFromBool(client.state.load(.acquire) == 2);
+    const statements: u64 = @intCast(@max(monitor.read(&monitor.counters.detached_statements) +| asking.connection.store.database.database_stats.statements, 0));
+    const rate = @as(f64, @floatFromInt(statements)) / @as(f64, @floatFromInt(@max(uptime, 1)));
+    return std.fmt.bufPrint(out, "Uptime: {d}  Threads: {d}  Questions: {d}  Queries per second avg: {d:.3}", .{ uptime, connections, statements, rate }) catch out[0..0];
+}
+
+/// A fresh caching_sha2_password nonce without zero bytes.
+fn mysqlNonce(_: *anyopaque, nonce: *[mysql.nonce_bytes]u8) bool {
+    entropy.fill(nonce) catch return false;
+    for (nonce) |*byte| byte.* = 0x21 + byte.* % 94;
     return true;
 }
 
@@ -728,9 +786,15 @@ fn monitorTick(now: i64) void {
     const due = monitor.due(now);
     if (!due.refusals and !due.stats) return;
     var stats: Raw.ServerStats = .{};
-    lockStore();
+    // The acceptor calls this: it must not wait. Waiting for the store
+    // (lockStore also waits for every running read) stopped it from taking
+    // connections, and with them the CancelRequest that would have ended
+    // the read, for as long as the read ran. The counters read here change
+    // under store_mutex or are atomic, so readers need not be kept out.
+    const shared = parallel or store_locking;
+    if (shared and !store_mutex.tryLock()) return monitor.postpone(due, now);
     fillServerStats(&stats);
-    unlockStore();
+    if (shared) store_mutex.unlock();
     if (due.refusals) monitor.summarizeRefusals(@intCast(stats.memory_refusals));
     if (!due.stats) return;
     const ledger = memory_ledger.stats();
@@ -764,6 +828,22 @@ fn admissionRejected(reason: []const u8, protocol: Protocol) void {
     admission_suppressed = 0;
 }
 
+/// A connection closed because its login took too long: a line per second
+/// at most, over every reactor; the rest are counted into the next line.
+var login_timeout_logged_at: std.atomic.Value(i64) = .init(std.math.minInt(i64));
+var login_timeout_suppressed: std.atomic.Value(u64) = .init(0);
+
+fn loginTimedOut(protocol: Protocol, address: ?[]const u8, port: ?i32) void {
+    if (!monitor.wants(.warning)) return;
+    const now = monotonicClock();
+    const last = login_timeout_logged_at.load(.monotonic);
+    if (now -| last < std.time.ns_per_s or login_timeout_logged_at.cmpxchgStrong(last, now, .monotonic, .monotonic) != null) {
+        _ = login_timeout_suppressed.fetchAdd(1, .monotonic);
+        return;
+    }
+    monitor.event(.warning, "auth_timeout", .{ .client_addr = address, .client_port = port, .protocol = protocol, .suppressed = login_timeout_suppressed.swap(0, .monotonic) });
+}
+
 /// A login's outcome, once per connection: role, database, client address
 /// and method; never a password, proof or key.
 fn observeLogin(client: *Client) void {
@@ -779,7 +859,7 @@ fn observeLogin(client: *Client) void {
         },
         .mysql => |*session| {
             const method = if (password_source != null) "caching_sha2_password" else "trust";
-            if (session.authenticated) {
+            if (session.authenticated and !session.changing) {
                 loginOutcome(client, true, method, session.user[0..session.user_len], null);
             } else if (client.closing and session.user_len != 0) loginOutcome(client, false, method, session.user[0..session.user_len], null);
         },
@@ -1095,6 +1175,9 @@ const Client = struct {
     /// socket whether its client has gone (peerGone).
     peer_check_at: i64 = 0,
     peer_polls: u32 = 0,
+    peer_checks: u32 = 0,
+    /// This read has been asked which tables it reads (stateReads).
+    reads_stated: bool = false,
     /// --reactor-stats: when the bytes of the request being answered
     /// arrived (0: none pending).
     request_at: i64 = 0,
@@ -1109,6 +1192,12 @@ const Client = struct {
     touched: i64 = 0,
     /// When this connection took its slot (the authentication deadline).
     admitted_at: i64 = 0,
+    /// The next statement waits for the store mutex of a writer that waits
+    /// for long reads (lockWriter). It has not begun.
+    deferred: bool = false,
+    /// Served by another reactor than its slot's (Reactor.lendClients), so
+    /// counted in `lent_clients`.
+    lent: bool = false,
     /// A statement of this client is parked on a lock.
     blocked: bool = false,
     /// The reactor counting this client among its lock waiters (setBlocked).
@@ -1119,6 +1208,9 @@ const Client = struct {
     /// `pending_reply` and no further frame of this client runs; the
     /// reactor serves its other clients meanwhile (resumeCommit).
     commit_wait: u64 = 0,
+    /// The parked commit's record is durable, and a long read of a table it
+    /// changed keeps it from being visible: the flusher publishes it.
+    commit_left: bool = false,
     pending_reply: Reply = undefined,
     /// The reactor whose `parked` count this parked commit holds.
     commit_reactor: ?*Reactor = null,
@@ -1229,11 +1321,25 @@ const Client = struct {
     fn activeAfterService(self: *Client) bool {
         const state = self.state.load(.acquire);
         if (state != 3) return state == 2;
+        if (self.lent) {
+            self.lent = false;
+            _ = lent_clients.fetchSub(1, .acq_rel);
+        }
         self.state.store(0, .release);
         // The acceptor may already be holding a replacement for this slot.
         // Keep every access to the retired Client before publishing state 0.
         if (tls_slots.len != 0) tls_retirement.notify();
         return false;
+    }
+
+    /// The current request's response is written in parts: more follows once
+    /// the part before it is sent.
+    fn continuingResponse(self: *const Client) bool {
+        return switch (self.protocol) {
+            .postgres => self.session.postgres.continuingResponse(),
+            .mysql => self.session.mysql.continuingResponse(),
+            .mssql => self.session.mssql.continuing(),
+        };
     }
 
     fn sessionDeadline(self: *const Client) ?i64 {
@@ -1251,8 +1357,7 @@ const Client = struct {
     }
 
     fn pollResultStream(self: *Client, now: i64) void {
-        if (self.protocol != .postgres or !self.connection.resultStreamActive() or
-            !self.session.postgres.continuingResponse()) return;
+        if (!self.connection.resultStreamActive() or !self.continuingResponse()) return;
         lockStore();
         defer unlockStore();
         self.connection.store.now_ns = now;
@@ -1289,9 +1394,15 @@ const Client = struct {
         self.output_len += written;
     }
 
-    /// The authentication deadline passed before the login completed.
-    fn loginExpired(self: *const Client, now: i64) bool {
-        if (now - self.admitted_at < authentication_timeout_ns) return false;
+    /// The authentication deadline passed before the login completed. As
+    /// for the idle timeout, time in which the reactor was held and could
+    /// not read the client's answer is not charged to the client.
+    fn loginExpired(self: *const Client, now: i64, available_since: i64) bool {
+        if (idleNs(now, self.admitted_at, available_since) < authentication_timeout_ns) return false;
+        return self.loginPending();
+    }
+
+    fn loginPending(self: *const Client) bool {
         return switch (self.protocol) {
             .postgres => blk: {
                 const session = &self.session.postgres;
@@ -1304,6 +1415,55 @@ const Client = struct {
         };
     }
 
+    /// Ends a connection that ran out of time (an unfinished login, or an
+    /// idle session) and tells the client why, in its own protocol. The
+    /// message is sent as far as the socket takes it at once: a peer that
+    /// does not read is closed without it, never waited for. It is left out
+    /// as well where the client could not read it: behind an unsent or
+    /// partly sent reply, during a TLS handshake (no keys yet), and on a TLS
+    /// listener to a client that sent nothing yet or began TLS out of turn
+    /// (canExplain). An idle MySQL or TDS session closes without words, as those
+    /// servers do.
+    fn expireConnection(self: *Client) void {
+        const login = self.loginPending();
+        const heard = if (self.transport) |transport| transport.phase != .ssl_request or transport.prefix_used != 0 else true;
+        if (login and heard and !self.closing) loginTimedOut(self.protocol, self.peer_address[0..self.peer_address_len], self.peer_port);
+        if (heard and self.canExplain() and (login or self.protocol == .postgres)) {
+            const written: usize = switch (self.session) {
+                .postgres => (if (login) pg.authenticationTimeoutError(self.output) else pg.idleSessionTimeoutError(self.output)) catch 0,
+                .mysql => |*session| session.loginTimeout(self.output) catch 0,
+                .mssql => |*session| session.loginTimeout(self.output) catch 0,
+            };
+            if (written != 0) {
+                if (self.transport) |transport| if (!transport.established()) {
+                    // Still plaintext: no SSLRequest was completed.
+                    _ = tcp.send(self.socket, self.output[0..written]) catch null;
+                    return self.close();
+                };
+                self.output_len = written;
+                self.closing = true;
+                // Over TLS the message and close_notify are separate sends.
+                for (0..4) |_| {
+                    self.flush() catch break;
+                    if (self.socket == tcp.invalid_socket) return;
+                }
+            }
+        }
+        self.close();
+    }
+
+    /// Whether an error message of its own would reach this client now.
+    fn canExplain(self: *const Client) bool {
+        if (self.closing or self.commit_wait != 0 or self.output_len != 0 or self.upgrade != null) return false;
+        const transport = self.transport orelse return true;
+        // Before TLS: only to a client that began a startup packet or an
+        // SSLRequest. The length they start with is below 16 MiB, so its
+        // first byte is 0; anything else, such as a TLS record sent after a
+        // refused GSSENCRequest, comes from a client that expects no plaintext.
+        if (transport.phase == .ssl_request) return transport.prefix_used != 0 and transport.prefix[0] == 0;
+        return transport.established() and !transport.needsWrite();
+    }
+
     fn terminateRequested(self: *const Client) bool {
         const requested = self.terminate_request.load(.acquire);
         return requested != 0 and requested == self.cancel_key.load(.acquire);
@@ -1313,7 +1473,8 @@ const Client = struct {
     /// reactor between requests: the session's transaction is rolled back
     /// and its locks released, output up to `keep` (whole replies of earlier
     /// requests) stays queued, anything the interrupted request wrote after
-    /// it is dropped, and FATAL 57P01 ends the connection.
+    /// it is dropped, and FATAL 57P01 ends the connection. A MySQL session
+    /// (KILL, shutdown) ends the same way without a message.
     fn applyTerminate(self: *Client, keep: usize) void {
         self.terminate_request.store(0, .release);
         self.cancel_key.store(0, .release);
@@ -1333,6 +1494,9 @@ const Client = struct {
             self.output_len = unsent.len;
             self.output_sent = 0;
         }
+        // MySQL's KILL says nothing: the connection closes once what is
+        // queued has left.
+        if (self.protocol != .postgres) return;
         self.output_len += adminTerminateError(self.output[self.output_len..]) catch {
             self.close();
             return;
@@ -1374,11 +1538,17 @@ const Client = struct {
         return 1;
     }
 
+    /// Work that runs on without socket input: the rest of a simple Query,
+    /// or of a TDS request (its later statements, its rows, a parked one).
     fn queuedSimpleQuery(self: *const Client) bool {
-        return self.protocol == .postgres and self.session.postgres.queuedSimpleQuery();
+        if (self.protocol == .postgres) return self.session.postgres.queuedSimpleQuery();
+        return self.protocol == .mssql and self.session.mssql.continuing();
     }
 
     fn dispatch(self: *Client) !void {
+        // A deferred request is the one dispatched before, not a new one.
+        var fresh = !self.deferred;
+        self.deferred = false;
         if (self.commit_wait != 0) return;
         if (self.blocked or self.output_sent != 0 or self.closing or (self.input_len == 0 and !self.connection.copyBlocked() and !self.queuedSimpleQuery())) return;
         if (self.upgrade != null) return;
@@ -1401,14 +1571,23 @@ const Client = struct {
         // While this serve turn holds the exclusive lane, its next frames
         // stay on it: the shared gate cannot be taken under the lane.
         if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchLazyControl()) return;
-        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchRead(false)) {
+        if (!lane_held and !self.queuedSimpleQuery() and try self.dispatchRead(false, &fresh)) {
             monitor.count(&monitor.counters.detached_statements);
             return;
         }
         const flushes = lazy_flushes;
         if (lane_held) lane_held = false else {
+            // A cancel is for the request that runs or waits when it
+            // arrives: one left from before this request is dropped here,
+            // and one that arrives while this request waits for the lane is
+            // kept for its first execution poll.
+            if (parallel and fresh and !self.requestUnderway()) self.cancel_request.store(0, .release);
             const parsed = self.preparse();
-            lockWriter();
+            if (!lockWriter()) {
+                releasePreparseSlot();
+                self.deferred = true;
+                return;
+            }
             if (parsed != 0) installPreparsed(&self.connection.store.database, parsed);
         }
         reactor_stats.exclusive += 1;
@@ -1424,7 +1603,9 @@ const Client = struct {
         };
         if (parallel) {
             self.connection.store.interrupt_context = self;
-            pollWorkerInterrupts(self, self.connection.id);
+            // Work that is parked or streaming takes a cancel now. For a
+            // new statement nothing runs yet that could: its first poll does.
+            if (self.connection.blocked() or self.connection.resultStreamActive()) pollWorkerInterrupts(self, self.connection.id);
         }
         running_control = &self.connection.execution;
         self.startPeerChecks();
@@ -1450,7 +1631,10 @@ const Client = struct {
                 break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .cancel = r.cancel };
             },
             .mysql => |*session| blk: {
+                // COM_CHANGE_USER is another login, logged like the first.
+                const relogin = session.authenticated and !session.changing and !session.drain.active and input.len > 4 and input[4] == 0x11;
                 const r = try session.handle(&self.connection, input, output);
+                if (relogin and r.consumed != 0) self.login_logged = false;
                 break :blk .{ .consumed = r.consumed, .written = r.written, .close = r.close, .blocked = r.blocked, .start_tls = r.start_tls };
             },
             .mssql => |*session| blk: {
@@ -1459,19 +1643,22 @@ const Client = struct {
             },
         };
         self.notifications().store(self.connection.store.database.notificationSequence(), .release);
-        if (self.connection.stagedSequence() != 0) {
+        const target = self.connection.stagedSequence();
+        if (target != 0) {
             // Group commit: the record is appended but not flushed, and the
             // transaction stays invisible with its locks held. Flush outside
             // the gate (joining any concurrent flush), then publish under it.
             // The reply stays unsent until then: no acknowledgement before
-            // the record is durable and visible.
+            // the record is durable and visible. `target` was read before
+            // this: a checkpoint, or another thread once the store is
+            // unlocked, may publish the commit, and the connection then has
+            // no sequence left to wait for. The reply is still owed.
             maybeCheckpoint();
             unlockStore();
             locked = false;
             // Early publication released this commit's row locks already:
             // the clients parked on them run now, joining this flush.
             if (self.connection.store.early_publication) wakeLockWaiters();
-            const target = self.connection.stagedSequence();
             // Park this commit, not the reactor, when the request is
             // complete (nothing of it runs after the commit): the flusher
             // makes it durable with every commit staged meanwhile and wakes
@@ -1479,24 +1666,28 @@ const Client = struct {
             // A reactor serving this connection alone loses nothing by
             // waiting in place, and saves the two thread handoffs.
             if (current_reactor) |here| if (group_flusher.started and here.waker.opened() and here.set_len > 1 and reply.consumed != 0 and
-                !self.queuedSimpleQuery() and !(self.protocol == .postgres and self.session.postgres.continuingResponse()) and
-                persistence.durable.load(.seq_cst) < target and !persistence.flush_failed.load(.acquire))
+                !self.queuedSimpleQuery() and !self.continuingResponse() and
+                !persistence.flush_failed.load(.acquire))
             {
                 self.commit_wait = target;
                 self.pending_reply = reply;
                 self.commit_reactor = here;
                 _ = here.parked.fetchAdd(1, .seq_cst);
-                group_flusher.signal.notify();
+                // Durable already: it is published here, unless a long read
+                // of its tables is in the way.
+                if (persistence.durable.load(.seq_cst) < target) {
+                    group_flusher.signal.notify();
+                } else _ = try self.resumeCommit();
                 return;
             };
-            try self.settleCommit();
+            _ = try self.settleCommit(true);
         } else if (self.readsUndurable()) |seen| {
             // Early lock release: this reply ends outside a transaction
             // block and may show commits published before their records
             // were durable. Hold it until they are, as a commit's own reply
             // is held (parked when the reactor has other clients).
             if (current_reactor) |here| if (group_flusher.started and here.waker.opened() and here.set_len > 1 and reply.consumed != 0 and
-                !self.queuedSimpleQuery() and !(self.protocol == .postgres and self.session.postgres.continuingResponse()))
+                !self.queuedSimpleQuery() and !self.continuingResponse())
             {
                 self.commit_wait = seen;
                 self.pending_reply = reply;
@@ -1508,6 +1699,14 @@ const Client = struct {
             try group_commit.wait(seen);
         }
         try self.finishReply(reply);
+    }
+
+    /// The next dispatch goes on with a request that began in an earlier
+    /// one: a statement resuming after a lock wait, a result still being
+    /// sent, or the rest of a simple Query of several statements.
+    fn requestUnderway(self: *const Client) bool {
+        return self.connection.blocked() or self.connection.resultStreamActive() or self.queuedSimpleQuery() or
+            (self.protocol == .postgres and self.session.postgres.continuingResponse());
     }
 
     /// The WAL sequence this reply must wait for under early lock release
@@ -1532,14 +1731,23 @@ const Client = struct {
         if (!durable and !persistence.flush_failed.load(.acquire)) return false;
         const own = self.connection.stagedSequence() != 0;
         const published = published_through.load(.acquire) >= self.commit_wait;
-        self.unpark();
+        const failed = persistence.flush_failed.load(.acquire);
+        if (own and self.commit_left and !failed) return false;
         releaseLane();
         // The flusher already published it (publishDurable): reply without
         // taking the writer gate again. A reply held for others' early
         // published commits (readsUndurable) fails with their flush.
-        if (own) {
-            if (!published) try self.settleCommit();
-        } else if (!durable) return error.StorageUnavailable;
+        if (own and !published) {
+            const done = self.settleCommit(failed or !group_flusher.started) catch |err| {
+                self.unpark();
+                return err;
+            };
+            // Still parked: the flusher publishes it when the reads of its
+            // tables end, and wakes this reactor.
+            if (!done) return false;
+        }
+        self.unpark();
+        if ((!own and !durable) or self.connection.stagedCommitFailed()) return error.StorageUnavailable;
         try self.finishReply(self.pending_reply);
         return true;
     }
@@ -1551,11 +1759,12 @@ const Client = struct {
         const own = self.connection.stagedSequence() != 0;
         self.unpark();
         releaseLane();
-        if (own) self.settleCommit() catch {};
+        if (own) _ = self.settleCommit(true) catch {};
     }
 
     fn unpark(self: *Client) void {
         self.commit_wait = 0;
+        self.commit_left = false;
         if (self.commit_reactor) |reactor| _ = reactor.parked.fetchSub(1, .seq_cst);
         self.commit_reactor = null;
     }
@@ -1580,7 +1789,7 @@ const Client = struct {
         if (reply.cancel) |key| cancelBackend(key);
         if (reply.consumed != 0) {
             self.consume(reply.consumed);
-        } else if (reply.written == 0 and self.input_len == self.input.len) return error.RequestTooLarge;
+        } else if (reply.written == 0 and self.input_len == self.input.len and !self.queuedSimpleQuery()) return error.RequestTooLarge;
         self.output_len += reply.written;
         self.closing = reply.close;
         if (reply.start_tls and !reply.close) {
@@ -1610,15 +1819,30 @@ const Client = struct {
 
     /// Called without the gate after this client's commit was staged. A
     /// failed flush fails every staged commit (none is acknowledged; the
-    /// clients are closed) and storage stays failed until restart.
-    fn settleCommit(self: *Client) !void {
+    /// clients are closed) and storage stays failed until restart. False,
+    /// only without `wait`: a long read of a table the commit changed is
+    /// running; the commit is left to the flusher.
+    fn settleCommit(self: *Client, wait: bool) !bool {
         const target = self.connection.stagedSequence();
         const flushed = group_commit.wait(target);
-        lockStore();
+        lockPublisher();
         defer unlockStore();
         const owner = self.connection.store;
         if (flushed) |_| {
-            owner.publishStagedThrough(persistence.durable.load(.acquire));
+            while (true) {
+                const waiting = publishReady(owner, persistence.durable.load(.acquire));
+                if (waiting == 0 or self.connection.stagedSequence() == 0) break;
+                if (!wait) {
+                    self.commit_left = true;
+                    publication_left.store(true, .release);
+                    group_flusher.signal.notify();
+                    notification_sequence.store(owner.database.notificationSequence(), .release);
+                    return false;
+                }
+                // Other writers run while this one waits; one of them may
+                // publish the commit.
+                excludeReaders(true, waiting);
+            }
             notification_sequence.store(owner.database.notificationSequence(), .release);
             maybeCheckpoint();
         } else |err| {
@@ -1632,6 +1856,7 @@ const Client = struct {
             if (self.connection.stagedSequence() != 0) owner.settleStaged() catch {};
             if (self.connection.stagedCommitFailed() or self.connection.stagedSequence() != 0) return error.StorageUnavailable;
         }
+        return true;
     }
 
     /// The read lane's execution poll. Its statement timer, a cancel
@@ -1682,7 +1907,54 @@ const Client = struct {
         const now = monotonicClock();
         if (now < self.peer_check_at) return false;
         self.peer_check_at = now + peer_check_interval_ns;
+        // The second check: this statement has run for 60 ms.
+        self.peer_checks +|= 1;
+        self.stateReads();
+        if (self.peer_checks > 1) if (current_reactor) |here| here.lendClients();
+        if (self.protocol == .mssql) return self.attentionArrived();
         return tcp.peerClosed(self.socket) and !self.terminateQueued();
+    }
+
+    /// The client of a running TDS statement sent an Attention, or is gone:
+    /// either ends the statement. An Attention comes on the connection
+    /// itself, behind the request, so the input is read here (peerGone's
+    /// timing). The session copied its request before it ran anything: the
+    /// input can move.
+    fn attentionArrived(self: *Client) bool {
+        if (self.input_len == self.input.len) return tcp.peerClosed(self.socket) or self.noteAttention();
+        if (self.transport) |transport| {
+            _ = transport.receive(self.socket) catch return true;
+            self.pullTls(transport) catch return true;
+            if (transport.peer_closed) return true;
+        } else {
+            if (self.input_start != 0) {
+                std.mem.copyForwards(u8, self.input[0..self.input_len], self.input[self.input_start..][0..self.input_len]);
+                self.input_start = 0;
+            }
+            const received = tcp.recv(self.socket, self.input[self.input_len..]) catch return true;
+            if (received) |count| {
+                if (count == 0) return true;
+                self.input_len += count;
+            }
+        }
+        return self.noteAttention();
+    }
+
+    /// Whether a whole Attention packet (type 6) is in the input, behind
+    /// the packets before it. The session is told: it ends the request
+    /// quietly and answers the packet when it reaches it.
+    fn noteAttention(self: *Client) bool {
+        var rest = self.input[self.input_start..][0..self.input_len];
+        while (rest.len >= 8) {
+            const size = std.mem.readInt(u16, rest[2..4], .big);
+            if (size < 8 or size > rest.len) return false;
+            if (rest[0] == 6) {
+                self.session.mssql.noteAttention();
+                return true;
+            }
+            rest = rest[size..];
+        }
+        return false;
     }
 
     /// A client that sent Terminate before closing (a fire-and-forget
@@ -1700,9 +1972,24 @@ const Client = struct {
         return false;
     }
 
+    /// A read still running at a peer check (10 ms and later) tells the
+    /// gate which tables it reads, once: commits to other tables no longer
+    /// wait for it. Shorter reads do nothing here and are waited for, which
+    /// takes no longer than they do. Lazy blocks never state anything: a
+    /// writer registers their snapshots when they are out.
+    fn stateReads(self: *Client) void {
+        if (self.reads_stated or !parallel or current_reactor == null or self.connection.transactionStatus() != 'I') return;
+        const context = self.connection.read_context orelse return;
+        const reader = self.reader orelse return;
+        self.reads_stated = true;
+        data_gate.declare(reader.slot, context.readScope() orelse return);
+    }
+
     fn startPeerChecks(self: *Client) void {
         self.peer_check_at = activityClock() + peer_check_delay_ns;
         self.peer_polls = 0;
+        self.peer_checks = 0;
+        self.reads_stated = false;
     }
     /// BEGIN / START TRANSACTION, and the COMMIT or ROLLBACK of a lazy
     /// block, as one simple Query: answered under the shared gate without
@@ -1729,7 +2016,9 @@ const Client = struct {
         return true;
     }
 
-    fn dispatchRead(self:*Client, prepared_only: bool) !bool {
+    /// `fresh`: a cancel request left from before this request is still to
+    /// be dropped (cleared here once it is).
+    fn dispatchRead(self:*Client, prepared_only: bool, fresh: *bool) !bool {
         if ((!parallel and !inline_postgres) or self.protocol != .postgres or
             !self.connection.detachedReadEligible()) return false;
         const session=&self.session.postgres;
@@ -1773,6 +2062,12 @@ const Client = struct {
             // BEGIN and COMMIT took the exclusive lane: each block switched
             // the gate writer -> reader -> writer, -9..14% at 16 clients.
             if (self.connection.transactionStatus() != 'I' and !self.connection.lazyReadable()) return false;
+            // Before the gate, not after it: a cancel that arrives while
+            // this read waits for a writer is for this read.
+            if (fresh.*) {
+                self.cancel_request.store(0,.release);
+                fresh.* = false;
+            }
             data_gate.lockRead(reader.slot);
         }
         defer data_gate.unlockRead(reader.slot);
@@ -1797,7 +2092,6 @@ const Client = struct {
         // or source reference survives the complete codec call or worker reuse.
         defer {context.prepared=null;context.preparation_error=null;context.database=null;context.source=&.{};reader.releaseValues();reader.settleWork();
             if (comptime @hasField(Raw.ReadContext, "primary_key_cache")) context.primary_key_cache = null;}
-        self.cancel_request.store(0,.release);
         self.connection.execution.reset(self.connection.store.max_query_work);
         self.connection.execution.context=self;self.connection.execution.poll=pollRead;
         running_control = &self.connection.execution;
@@ -2065,9 +2359,19 @@ const Client = struct {
     /// unsent output, no lock wait, not closing, plaintext. Its wait set
     /// entry (read interest only) is what a full pass would build.
     fn settled(self: *const Client) bool {
-        if (self.protocol == .postgres and self.session.postgres.continuingResponse()) return false;
+        if (self.continuingResponse()) return false;
         return self.socket != tcp.invalid_socket and self.state.load(.monotonic) == 2 and self.input_len == 0 and self.commit_wait == 0 and
             self.output_len == 0 and !self.blocked and !self.closing and (if (self.transport) |transport| transport.quiescent() else true);
+    }
+
+    /// Between two turns nothing of a client is tied to its reactor except
+    /// the counts Reactor.handOver moves. Left where it is: a client whose
+    /// result is still being produced, a TLS handshake, and a connection
+    /// with kernel-side plans.
+    fn movable(self: *const Client) bool {
+        if (self.closing or self.upgrade != null or mapped_local_plans.len != 0) return false;
+        if (self.continuingResponse() or self.queuedSimpleQuery()) return false;
+        return if (self.transport) |transport| transport.established() else true;
     }
 
     fn wantsRead(self: *const Client) bool {
@@ -2119,8 +2423,9 @@ const Client = struct {
             self.closing or self.blocked or self.cancel_request.load(.acquire) != 0 or self.sessionDeadline() != null)
             return;
         const owner = self.reader;
+        var fresh = true;
         if (owner) |reader| execution_activity.enter(reader.slot);
-        const dispatched = self.dispatchRead(true);
+        const dispatched = self.dispatchRead(true, &fresh);
         if (owner) |reader| execution_activity.leave(reader.slot);
         if (try dispatched) {
             reactor_stats.fast += 1;
@@ -2212,7 +2517,12 @@ const Client = struct {
                 if (transport.more and self.input_len < self.input.len) return true;
             }
         }
-        const continuing_query = self.protocol == .postgres and self.session.postgres.continuingResponse();
+        if (self.deferred) {
+            // Tried again on the reactor's next timed pass, at most 10 ms on.
+            self.touched = pass_clock;
+            return false;
+        }
+        const continuing_query = self.continuingResponse();
         const more_input = frames == 32 and self.input_len != 0;
         self.releaseIdlePages();
         return !self.blocked and self.output_len == 0 and (more_input or continuing_query or self.queuedSimpleQuery());
@@ -2450,7 +2760,13 @@ fn groupFlusherEntry(_: ?*anyopaque) void {
             publishDurable();
             continue;
         }
-        flusher.signal.wait(epoch, 100);
+        if (publication_left.load(.acquire) or stuck_publication.due()) {
+            publishDurable();
+            continue;
+        }
+        // A departing reader does not signal this thread: look every
+        // millisecond while a commit waits for one.
+        flusher.signal.wait(epoch, if (stuck_publication.scope != 0) 1 else 100);
     }
 }
 
@@ -2466,15 +2782,111 @@ fn groupFlusherEntry(_: ?*anyopaque) void {
 /// staged commit (sequences only grow, across checkpoint rotations too).
 var published_through: std.atomic.Value(u64) = .init(0);
 
+/// A reactor left a durable commit unpublished (settleCommit).
+var publication_left: std.atomic.Value(bool) = .init(false);
+
+/// store_mutex is held (lockPublisher): publishes the durable staged
+/// commits of `owner` that no long read is in the way of. Returns the
+/// tables whose readers the others wait for (0: none is left).
+fn publishReady(owner: *Store, durable: u64) ReaderScope {
+    const waiting = owner.publishStagedReady(durable);
+    // With the gate shut, every reader still in has said what it reads: it
+    // is a long one.
+    if (waiting == 0 or held_scope != 0) return waiting;
+    // Those that have not are short, or will say so soon (stateReads).
+    const unstated = sql.reader_exclusion.unstated;
+    if (!data_gate.lockWriteUntilFor(&monotonicClock, monotonicClock() + reader_patience_ns[0], unstated)) return waiting;
+    readersOut(unstated);
+    return owner.publishStagedReady(durable);
+}
+
+/// Commits that wait for long reads of the tables they changed. The others
+/// publish past them, and the flusher goes on flushing. As in enterGate,
+/// new readers are kept waiting for them for a while only, and where long
+/// reads always overlap the commits take their turn in the end. Owned by
+/// the flusher; `take` and `look` run with store_mutex held.
+const StuckPublication = struct {
+    const Holders = @TypeOf(data_gate).Holders;
+    /// The tables whose readers are waited for (0: nothing is stuck).
+    scope: ReaderScope = 0,
+    /// Times new readers were kept waiting for these commits.
+    rounds: usize = 0,
+    /// The readers that outlasted the last time: the next turn comes when
+    /// all of them have left.
+    outlasted: Holders = @splat(0),
+    /// The readers in the way at the last look: when one of them leaves, a
+    /// commit may be free to publish.
+    seen: Holders = @splat(0),
+
+    fn due(self: *const StuckPublication) bool {
+        if (self.scope == 0) return false;
+        const now = data_gate.holdersOf(self.scope);
+        var any = false;
+        for (self.seen, now) |was, is| {
+            if (was == 0) continue;
+            any = true;
+            if (is != was) return true;
+        }
+        return !any;
+    }
+
+    /// publishReady left `waiting`. Returns what is still left.
+    fn look(self: *StuckPublication, waiting: ReaderScope, durable: u64) ReaderScope {
+        const more = (waiting & ~self.scope) != 0;
+        if (more) self.rounds = 0;
+        if (more or data_gate.awaitHoldersOf(&self.outlasted, 0, waiting)) return self.take(waiting, durable);
+        self.scope = waiting;
+        const now = data_gate.holdersOf(waiting);
+        // The gate is shut: only long reads are in.
+        if (held_scope != 0) self.seen = now
+        else for (&self.seen, self.outlasted, now) |*seen, was, is| {
+            seen.* = if (is == was) was else 0;
+        }
+        return waiting;
+    }
+
+    /// New readers wait while the running ones finish.
+    fn take(self: *StuckPublication, waiting: ReaderScope, durable: u64) ReaderScope {
+        openGate();
+        if (self.rounds < reader_patience_ns.len) {
+            const deadline = monotonicClock() + reader_patience_ns[self.rounds];
+            self.rounds += 1;
+            if (!data_gate.lockWriteUntilFor(&monotonicClock, deadline, waiting)) {
+                reactor_stats.long_read_waits += 1;
+                self.scope = waiting;
+                self.outlasted = data_gate.holdersOf(waiting);
+                self.seen = self.outlasted;
+                return waiting;
+            }
+        } else data_gate.lockWriteFor(waiting);
+        readersOut(waiting);
+        return store.publishStagedReady(durable);
+    }
+};
+var stuck_publication: StuckPublication = .{};
+
 fn publishDurable() void {
-    if (persistence.flush_failed.load(.acquire)) return;
-    lockStore();
+    const left = publication_left.swap(false, .acq_rel);
+    const stuck = &stuck_publication;
+    const waited = left or stuck.scope != 0;
+    if (persistence.flush_failed.load(.acquire)) {
+        stuck.* = .{};
+        if (waited) wakeParkedCommits();
+        return;
+    }
+    lockPublisher();
     const durable = persistence.durable.load(.acquire);
-    store.publishStagedThrough(durable);
+    var waiting = publishReady(store, durable);
+    if (waiting != 0) waiting = stuck.look(waiting, durable);
     notification_sequence.store(store.database.notificationSequence(), .release);
-    if (!store.storage_failed) published_through.store(durable, .release);
+    if (waiting == 0) {
+        stuck.* = .{};
+        if (!store.storage_failed) published_through.store(durable, .release);
+    }
     unlockStore();
     wakeLockWaiters();
+    // Their reactors were told of the flush, not of this.
+    if (waited) wakeParkedCommits();
 }
 
 /// Only called with the writer gate held. A failed staging attempt leaves
@@ -2884,7 +3296,9 @@ fn laneHelpers(workers: usize) usize {
 fn threadBytes(workers: usize) u64 {
     return if (workers > 1) (workers + laneHelpers(workers)) * worker_budget_each else 0;
 }
-var store_mutex: threads.Mutex = .{};
+/// Paused while its holder waits for long reads to end (enterGate): the
+/// statements that wait for it are put off, so their reactors serve others.
+var store_mutex: threads.PausableMutex = .{};
 var data_gate:threads.ReaderSlotGate(max_reactors)=.{};
 // Writers take store_mutex BEFORE the data gate, so a long statement that
 // yields the gate to readers (RB-12) still keeps every other writer out.
@@ -2895,8 +3309,16 @@ fn lockStore() void {
     if (mapped_table_epoch) |epoch| epoch.beginWrite();
     if (parallel) {
         statement_writer = true;
-        drainReaders();
+        excludeReaders(true, everything);
     }
+}
+
+/// The writer section that publishes staged commits: store_mutex, like
+/// lockWriter, and no reader is waited for before a commit asks for it.
+fn lockPublisher() void {
+    lockStoreMutex();
+    if (mapped_table_epoch) |epoch| epoch.beginWrite();
+    if (parallel) statement_writer = true;
 }
 
 /// A statement's writer section (Client.dispatch): store_mutex only, so
@@ -2904,16 +3326,28 @@ fn lockStore() void {
 /// reading beside it. Versions it creates and deletions it marks are
 /// pending (invisible to them) and stored in an order they can follow.
 /// Whatever else the statement does to shared storage (publication,
-/// reclamation, undo, index deletes, bank moves, DDL, ...) first calls the
-/// engine's reader-exclusion hook (drainReaders), which drains the readers
-/// for the rest of the section.
-fn lockWriter() void {
-    lockStoreMutex();
+/// reclamation, undo, index deletes, bank moves, DDL, ...) first asks the
+/// engine's reader-exclusion hooks (reader_exclusion_hooks) for the readers
+/// it could disturb to be out: those of the tables it changes, or all of
+/// them. They and every new reader stay out for the rest of the section.
+///
+/// False: another writer waits for long reads to end, which can take as
+/// long as they do. The statement has not begun; dispatch tries it again.
+fn lockWriter() bool {
+    if (parallel) {
+        if (!lockStoreMutexUnlessPaused()) return false;
+    } else lockStoreMutex();
     if (mapped_table_epoch) |epoch| epoch.beginWrite();
     if (parallel) statement_writer = true;
+    return true;
 }
 
 fn lockStoreMutex() void {
+    if (parallel) {
+        if (lockStoreMutexUnlessPaused()) return;
+        // This thread has to wait here; the clients it serves do not.
+        if (current_reactor) |here| here.lendClients();
+    }
     if (store_locking) {
         _ = store_waiters.fetchAdd(1, .seq_cst);
         store_mutex.lock();
@@ -2921,19 +3355,131 @@ fn lockStoreMutex() void {
     } else if (parallel) store_mutex.lock();
 }
 
-/// The engine's reader-exclusion hook (sql.reader_exclusion), and the
-/// second half of lockStore: drain every reader and keep them out until
-/// unlockStore. Lazy blocks are materialized under it, so their snapshots
-/// and ACCESS SHARE locks are registered before any horizon is computed or
-/// a stronger table lock is taken. A no-op off the store_mutex holder's
-/// writer section, or when the readers are already out.
+fn lockStoreMutexUnlessPaused() bool {
+    if (!store_locking) return store_mutex.lockUnlessPaused();
+    _ = store_waiters.fetchAdd(1, .seq_cst);
+    defer _ = store_waiters.fetchSub(1, .seq_cst);
+    return store_mutex.lockUnlessPaused();
+}
+
+/// Every reader out, as lockStore has them, until unlockStore.
 fn drainReaders() void {
-    if (!statement_writer or gate_held) return;
-    data_gate.lockWrite();
-    gate_held = true;
+    drainScope(everything, false);
+}
+
+const ReaderScope = sql.reader_exclusion.Scope;
+const everything = sql.reader_exclusion.everything;
+/// The engine's reader-exclusion hooks (sql.reader_exclusion): the readers
+/// that may read a table of `scope` out until unlockStore. Those that have
+/// said they read other tables (Client.stateReads) stay in; no new reader
+/// enters. Lazy blocks never say so and are always waited for, and they are
+/// materialized under it, so their snapshots and ACCESS SHARE locks are
+/// registered before any horizon is computed or a stronger table lock is
+/// taken. No-ops off the store_mutex holder's writer section, or when the
+/// readers are already out.
+const reader_exclusion_hooks: sql.reader_exclusion.Hooks = .{ .holds = &holdsScope, .drain = &drainScope, .try_drain = &tryDrainScope };
+
+fn holdsScope(scope: ReaderScope) bool {
+    return !statement_writer or sql.reader_exclusion.covers(held_scope, scope);
+}
+
+fn drainScope(scope: ReaderScope, editing: bool) void {
+    if (!statement_writer) return;
+    if (holdsScope(scope)) {
+        needed_scope |= scope;
+    } else if (editing and held_scope != 0) {
+        // Half an edit is done: the gate stays shut while the rest leave.
+        data_gate.awaitPassed(needed_scope | scope);
+        readersOut(needed_scope | scope);
+    } else excludeReaders(false, scope);
+}
+
+fn tryDrainScope(scope: ReaderScope) bool {
+    if (!statement_writer) return true;
+    const wanted = needed_scope | scope;
+    if (holdsScope(scope)) {
+        needed_scope = wanted;
+        return true;
+    }
+    if (held_scope != 0) {
+        if (!data_gate.passed(wanted)) return false;
+    } else if (!data_gate.tryLockWriteFor(wanted)) return false;
+    readersOut(wanted);
+    return true;
+}
+
+/// How long a writer keeps new readers waiting while the running ones
+/// finish. A read that goes on for longer is waited for with the gate open,
+/// so other reads pass. Where long reads always overlap that could go on
+/// for good: after two such waits the writer takes its turn.
+const reader_patience_ns = [_]i64{ 100 * std.time.ns_per_ms, 400 * std.time.ns_per_ms };
+
+/// Shut the data gate and wait for the readers of `scope`. `at_start`: the
+/// writer section has nothing half done, so other writers may run while
+/// this one waits. In the middle of a statement it keeps the store mutex,
+/// paused.
+fn enterGate(at_start: bool, scope: ReaderScope) void {
+    for (reader_patience_ns) |patience| {
+        if (data_gate.lockWriteUntilFor(&monotonicClock, monotonicClock() + patience, scope)) return;
+        const long = data_gate.holdersOf(scope);
+        reactor_stats.long_read_waits += 1;
+        if (current_reactor) |here| here.lendClients();
+        if (!readerCanRun()) break;
+        if (at_start) {
+            if (mapped_table_epoch) |epoch| epoch.publish();
+            statement_writer = false;
+            store_mutex.unlock();
+        } else store_mutex.pause();
+        while (!data_gate.awaitHoldersOf(&long, 50, scope) and readerCanRun()) {
+            if (current_reactor) |here| here.lendClients();
+        }
+        if (at_start) {
+            lockStoreMutex();
+            if (mapped_table_epoch) |epoch| epoch.beginWrite();
+            statement_writer = true;
+        } else store_mutex.proceed();
+    }
+    data_gate.lockWriteFor(scope);
+}
+
+/// Opening the gate helps only while a reactor is free to run a read. With
+/// each of them in a long statement the writer just takes its turn.
+fn readerCanRun() bool {
+    return freeReactor(if (current_reactor) |here| here.index else reactor_count) != null;
+}
+
+/// The readers of `scope` out, in the middle of a statement as well as
+/// those already out. The caller is between complete edits: readers may
+/// come in before this returns.
+fn excludeReaders(at_start: bool, scope: ReaderScope) void {
+    const wanted = if (at_start) scope else needed_scope | scope;
+    openGate();
+    enterGate(at_start, wanted);
+    readersOut(wanted);
+}
+
+/// The gate is shut and the readers of `scope` are out.
+fn readersOut(scope: ReaderScope) void {
+    needed_scope = scope;
+    held_scope = nowHeld(scope);
     writer_active.store(true, .release);
     next_reader_yield = monotonicClock() + reader_yield_interval_ns;
     flushLazyBlocks();
+}
+
+/// Mostly nobody is in at all: then a section holds more than it asked
+/// for, until it lets readers in.
+fn nowHeld(scope: ReaderScope) ReaderScope {
+    return if (data_gate.passed(everything)) everything else scope;
+}
+
+/// Let readers in again, if this section keeps any out.
+fn openGate() void {
+    if (held_scope == 0) return;
+    held_scope = 0;
+    needed_scope = 0;
+    writer_active.store(false, .release);
+    data_gate.unlockWrite();
 }
 
 /// Hand the statement this thread preparsed to the engine for this writer
@@ -2993,19 +3539,17 @@ fn unlockStore() void {
     }
     if (mapped_table_epoch) |epoch| epoch.publish();
     if (parallel) {
-        if (gate_held) {
-            writer_active.store(false, .release);
-            data_gate.unlockWrite();
-        }
-        gate_held = false;
+        openGate();
         statement_writer = false;
     }
     if (parallel or store_locking) store_mutex.unlock();
 }
-/// The store_mutex holder's writer section (lockStore or lockWriter) is
-/// open on this thread, and whether it holds the readers out.
+/// The store_mutex holder's writer section (lockStore, lockWriter or
+/// lockPublisher) is open on this thread, and the tables whose readers it
+/// holds out (0: the gate is open) and those of them it asked for.
 threadlocal var statement_writer: bool = false;
-threadlocal var gate_held: bool = false;
+threadlocal var held_scope: ReaderScope = 0;
+threadlocal var needed_scope: ReaderScope = 0;
 /// The exclusive lane a serve turn kept after a frame (Client.dispatch):
 /// its next frame runs on it without another reader drain. Released by
 /// releaseLane at the end of the turn, before anything else locks, and
@@ -3018,9 +3562,10 @@ fn releaseLane() void {
     maybeCheckpoint();
     unlockStore();
 }
-/// The store_mutex holder holds the readers out (lockStore, or a statement
-/// writer after drainReaders), including while it yields the data gate to
-/// readers at a checkpoint. Lazy blocks read serialized meanwhile.
+/// The store_mutex holder holds readers out (lockStore, or a statement
+/// writer after a reader-exclusion hook), including while it yields the
+/// data gate to readers at a checkpoint. Lazy blocks read serialized
+/// meanwhile.
 var writer_active: std.atomic.Value(bool) = .init(false);
 /// Incremented whenever a writer materialized lazy blocks (other sessions
 /// were installed in the shared engine meanwhile).
@@ -3059,9 +3604,12 @@ var next_reader_yield: i64 = 0;
 fn pollWorkerExecution(context: ?*anyopaque, id: u64) void {
     pollWorkerInterrupts(context, id);
     const now = monotonicClock();
-    if (!gate_held or now < next_reader_yield) return;
+    if (held_scope == 0 or now < next_reader_yield) return;
     next_reader_yield = now + reader_yield_interval_ns;
-    _ = data_gate.yieldWrite();
+    if (data_gate.openForReaders()) {
+        enterGate(false, needed_scope);
+        held_scope = nowHeld(needed_scope);
+    }
 }
 
 var memory_mutex:threads.Mutex=.{};
@@ -3195,6 +3743,9 @@ fn pollWorkerInterrupts(context: ?*anyopaque, _: u64) void {
     const client: *Client = @ptrCast(@alignCast(context.?));
     const requested = client.cancel_request.swap(0, .acq_rel);
     if (requested != 0 and requested == client.cancel_key.load(.acquire)) client.connection.requestCancel();
+    // A shutdown ends PostgreSQL statements through cancel_request
+    // (drainReactors); the other protocols have no cancel key.
+    if (client.protocol != .postgres and lifecycle.requested()) client.connection.requestCancel();
     if (client.peerGone()) client.connection.requestCancel();
 }
 
@@ -3327,6 +3878,17 @@ const OverflowCancel = struct {
         self.socket = tcp.invalid_socket;
     }
 
+    /// The startup packet did not arrive in time: one attempt to say so,
+    /// never waiting for a peer that does not read.
+    fn expire(self: *OverflowCancel) void {
+        if (!self.closing and self.output_len == 0) {
+            if (self.active) loginTimedOut(.postgres, null, null);
+            const written = pg.authenticationTimeoutError(&self.output) catch 0;
+            if (written != 0) _ = tcp.send(self.socket, self.output[0..written]) catch null;
+        }
+        self.close();
+    }
+
     fn handOff(self: *OverflowCancel) Admission {
         for (clients,0..) |*client,slot| if (client.state.load(.acquire) == 0) {
             if (!clientMemoryAvailable()) return .memory_limit;
@@ -3350,9 +3912,9 @@ const OverflowCancel = struct {
         // no longer costs an acceptor tick per round trip.
         for (0..4) |_| {
             if (self.socket == tcp.invalid_socket) return;
-            if (now >= self.deadline) { self.close(); return; }
+            if (now >= self.deadline) { self.expire(); return; }
             if (self.output_sent < self.output_len) {
-                const sent = tcp.send(self.socket, self.output[self.output_sent..self.output_len]) catch { self.close(); return; } orelse return;
+                const sent = (tcp.send(self.socket, self.output[self.output_sent..self.output_len]) catch { self.close(); return; }) orelse return;
                 if (sent == 0) { self.close(); return; }
                 self.output_sent += sent;
                 if (self.output_sent != self.output_len) return;
@@ -3378,7 +3940,7 @@ const OverflowCancel = struct {
                     }
                     if (reads == 4) return;
                     reads += 1;
-                    const got = tcp.recv(self.socket, self.bytes[self.used..target]) catch { self.close(); return; } orelse return;
+                    const got = (tcp.recv(self.socket, self.bytes[self.used..target]) catch { self.close(); return; }) orelse return;
                     if (got == 0) { self.close(); return; }
                     self.used += got;
                     self.active = true;
@@ -3517,7 +4079,7 @@ fn pollInterrupts(_: ?*anyopaque, _: u64) void {
             if (!transport.established()) continue;
         } else if (client.input_len < 16) {
             // Startup connections have not consumed any input yet.
-            const n = tcp.recv(client.socket, client.input[client.input_len..16]) catch continue orelse continue;
+            const n = (tcp.recv(client.socket, client.input[client.input_len..16]) catch continue) orelse continue;
             client.input_len += n;
         }
         if (pg.parseCancel(client.input[0..client.input_len])) |key| {
@@ -3569,7 +4131,7 @@ fn acceptConnections(listener: tcp.Socket, protocol: Protocol, max_clients: usiz
         // Backpressure (RB-22): with no pre-startup slot free, new plaintext
         // PostgreSQL connections stay in the kernel backlog.
         if (protocol == .postgres and tls_slots.len == 0 and !overflowRoom(monotonicClock())) break;
-        const socket = tcp.accept(listener) catch break orelse break;
+        const socket = (tcp.accept(listener) catch break) orelse break;
         if (protocol == .postgres and tls_slots.len == 0) {
             if (!queueOverflowCancel(socket)) tcp.close(socket);
             continue;
@@ -3635,7 +4197,12 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     client.result_rows_high = 0;
     client.output_high = 0;
     client.result_values_high = 0;
-    const owner = if (parallel) slot % reactor_count else 0;
+    const home = if (parallel) slot % reactor_count else 0;
+    // A reactor held by a long statement could not greet it.
+    const owner = if (parallel and reactors[home].held.load(.acquire)) freeReactor(home) orelse home else home;
+    client.lent = owner != home and !reactors[home].locality_enabled;
+    if (client.lent) _ = lent_clients.fetchAdd(1, .acq_rel);
+    client.deferred = false;
     client.reactor_owner.store(@intCast(owner), .monotonic);
     client.locality_preference = max_reactors;
     client.reader = if (parallel or inline_postgres) &reactors[owner].reader else null;
@@ -3665,7 +4232,10 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
     errdefer {client.socket=tcp.invalid_socket;client.close();}
     try provisionClient(client);
     if (tls_slots.len != 0 and protocol == .postgres) client.transport = try tls_slots[slot].open(&tls_credentials);
-    if (protocol == .mysql) try configureMysqlLogin(&client.session.mysql);
+    if (protocol == .mysql) {
+        try configureMysqlLogin(&client.session.mysql);
+        try configureMysqlConnection(client, slot);
+    }
     if (protocol == .mssql) {
         if (password_source) |source| try client.session.mssql.configureAuthentication(.{ .source = source, .bind_role = bind_catalog_role, .catalog = catalog_passwords });
         if (tls_slots.len != 0) try client.session.mssql.offerEncryption();
@@ -3727,15 +4297,26 @@ fn configureClient(socket: tcp.Socket, protocol: Protocol, slot: usize, initial:
 fn configureMysqlLogin(session: *MySQL) !void {
     if (password_source) |source| {
         var nonce: [mysql.nonce_bytes]u8 = undefined;
-        try entropy.fill(&nonce);
-        for (&nonce) |*byte| byte.* = 0x21 + byte.* % 94;
+        if (!mysqlNonce(session, &nonce)) return error.EntropyUnavailable;
         try session.configureAuthentication(.{ .source = source, .cache = &fast_auth, .bind_role = bind_catalog_role, .catalog = catalog_passwords }, &nonce);
     }
     if (tls_slots.len != 0) try session.offerTls();
 }
 
+/// The connection id (slot + 1, as a PostgreSQL backend's pid) and what
+/// KILL, COM_STATISTICS and COM_CHANGE_USER need of the server. The cancel
+/// key is KILL's: no client learns the secret.
+fn configureMysqlConnection(client: *Client, slot: usize) !void {
+    var secret: [4]u8 = undefined;
+    try entropy.fill(&secret);
+    client.cancel_secret = std.mem.readInt(u32, &secret, .little);
+    try client.session.mysql.configureConnection(@intCast(slot + 1), .{
+        .context = client, .kill = &mysqlKill, .statistics = &mysqlStatistics, .nonce = &mysqlNonce,
+    });
+}
+
 fn publishClient(client: *Client) void {
-    if (client.protocol == .postgres) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
+    if (client.protocol != .mssql) client.cancel_key.store((@as(u64, client.cancel_secret) << 1) | 1, .release);
     client.state.store(2, .release);
     monitor.count(&monitor.counters.connections_total);
     if (parallel or inline_postgres) reactors[client.reactor_owner.load(.acquire)].signal.notify();
@@ -3832,7 +4413,8 @@ fn drainReactors() void {
         const now = monotonicClock();
         _ = shuttingDown(now);
         for (clients) |*client| {
-            if (client.state.load(.acquire) != 2 or client.protocol != .postgres) continue;
+            if (client.state.load(.acquire) != 2) continue;
+            // TDS sessions have no key; their reactors close them.
             const key = client.cancel_key.load(.acquire);
             if (key == 0 or client.terminate_request.load(.acquire) == key) continue;
             client.terminate_request.store(key, .release);
@@ -3936,12 +4518,37 @@ fn notePass(now: i64, last_pass: *i64, available_since: *i64) void {
     last_pass.* = now;
 }
 
+/// Clients served by another reactor than their slot's. While there are
+/// none each reactor looks at its own slots only (every reactor_count-th).
+var lent_clients: std.atomic.Value(u32) = .init(0);
+var lend_turn: std.atomic.Value(u32) = .init(0);
+
+/// A reactor that is not held by a long statement or a long wait, an idle
+/// one if there is one.
+fn freeReactor(except: usize) ?usize {
+    const start = lend_turn.fetchAdd(1, .monotonic);
+    var running: ?usize = null;
+    for (0..reactor_count) |step| {
+        const index = (start +% step) % reactor_count;
+        if (index == except or reactors[index].held.load(.acquire)) continue;
+        if (execution_activity.slots[index].value.load(.acquire) == 0) return index;
+        if (running == null) running = index;
+    }
+    return running;
+}
+
 const Reactor = struct {
     thread: threads.Thread = .{},
     signal: threads.Signal = .{},
     reader:Reader=.{},
     index: usize = 0,
     idle_ms: u32 = 30000,
+    /// This reactor's thread is in a long statement, or waits for one to
+    /// end. Its other clients were lent and it gets none until it is back.
+    held: std.atomic.Value(bool) = .init(false),
+    /// The client whose turn it is; clients were lent during this pass.
+    serving: ?*Client = null,
+    lent_any: bool = false,
     /// Start of the previous pass, and when the reactor last resumed after
     /// being held (idleNs).
     last_pass: i64 = 0,
@@ -4087,10 +4694,13 @@ const Reactor = struct {
         defer self.reader.close();
         if (comptime locality_available) if (self.locality_enabled) try threads.affinity.pinCurrent(placement.cpus[self.index]);
         if (comptime locality_available) if (self.idle_priority) try threads.affinity.idlePriorityCurrent();
-        const first_slot = if (self.locality_enabled) 0 else self.index;
-        const stride = if (self.locality_enabled) 1 else reactor_count;
         while (!reactor_stop.load(.acquire)) {
             const epoch = self.signal.epoch.load(.acquire);
+            if (self.held.load(.monotonic)) self.held.store(false, .release);
+            self.lent_any = false;
+            const every_slot = self.locality_enabled or lent_clients.load(.acquire) != 0;
+            const first_slot = if (every_slot) 0 else self.index;
+            const stride = if (every_slot) 1 else reactor_count;
             var sockets: [capacity]tcp.Socket = undefined;
             var readable: [capacity]bool = undefined;
             var writable: [capacity]bool = undefined;
@@ -4130,7 +4740,7 @@ const Reactor = struct {
                 var slot = first_slot;
                 while (slot < clients.len) : (slot += stride) {
                     const client = &clients[slot];
-                    if (!self.owns(client)) continue;
+                    if (!self.owns(client, every_slot)) continue;
                     if (!client.activeAfterService()) continue;
                     check_waiters = check_waiters or client.blocked or client.cancel_request.load(.acquire) != 0;
                 }
@@ -4148,12 +4758,16 @@ const Reactor = struct {
                     slot = first_slot;
                     while (slot < clients.len) : (slot += stride) {
                         const client = &clients[slot];
-                        if (!self.owns(client)) continue;
+                        if (!self.owns(client, every_slot)) continue;
                         if (client.state.load(.acquire) != 2) continue;
-                        if (client.cancel_request.load(.acquire) != 0)
+                        // A deferred statement still waits for its turn: the
+                        // cancel stays for its first execution poll.
+                        if (!client.deferred and client.cancel_request.load(.acquire) != 0)
                             pollWorkerInterrupts(client, client.connection.id);
                         if (!client.blocked) continue;
                         if (cluster_options.database_cluster) client.connection.store.now_ns = now;
+                        // A TDS client cancels on its own connection.
+                        if (client.protocol == .mssql and client.noteAttention()) client.connection.requestCancel();
                         if (!client.connection.wakeReady()) continue;
                         var position = woken_count;
                         while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1)
@@ -4166,6 +4780,8 @@ const Reactor = struct {
                 }
                 for (woken[0..woken_count]) |index| {
                     const client = &clients[index];
+                    if (!self.owns(client, every_slot)) continue;
+                    self.serving = client;
                     client.setBlocked(false);
                     if (client.serve()) buffered = true;
                 }
@@ -4174,7 +4790,8 @@ const Reactor = struct {
                 slot = first_slot;
                 while (slot < clients.len) : (slot += stride) {
                     const client = &clients[slot];
-                    if (!self.owns(client)) continue;
+                    if (!self.owns(client, every_slot)) continue;
+                    self.serving = client;
                     if (!client.activeAfterService()) continue;
                     if (stopping) {
                         shutdownClient(client, now);
@@ -4185,20 +4802,26 @@ const Reactor = struct {
                     if (!client.activeAfterService()) continue;
                     client.noteLocalActivity(now);
                     if (client.blocked) client.touched = now;
-                    if (idleNs(now, client.touched, self.available_since) >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now)) {
-                        client.close();
+                    if (!client.deferred and (idleNs(now, client.touched, self.available_since) >= @as(i64,self.idle_ms)*1000000 or client.loginExpired(now, self.available_since))) {
+                        client.expireConnection();
                         _ = client.activeAfterService();
                         continue;
                     }
                     if (client.serve()) buffered = true;
                     if (!client.activeAfterService()) continue;
                     if (comptime locality_available) if (observe_locality and client.commit_wait == 0 and !client.blocked and placement.migrate(self, client, now)) continue;
+                    if (client.lent and client.settled() and self.returnClient(client, slot % reactor_count)) continue;
                     if (client.sessionDeadline()) |due| poll_timeout_ms = deadlinePollMs(monotonicClock(), due, poll_timeout_ms);
                     sockets[active] = client.socket;
                     readable[active] = client.wantsRead();
                     writable[active] = client.wantsWrite();
                     owners[active] = slot;
                     active += 1;
+                }
+                // Clients gathered above may be another reactor's by now.
+                if (self.lent_any) {
+                    self.settled = false;
+                    continue;
                 }
                 // Inline admission owns the listener: done once every
                 // connection has ended (parallel: the acceptor decides).
@@ -4233,6 +4856,8 @@ const Reactor = struct {
             var settled = !buffered;
             for (owners[0..active], readable[0..active], writable[0..active]) |owner, can_read, can_write| {
                 const client = &clients[owner];
+                if (self.lent_any and !self.owns(client, true)) { settled = false; continue; }
+                self.serving = client;
                 const touched = client.touched;
                 if (can_write) {
                     settled = false;
@@ -4246,12 +4871,59 @@ const Reactor = struct {
                 if (self.received or client.socket == tcp.invalid_socket or client.touched != touched) progress = true;
                 if (!client.settled()) settled = false;
             }
-            self.settled = settled;
+            // The wait set still lists clients lent during this loop.
+            self.settled = settled and !self.lent_any;
             if (progress) self.last_io = pass_clock;
         }
     }
-    fn owns(self: *const Reactor, client: *const Client) bool {
-        if (!self.locality_enabled) return true;
+    /// Give this reactor's clients, but the one being served, to reactors
+    /// that are free: its thread is about to be busy or asleep for long.
+    /// Called by that thread only, between any two steps of a statement.
+    fn lendClients(self: *Reactor) void {
+        if (!parallel) return;
+        self.held.store(true, .release);
+        for (clients, 0..) |*client, slot| {
+            if (client == self.serving or !self.owns(client, true) or client.state.load(.acquire) != 2 or !client.movable()) continue;
+            const target = freeReactor(self.index) orelse return;
+            self.handOver(client, slot, target);
+            self.lent_any = true;
+        }
+    }
+
+    /// A lent client goes back once its slot's reactor is free again.
+    fn returnClient(self: *Reactor, client: *Client, home: usize) bool {
+        if (reactors[home].held.load(.acquire)) return false;
+        self.handOver(client, home, home);
+        return true;
+    }
+
+    /// The new reactor owns every access to the client once it is published.
+    fn handOver(self: *Reactor, client: *Client, slot: usize, target: usize) void {
+        const other = &reactors[target];
+        if (client.waiter_reactor != null) {
+            _ = other.waiting.fetchAdd(1, .seq_cst);
+            client.waiter_reactor = other;
+            _ = self.waiting.fetchSub(1, .seq_cst);
+        }
+        if (client.commit_reactor != null) {
+            _ = other.parked.fetchAdd(1, .seq_cst);
+            client.commit_reactor = other;
+            _ = self.parked.fetchSub(1, .seq_cst);
+        }
+        client.reader = &other.reader;
+        const was = client.lent;
+        const lent = !self.locality_enabled and target != slot % reactor_count;
+        client.lent = lent;
+        if (lent and !was) _ = lent_clients.fetchAdd(1, .acq_rel);
+        client.reactor_owner.store(@intCast(target), .release);
+        if (was and !lent) _ = lent_clients.fetchSub(1, .acq_rel);
+        reactor_stats.lent += 1;
+        other.signal.notify();
+    }
+
+    /// `every_slot`: clients of other reactors are among those looked at.
+    fn owns(self: *const Reactor, client: *const Client, every_slot: bool) bool {
+        if (!every_slot and !self.lent_any) return true;
         // Acquire the state publication before reading this generation's
         // owner. Only that reactor can close or move an active slot.
         const state = client.state.load(.acquire);
@@ -4274,7 +4946,7 @@ fn runInline(options: Options, listener: tcp.Socket) !void {
 fn runParallel(options: Options, listeners: []const tcp.Socket, protocols: []const Protocol) !void {
     // Statement writers run beside detached readers (lockWriter); the
     // engine drains them before anything they could observe half done.
-    sql.reader_exclusion.hook = &drainReaders;
+    sql.reader_exclusion.hooks = &reader_exclusion_hooks;
     reactor_count = options.workers;
     reactor_stats_enabled = options.reactor_stats;
     storage_stats_enabled = options.storage_stats;
@@ -4387,7 +5059,7 @@ fn runTlsAcceptor(listeners: []const tcp.Socket, protocols: []const Protocol, ma
             const due = deadline.* orelse continue;
             const client = &clients[slot];
             if (now >= due) {
-                client.close();
+                client.expireConnection();
                 deadline.* = null;
                 continue;
             }
@@ -4593,7 +5265,7 @@ fn valuePlan(options: Options) !ValuePlan {
     };
     if (max_value <= config.text_bytes or max_value > heap or max_value > config.max_value_bytes) return error.InvalidServerOptions;
     if (options.transaction_bytes) |bytes| if (max_value > bytes -| value_record_slack) return error.InvalidServerOptions;
-    const scratch = options.value_scratch_bytes orelse max_value * default_scratch_values;
+    const scratch = options.value_scratch_bytes orelse (max_value * default_scratch_values);
     if (scratch < max_value or scratch > 1 << 40) return error.InvalidServerOptions;
     return .{ .heap = heap, .scratch = scratch, .max_value = max_value, .result = max_value };
 }
@@ -4631,7 +5303,11 @@ fn bankPlan(options: Options) !BankSizing {
     const initial = options.initial_rows orelse @min(default_initial_rows, max_rows);
     if (initial == 0 or initial > max_rows) return error.InvalidServerOptions;
     const proportional: u128 = (@as(u128, initial) * max_versions + max_rows - 1) / max_rows;
-    const policy: Raw.BankPolicy = .{ .rows = initial, .versions = @intCast(@max(@as(u128, initial) + 1, proportional)), .max_rows = max_rows, .typed_rows = true };
+    var policy: Raw.BankPolicy = .{ .rows = initial, .versions = @intCast(@max(@as(u128, initial) + 1, proportional)), .max_rows = max_rows, .typed_rows = true };
+    // A planned arena holds no room for the large index runs tables might
+    // get: those take pages of their own as the indexes are created. An
+    // explicit --table-memory stays one arena for everything.
+    if (options.table_memory == null) policy.page_words = bank_page_words;
     if (!policy.valid()) return error.InvalidServerOptions;
     const indexes = config.external_indexes;
     const smallest = Raw.tableBankWords(policy, initial, 0, 0) catch return error.InvalidServerOptions;
@@ -4672,6 +5348,30 @@ fn bankPlan(options: Options) !BankSizing {
         schema_bytes = bytes;
     }
     return .{ .policy = policy, .max_versions = max_versions, .arena_words = arena_words, .schema = schema, .schema_bytes = schema_bytes };
+}
+
+/// Bytes of index runs the planned tables could take beyond the table
+/// arena: every table with every index, in pages of their own
+/// (BankPolicy.page_words). 0 with an explicit --table-memory.
+fn pagedRunBytes(options: Options, plan: *const StoragePlan) usize {
+    if (comptime !table_banks) return 0;
+    if (plan.bank_policy.page_words == 0) return 0;
+    var whole = plan.bank_policy;
+    whole.page_words = 0;
+    var words: usize = 0;
+    if (options.table_rows) |list| {
+        for (list, 0..) |rows, index| {
+            const versions = if (options.table_versions) |values| values[index] else rows * 2;
+            words +|= pagedRunWords(plan.bank_policy, whole, rows, versions);
+        }
+    } else words = default_bank_tables *| pagedRunWords(plan.bank_policy, whole, plan.max_rows, plan.versions);
+    return words *| 8;
+}
+
+fn pagedRunWords(policy: BankPolicy, whole: BankPolicy, rows: usize, versions: usize) usize {
+    const all = Raw.tableBankWords(whole, rows, versions, config.external_indexes) catch return 0;
+    const planned = Raw.tableBankWords(policy, rows, versions, config.external_indexes) catch return 0;
+    return all - planned;
 }
 
 fn storagePlan(options: Options) !StoragePlan {
@@ -4780,14 +5480,16 @@ fn storagePlan(options: Options) !StoragePlan {
     // Replay validates the largest record: a transaction's write set, or a
     // table rewrite (ALTER) listing every row. A record fits the change
     // buffer and spends at least 8 bytes (its rowid) per row.
-    const replay_entries = @max(write_entries, @min(max_rows, transaction_bytes / 8));
+    // --memory replays nothing, so its overlay is the smallest one.
+    const replay_entries = if (options.memory) 1 else @max(write_entries, @min(max_rows, transaction_bytes / 8));
     // Both bindings align inside their own slack: no padding that would
     // depend on the table layout.
     const replay_start = write_set_end;
     const replay_scratch_end = try std.math.add(usize, replay_start, Raw.replayScratchBytes(replay_entries) catch return error.InvalidServerOptions);
     // Table banks: the replay overlay's column pool holds the definitions a
-    // record (or a base image, the whole schema) creates or alters.
-    const replay_columns: usize = if (comptime table_banks) schema_budget.columns else 0;
+    // record (or a base image, the whole schema) creates or alters: nothing
+    // with --memory, which reads neither.
+    const replay_columns: usize = if (comptime table_banks) (if (options.memory) 0 else schema_budget.columns) else 0;
     const replay_columns_start = if (comptime table_banks) std.mem.alignForward(usize, replay_scratch_end, @alignOf(Raw.Column)) else replay_scratch_end;
     const replay_end = try std.math.add(usize, replay_columns_start, try std.math.mul(usize, replay_columns, if (comptime table_banks) @sizeOf(Raw.Column) else 0));
     // One cursor or loop query holds at most --result-rows rows; twice that
@@ -5405,6 +6107,7 @@ fn autoPeak(options: Options, plan: *const StoragePlan, startup: machine_capacit
     var rows_bytes: u64 = 0;
     if (comptime table_banks) {
         rows_bytes = try std.math.mul(u64, try std.math.mul(u64, default_bank_tables, plan.versions), auto_typed_row_bytes);
+        rows_bytes = try std.math.add(u64, rows_bytes, pagedRunBytes(options, plan));
     } else for (plan.budgets) |budget| rows_bytes = try std.math.add(u64, rows_bytes, try std.math.mul(u64, budget.versions, auto_typed_row_bytes));
     return std.math.add(u64, peak, try std.math.mul(u64, databases, rows_bytes));
 }
@@ -5538,7 +6241,7 @@ fn openStorage(options: Options,backing:*owned_pages.Region) !void {
 fn mappedRowBytes(options: Options, plan: *const StoragePlan) usize {
     if (comptime !table_banks) return 0;
     const page = owned_pages.bpf_page_bytes;
-    const default = std.math.mul(usize, plan.table_bytes, 3) catch std.math.maxInt(usize) - page;
+    const default = std.math.mul(usize, plan.table_bytes +| pagedRunBytes(options, plan), 3) catch (std.math.maxInt(usize) - page);
     return std.mem.alignForward(usize, options.table_map_row_bytes orelse default, page);
 }
 
@@ -6046,7 +6749,22 @@ fn clusterCommand(context: *anyopaque, connection: *DB, source: []const u8) anye
     }
 }
 
+/// The MySQL layer's memory: one statement at a time under lockStore,
+/// whichever database it is for, and a session per MySQL connection (a
+/// server with a MySQL listener has at most standard_capacity clients).
+/// All-zero .bss like the store's: a server without the listener never
+/// touches it.
+var mysql_workspace_memory: [@sizeOf(Store.MysqlWorkspace)]u8 align(@alignOf(Store.MysqlWorkspace)) = @splat(0);
+var mysql_session_memory: [@sizeOf([standard_capacity]Store.MysqlSessionSlot)]u8 align(@alignOf(Store.MysqlSessionSlot)) = @splat(0);
+const mysql_workspace: *Store.MysqlWorkspace = @ptrCast(&mysql_workspace_memory);
+const mysql_sessions: *[standard_capacity]Store.MysqlSessionSlot = @ptrCast(&mysql_session_memory);
+
 fn configureStore(target: *Store, options: Options) void {
+    if (options.protocol == .mysql or options.mysql_port != null) {
+        // (a cluster's later databases join the first one's)
+        if (target == store) mysql_workspace.init(mysql_sessions);
+        target.bindMysqlWorkspace(mysql_workspace);
+    }
     if (wall_clock.available) target.wall_clock = &wallClock;
     target.monotonic_clock = &monotonicClock;
     target.max_query_work = options.max_query_work;
@@ -6441,6 +7159,7 @@ fn runServer(requested: Options) !void {
         for (clients[0..options.max_clients], 0..) |*client, index| {
             if (client.socket == tcp.invalid_socket or !client.blocked) continue;
             if (options.database_cluster) client.connection.store.now_ns = now;
+            if (client.protocol == .mssql and client.noteAttention()) client.connection.requestCancel();
             if (!client.connection.wakeReady()) continue;
             var position = woken_count;
             while (position != 0 and clients[woken[position - 1]].connection.waitStart() > client.connection.waitStart()) : (position -= 1) woken[position] = woken[position - 1];
@@ -6465,8 +7184,8 @@ fn runServer(requested: Options) !void {
             client.noteLocalActivity(now);
             // The idle timeout does not apply while a statement waits.
             if (client.blocked) client.touched = now;
-            if (idleNs(now, client.touched, available_since) >= @as(i64, options.idle_ms) * 1000000 or client.loginExpired(now)) {
-                client.close();
+            if (idleNs(now, client.touched, available_since) >= @as(i64, options.idle_ms) * 1000000 or client.loginExpired(now, available_since)) {
+                client.expireConnection();
                 continue;
             }
             if (client.serve()) buffered = true;

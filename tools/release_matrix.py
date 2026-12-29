@@ -12,18 +12,18 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-SIG_TAG = "sig-0.6.15-zig0.18.0.31a9c70"
+SIG_TAG = "sig-0.7.1-zig0.18.0.496e03f"
 SIG_ASSET = SIG_TAG + "-x86_64-linux.tar.xz"
-SIG_SHA256 = "2e1126c941a043592657d15e62887ceb29ebb646ae3cd899e309732a6d5f8f01"
+SIG_SHA256 = "426767d21a73549db4f64fa49720ed26633e0b9af01f445397f2ed032bea0ddf"
 COMPILER_HOSTS = {
     "Linux/X64": ("x86_64-linux.tar.xz", SIG_SHA256),
-    "Linux/ARM64": ("aarch64-linux.tar.xz", "473737742afcd5fb8a53cee7f76a78fcf2caa4a5cd545b04f0af4af6496d2867"),
-    "macOS/ARM64": ("aarch64-macos.tar.xz", "31313cd24e3d5965e2c727d51be01cdfa42b06b71b769a8c73d6d3acba94a53c"),
-    "Windows/X64": ("x86_64-windows.zip", "fb662b2869d374f1a89aceddda14a678d80220ced0c3cd5917c5a044e60b87b1"),
+    "Linux/ARM64": ("aarch64-linux.tar.xz", "1740c4fe3f17cc7ae8ef28e26c2938e43b27f2c97a1396759faf2f1ab8f2ac16"),
+    "macOS/ARM64": ("aarch64-macos.tar.xz", "959403ec96d62d26874876a2bb875eda5e35c85d8b9d39e078212199a1cfa927"),
+    "Windows/X64": ("x86_64-windows.zip", "3af2bc4a17795368e249d7aad9654441934d51bb46e88b5926f022d44a4a4ceb"),
 }
 # Full source pin for the native compiler candidate. Database and loader QEMU
 # probes must pass before it can produce a release bundle; never use a branch.
-NATIVE_SIG_REVISION = "31a9c70a16026ec033bcc1b9ba90fce9c73d997e"
+NATIVE_SIG_REVISION = "a3fb6a1e1a0d477be5086a6bc0644555be4d6281"
 NATIVE_SIG_BOOTSTRAP = {
     "tag": SIG_TAG,
     "asset": SIG_ASSET,
@@ -49,6 +49,16 @@ HOSTED_RUNNERS = {
     "x86_64-windows": "windows-latest", "aarch64-windows": "windows-11-arm",
 }
 
+# One build job per family (.github/workflows/packages.yml), used unchanged by
+# pull requests and by the release. Linux builds natively and also installs
+# its package there; macOS and Windows are cross-compiled on Linux.
+PACKAGE_FAMILIES = [
+    {"family": "linux-x64", "build_runner": "ubuntu-latest", "targets": ["x86_64-linux"], "install_here": True},
+    {"family": "linux-arm64", "build_runner": "ubuntu-24.04-arm", "targets": ["aarch64-linux"], "install_here": True},
+    {"family": "macos", "build_runner": "ubuntu-latest", "targets": ["aarch64-macos", "x86_64-macos"], "install_here": False},
+    {"family": "windows", "build_runner": "ubuntu-latest", "targets": ["x86_64-windows", "aarch64-windows"], "install_here": False},
+]
+
 
 def target(slug: str) -> dict:
     for entry in TARGETS:
@@ -60,6 +70,25 @@ def target(slug: str) -> dict:
 def compiler_host(host: str) -> dict:
     suffix, digest = COMPILER_HOSTS[host]
     return {"tag": SIG_TAG, "asset": SIG_TAG + "-" + suffix, "sha256": digest}
+
+
+def package_artifact(slug: str) -> str:
+    """The workflow artifact that carries this hosted target's package."""
+    for family in PACKAGE_FAMILIES:
+        if slug in family["targets"]:
+            return "release-" + family["family"]
+    raise ValueError(f"no package family builds {slug}")
+
+
+def python_arch(entry: dict) -> str:
+    # Windows ARM runs the native server with x64 Python clients under emulation.
+    return "x64" if entry["runtime"] == "windows" or entry["arch"] == "x86_64" else "arm64"
+
+
+def install_matrix(slugs: list[str]) -> dict:
+    """Machines that install a package and log in for the first time."""
+    return {"include": [{"slug": slug, "runner": HOSTED_RUNNERS[slug], "python_arch": python_arch(target(slug)),
+                         "artifact": package_artifact(slug)} for slug in slugs]}
 
 
 def source_version(root: Path = ROOT) -> str:
@@ -84,8 +113,9 @@ def metadata(tag: str | None = None) -> dict:
             "hosted_matrix": {"include": [dict(entry, runner=HOSTED_RUNNERS[entry["slug"]],
                                           build_runner=HOSTED_RUNNERS[entry["slug"]] if entry["runtime"] == "linux" else "ubuntu-latest",
                                           build_compiler=compiler_host("Linux/ARM64" if entry["slug"] == "aarch64-linux" else "Linux/X64"),
-                                          python_arch="x64" if entry["runtime"] == "windows" or entry["arch"] == "x86_64" else "arm64")
+                                          python_arch=python_arch(entry), artifact=package_artifact(entry["slug"]))
                                           for entry in TARGETS if entry["kind"] == "hosted"]},
+            "package_matrix": {"include": [dict(family, targets=" ".join(family["targets"])) for family in PACKAGE_FAMILIES]},
             "native_matrix": {"include": [entry for entry in TARGETS if entry["kind"] == "native-sb0"]},
             "native_sig_revision": NATIVE_SIG_REVISION,
             "native_sig_bootstrap": NATIVE_SIG_BOOTSTRAP,

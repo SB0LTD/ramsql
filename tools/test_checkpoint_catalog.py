@@ -30,7 +30,7 @@ PROBES = (
     "SELECT c.oid::text, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
     "WHERE n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') ORDER BY 1",
     "SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes "
-    "WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 3",
+    "WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 3, 1",
     "SELECT conname, contype::text, conrelid::regclass::text, pg_get_constraintdef(oid) FROM pg_constraint "
     "WHERE connamespace IN (SELECT oid FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema')) ORDER BY 1,3",
     "SELECT table_schema, table_name, column_name, data_type, column_default, is_nullable, is_generated "
@@ -75,6 +75,12 @@ CLASSES = {
         "INSERT INTO t VALUES (1,10,'a'),(2,20,'b'),(3,NULL,'c')",
     ), data=("SELECT id, v, s FROM t ORDER BY id", "SELECT id FROM t WHERE v = 20"),
         reject=("INSERT INTO t VALUES (1,0,'dup')",)),
+    # Alone in its database: up to 0.5.1 such an image did not open again.
+    "table_settings": dict(setup=(
+        "CREATE TABLE settings_only (id INT PRIMARY KEY, body TEXT) WITH (fillfactor = 70)",
+        "INSERT INTO settings_only VALUES (1,'a'),(2,'b')",
+    ), data=("SELECT * FROM settings_only ORDER BY id",
+             "SELECT reloptions::text FROM pg_class WHERE relname = 'settings_only'")),
     "unique_constraint": dict(setup=(
         "CREATE TABLE u (id INT PRIMARY KEY, code TEXT UNIQUE, a INT, b INT, UNIQUE (a, b))",
         "CREATE UNIQUE INDEX u_lower ON u (lower(code))",

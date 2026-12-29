@@ -44,9 +44,15 @@ def cancel_during_work(binary):
             pg.close()
 
 
-def lock_release_wakes_other_reactor(binary,rounds=80,extra=()):
+def lock_release_wakes_other_reactor(binary,rounds=80,extra=(),attempts=4):
     """A statement parked on a row lock resumes when another reactor's COMMIT releases it, not at its reactor's next
-    timed pass (that wait used to be up to 10 ms: dbMeter transactions p99 21 ms at 8 clients)."""
+    timed pass (that wait used to be up to 10 ms: dbMeter transactions p99 21 ms at 8 clients).
+
+    What is measured includes how soon the machine runs the threads it wakes, and a shared runner can be late by itself.
+    So every round is followed by a control round: the same two reactors, the same idle time before it and the same
+    statements, but nobody waits for a lock. Late control rounds show a machine that wakes threads late whatever the
+    server does; only then is the measurement repeated. The limit itself is the same on every machine, and the test
+    passes only with a measurement that keeps to it."""
     with Server(binary,max_clients=16,extra_arguments=('--workers','4',*extra)) as server:
         # Slots 0 and 1 belong to different reactors (slot % reactors) and nothing migrates them without locality.
         holder,waiter=PG(server.raw()),PG(server.raw())
@@ -54,8 +60,10 @@ def lock_release_wakes_other_reactor(binary,rounds=80,extra=()):
             holder.startup();waiter.startup()
             holder.ok('CREATE TABLE hot(id INT PRIMARY KEY,v INT)')
             holder.ok('INSERT INTO hot VALUES(1,0)')
-            resumes=[]
-            for _ in range(rounds):
+            noisy=[]
+            for attempt in range(attempts):
+              resumes,controls=[],[]
+              for _ in range(rounds):
                 holder.ok('BEGIN',status=b'T')
                 holder.ok('UPDATE hot SET v=v+1 WHERE id=1',status=b'T')
                 waiter.sock.sendall(query_packet('UPDATE hot SET v=v+1 WHERE id=1'))
@@ -68,15 +76,26 @@ def lock_release_wakes_other_reactor(binary,rounds=80,extra=()):
                 resumes.append(time.perf_counter()-started)
                 assert not errors(messages) and messages[-1]==(b'Z',b'I'),messages
                 assert not errors(holder.ready())
-            holder.ok('SELECT v FROM hot WHERE id=1',[[str(2*rounds)]])
+                # The control round: COMMIT wakes one reactor, the UPDATE after it the other.
+                holder.ok('BEGIN',status=b'T')
+                holder.ok('UPDATE hot SET v=v+1 WHERE id=1',status=b'T')
+                time.sleep(0.03)
+                started=time.perf_counter()
+                holder.ok('COMMIT')
+                waiter.ok('UPDATE hot SET v=v+1 WHERE id=1')
+                controls.append(time.perf_counter()-started)
+              late,late_controls=(sum(r>0.005 for r in times) for times in (resumes,controls))
+              if late<=1 or late_controls==0: break
+              noisy.append((late,late_controls))
+            holder.ok('SELECT v FROM hot WHERE id=1',[[str(4*rounds*(attempt+1))]])
         finally:
             holder.close();waiter.close()
     resumes.sort()
-    late=sum(r>0.005 for r in resumes)
     # Released locks wake the waiting reactor at once (well under 1 ms here). A waiter left to its reactor's timed
     # recheck resumed after ~10 ms in several rounds of every run; one late round is allowed for scheduler noise.
-    assert late<=1,f'{late} of {rounds} lock waiters resumed after more than 5 ms: {[round(r*1000,2) for r in resumes[-late:]]}'
-    return dict(rounds=rounds,median_ms=round(resumes[len(resumes)//2]*1000,3),max_ms=round(resumes[-1]*1000,3),late=late)
+    assert late<=1,f'{late} of {rounds} lock waiters resumed after more than 5 ms: {[round(r*1000,2) for r in resumes[-late:]]}; ' \
+                   f'late control rounds: {late_controls}; earlier (late, late controls): {noisy}'
+    return dict(rounds=rounds,median_ms=round(resumes[len(resumes)//2]*1000,3),max_ms=round(resumes[-1]*1000,3),late=late,late_controls=late_controls,repeated=len(noisy))
 
 
 def extended_packets(source,values=()):
@@ -314,6 +333,20 @@ def prepared_statements(binary):
     return 13
 
 
+def counter_readings(conn):
+    """The shared counter as a new connection reads it: one reading when it is
+    right, else what later readings (by key and by scan) say too."""
+    import psycopg
+    def read(sql):
+        with psycopg.connect(**conn) as db:return db.execute(sql).fetchone()
+    readings=[read('SELECT value FROM counter WHERE id=1')]
+    if readings[0]!=(800,):
+        for pause in (0,.05,.5,2):
+            time.sleep(pause)
+            readings+=[read('SELECT value FROM counter WHERE id=1'),read('SELECT value,xmin::text,ctid::text FROM counter')]
+    return readings
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=ROOT/'sig-out/bin'/('ramsql.exe' if os.name=='nt' else 'ramsql'))
@@ -343,15 +376,16 @@ def main():
             def increments(identity):
                 with psycopg.connect(**conn,prepare_threshold=None) as db:
                     for _ in range(100):
-                        db.execute('UPDATE counter SET value=value+1 WHERE id=1',prepare=False)
+                        updated=db.execute('UPDATE counter SET value=value+1 WHERE id=1',prepare=False).rowcount
+                        assert updated==1,updated
                     return identity
             with ThreadPoolExecutor(max_workers=8) as pool:
                 assert sorted(pool.map(increments,range(8)))==list(range(8))
-            with psycopg.connect(**conn) as db:
-                assert db.execute('SELECT value FROM counter WHERE id=1').fetchone()==(800,)
+            counted=counter_readings(conn)
         with running_ramsql(binary,extra_arguments=options,data_path=wal) as conn:
-            with psycopg.connect(**conn) as db:
-                assert db.execute('SELECT value FROM counter WHERE id=1').fetchone()==(800,)
+            restarted=counter_readings(conn)
+        # Both together: whether an update was lost, shown late or not logged.
+        assert counted==[(800,)] and restarted==[(800,)],dict(counted=counted,after_restart=restarted)
     prepared=prepared_statements(binary)
     if args.smoke:
         # Debug reactor frames are far larger than optimized ones; this is the

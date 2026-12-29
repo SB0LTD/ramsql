@@ -7,7 +7,95 @@ later binary.
 Latest measured results: [ramsql.com/benchmarks](https://ramsql.com/benchmarks).
 Downloads and checksums: [Releases](https://github.com/SB0LTD/ramsql/releases).
 
-## Unreleased
+## 0.5.2 (2026-12-29)
+
+Built with Sig 0.7.1.
+
+**Fixed from 0.5.1**
+
+- `RETURNING` of an `UPDATE ... FROM` or `DELETE ... USING` inside `WITH` gave
+  NULL for the columns of the joined tables. The rows themselves were changed
+  correctly, and the same statement outside `WITH` answered correctly.
+- A database that held only plain tables, one of them with a storage setting
+  such as `fillfactor`, did not open again after `CHECKPOINT`. Its data is
+  intact: this version opens it.
+- One element or a slice of an aggregate's array, such as
+  `(array_agg(x ORDER BY y))[1]`, was refused as a nested aggregate call. An
+  element of an array column named like an aggregate or window function, such as
+  `rank[1]`, was refused too.
+- SQL Server clients that use FreeTDS (pymssql, PHP, Ruby) were disconnected when
+  a statement did not fit in one packet, about 2,000 characters.
+
+**Reads and writes together**
+
+- A write that has to wait for a long read no longer holds back other reads.
+  Publishing a commit and changing the schema need every running read to end
+  first. New reads used to queue behind such a write for as long as the longest
+  read lasted; now they wait about 100 ms at most beside one long read. Where
+  long reads always overlap, a write still gets its turn after two such waits.
+- A write no longer waits for a long read of other tables. It still waits for
+  one that reads the table it writes. A commit that can be published passes one
+  that has to wait.
+- A statement that runs for more than 60 ms no longer delays the other
+  connections of its reactor: they move to a free reactor. This needs
+  `--workers 2` or more.
+- `UPDATE ... FROM`, `DELETE ... USING` and correlated subqueries in `UPDATE`
+  and `DELETE` look matching rows up by hash instead of comparing every pair.
+  `UPDATE ... FROM` and `DELETE ... USING` joined by the target's `ctid` or
+  `xmin` may have `RETURNING`.
+
+**MySQL (experimental)**
+
+- MySQL's own SQL: its DDL, `ON DUPLICATE KEY UPDATE`, multi-table `UPDATE` and
+  `DELETE`, `SHOW`, functions, variables, warnings and error numbers.
+- Binary prepared statements, long data, cursors and the remaining connection
+  commands. Results describe `TINYINT(1)`, unsigned types, `ENUM`, `SET` and
+  `YEAR` as MySQL does.
+- Tested with unmodified drivers: PyMySQL, mysqlclient, MySQL Connector/Python and
+  Connector/J, mysql2, go-sql-driver, MySqlConnector, SQLAlchemy and Django.
+- A foreign key to a table that does not exist yet is stored with its table and
+  becomes real when a MySQL connection creates the other one. Until then its
+  rows are not checked.
+- Limits: [docs/MYSQL_DIALECT.md](docs/MYSQL_DIALECT.md).
+
+**SQL Server (experimental)**
+
+- T-SQL: batches, variables, `TRY ... CATCH`, stored procedures, `MERGE`,
+  `OUTPUT` and temporary tables. A TDS connection now reads T-SQL only;
+  PostgreSQL's own syntax is refused there.
+- Parameterised and prepared calls, server cursors, transactions, savepoints,
+  cancellation and bulk inserts over TDS.
+- Tested with unmodified drivers: pymssql (FreeTDS), python-tds, Microsoft's ODBC,
+  JDBC and .NET drivers, `tedious` and go-mssqldb.
+- What differs and what is refused, T-SQL cursors and triggers among it:
+  [the dialect document](https://github.com/SB0LTD/zpm/blob/main/docs/tsql.md).
+
+**Storage and memory**
+
+- `COMPRESSION lz4` or `pglz` on a column stores its large values compressed.
+  Columns that do not ask for it are never compressed. **Earlier versions
+  cannot open a log that holds compressed values.**
+- Large tables need less memory, and `--memory` no longer reserves a replay
+  area; [CAPACITY.md](CAPACITY.md) has the cost per row.
+
+**PostgreSQL**
+
+- `EXPLAIN (VERBOSE)` and `pg_stat_activity` give a query identifier computed
+  from the statement's structure.
+- The domains of `information_schema` are real types, and `CREATE TABLE AS` and
+  subqueries keep a column's domain.
+- `pg_sequence_last_value()`, and a function's `SUPPORT` function in `pg_depend`.
+
+**Server**
+
+- A result with more long values than the server holds at once names
+  `--max-value-bytes`, the option that raises the limit. MySQL's "out of memory"
+  errors say what was full.
+- Cancelling a long read works without `statement_timeout`, and a cancel that
+  arrives while a statement waits is kept.
+- Login and idle timeouts answer in each protocol's own form.
+- The server starts with an unlimited stack limit (`ulimit -s unlimited`).
+- Shutting down ends running MySQL and SQL Server statements too.
 
 ## 0.5.1 (2026-12-27)
 

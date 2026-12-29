@@ -10,7 +10,7 @@ multiple dialects. Its engine, shared transactions, persistence and wire codecs
 are real implementations. There is no SQLite backend, database subprocess,
 query-result mock, heap allocator or garbage collector in the runtime.
 
-**RAMSQL 0.5.1 is a full release.** All its
+**RAMSQL 0.5.2 is a full release.** All its
 [release gates](../compatibility/release-gates.json) passed. For PostgreSQL
 compatibility, all 179 in-scope files of PostgreSQL 18.7's own regression suite
 match; [regress-scope.json](../compatibility/regress-scope.json) lists what is
@@ -52,7 +52,7 @@ configuration supports the existing PostgreSQL TLS and SCRAM options.
 
 ## Quick start
 
-Download 0.5.1 from its [release page](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1).
+Download 0.5.2 from its [release page](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2).
 Verify the archive against `SHA256SUMS.txt` and review the bundled manifest and
 qualification reports. Inspect the machine budget before opening a listener.
 ```sh
@@ -82,19 +82,19 @@ gaps. The report exposes coverage instead of inventing unrestricted resources.
 SQL row and schema capacities remain explicit. On supported hosted systems,
 multiple workers can serve concurrent PostgreSQL simple and extended autocommit reads.
 
-Download your platform archive from the [0.5.1 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1),
+Download your platform archive from the [0.5.2 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2),
 check it against the release's `SHA256SUMS.txt` and extract it:
 
 | Platform | Archive |
 | --- | --- |
-| Linux x86-64 | `ramsql-0.5.1-x86_64-linux.tar.gz` |
-| Linux AArch64 | `ramsql-0.5.1-aarch64-linux.tar.gz` |
-| macOS x86-64 | `ramsql-0.5.1-x86_64-macos.tar.gz` |
-| macOS AArch64 | `ramsql-0.5.1-aarch64-macos.tar.gz` |
-| Windows x86-64 | `ramsql-0.5.1-x86_64-windows.zip` |
-| Windows AArch64 | `ramsql-0.5.1-aarch64-windows.zip` |
-| SB0 (Galaxy app) | `ramsql-0.5.1-aarch64-sb0-sb0x.tar.gz` or the bare `ramsql.sb0x` |
-| SB0 (EL1 image) | `ramsql-0.5.1-aarch64-sb0-sb0k.tar.gz` or the bare `ramsql.sb0k` |
+| Linux x86-64 | `ramsql-0.5.2-x86_64-linux.tar.gz` |
+| Linux AArch64 | `ramsql-0.5.2-aarch64-linux.tar.gz` |
+| macOS x86-64 | `ramsql-0.5.2-x86_64-macos.tar.gz` |
+| macOS AArch64 | `ramsql-0.5.2-aarch64-macos.tar.gz` |
+| Windows x86-64 | `ramsql-0.5.2-x86_64-windows.zip` |
+| Windows AArch64 | `ramsql-0.5.2-aarch64-windows.zip` |
+| SB0 (Galaxy app) | `ramsql-0.5.2-aarch64-sb0-sb0x.tar.gz` or the bare `ramsql.sb0x` |
+| SB0 (EL1 image) | `ramsql-0.5.2-aarch64-sb0-sb0k.tar.gz` or the bare `ramsql.sb0k` |
 
 Packages include
 the executable, documentation and provenance. Python is only needed for optional
@@ -165,7 +165,7 @@ For PostgreSQL transaction coordinators, start durable mode with
 is zero. Prepared changes and locks survive a restart. Keep the limit at or
 above the number of unresolved prepares when reopening or backing up the WAL.
 Prepared DDL, serializable transactions and prepared-transaction catalog
-inspection remain outside the 0.5.1 scope.
+inspection remain outside the 0.5.2 scope.
 
 Use `--database-cluster` to serve independent PostgreSQL databases. Start with
 `--create-data` and a new data path prefix, then connect to `dbname=postgres`
@@ -255,8 +255,8 @@ unmodified plain/custom dumps and restores in both directions.
 | Interface | Independently tested client | Current scope |
 | --- | --- | --- |
 | PostgreSQL v3, default | psycopg 3/libpq | SCRAM; simple/extended queries, prepared statements, portals, text/binary values, COPY subset and cancellation |
-| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust, or caching_sha2_password over TLS 1.3 against SCRAM verifiers; COM_QUERY, INIT_DB, PING; text results; no binary prepared statements |
-| TDS 7.2–7.4 | python-tds | Local trust, or encrypted SQL logins (TLS in PRELOGIN or TDS 8 strict) against SCRAM verifiers; SQL batches, typed results, transaction manager and bounded sp_executesql RPC |
+| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust, or caching_sha2_password over TLS 1.3 against SCRAM verifiers; multi-statements, binary prepared statements and cursors, column metadata, KILL, session reset ([details](MYSQL_PROTOCOL.md)) |
+| TDS 7.2–7.4 | python-tds, Microsoft ODBC Driver 18; more drivers in `tools/test_tds_clients.py` | Local trust, or encrypted SQL logins (TLS in PRELOGIN or TDS 8 strict) against SCRAM verifiers; SQL batches, typed results, prepared statements, server cursors, output parameters, bulk load, transactions, connection reset and Attention ([scope](modules/zpm-db/tds.md#what-a-session-can-do)) |
 | Embedded Sig | `Database(Config)` | Caller-owned results/storage; serialized calls and interleaved READ COMMITTED transactions |
 
 ```sh
@@ -266,7 +266,8 @@ unmodified plain/custom dumps and restores in both directions.
 This serves PostgreSQL:5432, MySQL:3306 and TDS:1433 from one store. MySQL/TDS
 use database `ramsql`; in insecure-local mode the password is empty and usernames
 do not create roles. With credentials and TLS, logins bind catalog roles.
-There is no Oracle, SQLite, DB2 or other dialect endpoint in 0.5.1.
+The MySQL port reads [MySQL 8 SQL](MYSQL_DIALECT.md).
+There is no Oracle, SQLite, DB2 or other dialect endpoint in 0.5.2.
 
 Implemented SQL includes typed CRUD/RETURNING, primary keys, defaults/generated
 columns, sequences, joins, aggregates, CTEs/set operations, savepoints and
@@ -290,7 +291,7 @@ Check a downloaded release's provenance to determine which development changes
 it contains. These finite smoke and tooling suites do not establish complete
 PostgreSQL conformance. Routine, window, extension, catalog/application and
 other-dialect gaps remain; the broader 755-record upstream inventory still
-needs applicability review and semantic closure. Some MySQL/TDS types render as text.
+needs applicability review and semantic closure. PostgreSQL types that MySQL or SQL Server does not have render as text there.
 Read the [SQL reference](../SQL_REFERENCE.md) and [usability audit](../compatibility/BETA_USABILITY.md)
 before importing a schema; wire compatibility does not establish dialect parity.
 
@@ -527,7 +528,7 @@ See [reproduction commands](../benchmarks/production-20261026/README.md) and
 
 ## Build, test and review
 
-Use the complete [Sig 0.6.12 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.12-zig0.17.0.0d06e29).
+Use the complete [Sig 0.7.1 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.7.1-zig0.18.0.496e03f).
 `sig build` resolves ZPM through its immutable archive and SHA-256 pin.
 Prepare the pinned public runtime/build support from
 [`toolchains/sig-runtime.json`](../toolchains/sig-runtime.json) first. This verifies
@@ -536,7 +537,7 @@ compiler/toolchain untouched. Only the selected library and build-support trees
 are extracted; compiler repository test fixtures are not package dependencies.
 
 ```sh
-python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.6.12/lib \
+python tools/prepare_sig_runtime.py --installed-lib /path/to/sig-0.7.1/lib \
   --output .sig-cache/prepared-sdk
 export SIG_LIB_DIR="$PWD/.sig-cache/prepared-sdk/lib"
 ```
@@ -563,8 +564,8 @@ python tools/test_workers.py
 ```
 
 Six hosted targets: x86_64/AArch64 Linux GNU, macOS and Windows, plus native
-AArch64 SB0X and SB0K (see [Native SB0](#native-sb0)). 0.5.1 is built with
-Sig 0.6.15 (`sig-0.6.15-zig0.18.0.31a9c70`) and its pinned native compiler
+AArch64 SB0X and SB0K (see [Native SB0](#native-sb0)). 0.5.2 is built with
+Sig 0.7.1 (`sig-0.7.1-zig0.18.0.496e03f`) and its pinned native compiler
 source. Benchmark results keep the provenance of the binary they measured.
 
 Publication waits for hosted tests, exact packaged binary execution on all six
@@ -587,7 +588,7 @@ listeners, SCRAM, optional TLS, a durable WAL, `CHECKPOINT` and online backup.
 Options come from the app manifest's `arg=` lines; without them the image
 starts a durable PostgreSQL server with SCRAM (`tools/build_sb0.py`,
 `SB0_DEFAULT_ARGS`). A Galaxy app gets a smaller heap than a hosted server, so
-SB0X uses a smaller memory profile. The 0.5.1 image is about 42 MB: it needs a
+SB0X uses a smaller memory profile. The 0.5.2 image is about 43 MB: it needs a
 Galaxy that loads apps of up to 64 MiB (older ones stop at 32 MiB).
 
 | Setting | SB0X | Hosted default |

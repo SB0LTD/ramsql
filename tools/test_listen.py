@@ -11,7 +11,8 @@ lists), the warning for non-loopback listeners without TLS, the reported
 listener and peer addresses, that a second server cannot bind a live
 listener's port (Windows: SO_EXCLUSIVEADDRUSE, also against a SO_REUSEADDR
 intruder), and the authentication deadline for connections that stall
-before their login completes.
+before their login completes: each protocol's own error, before and after TLS,
+and then the end of the connection.
 """
 
 import argparse
@@ -22,6 +23,7 @@ import queue
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -86,7 +88,7 @@ class Server:
     """A running RAMSQL; `listeners` maps each startup line to (protocol, host, port)."""
 
     def __init__(self, binary, arguments, expected):
-        self.process = subprocess.Popen([str(binary), "--serve", "--workers", "1", *arguments],
+        self.process = subprocess.Popen([str(binary), "--serve", *([] if "--workers" in arguments else ["--workers", "1"]), *arguments],
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.errors = []
         lines = queue.Queue()
@@ -313,19 +315,62 @@ def pg_query_trust(host, port):
         return db.execute("SELECT 1").fetchone() == (1,)
 
 
-def closed_within(sock, seconds):
-    """Whether the server closes the connection within `seconds`."""
+def last_words(sock, seconds):
+    """Everything the server sends until it closes, or None if it does not close in time."""
     sock.settimeout(seconds)
-    started = time.monotonic()
+    received = b""
     try:
-        while True:
-            data = sock.recv(4096)
-            if not data:
-                return time.monotonic() - started
+        while data := sock.recv(4096):
+            received += data
     except (ConnectionResetError, ConnectionAbortedError):
-        return time.monotonic() - started
+        pass
     except socket.timeout:
         return None
+    return received
+
+
+PG_LOGIN_TIMEOUT = b"SFATAL\0VFATAL\0C57014\0Mcanceling authentication due to timeout\0\0"
+PG_LOGIN_TIMEOUT = b"E" + (len(PG_LOGIN_TIMEOUT) + 4).to_bytes(4, "big") + PG_LOGIN_TIMEOUT
+MYSQL_LOGIN_TIMEOUT = b"\xff\x13\x04#08S01Bad handshake"
+
+
+def tls_deadline_contracts(binary, verifier, identity):
+    """The same words over TLS, and before it while the client has not finished asking for it."""
+    ca, certificate, key = identity
+    context = ssl.create_default_context(cafile=str(ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.check_hostname = False
+    ssl_request = bytes.fromhex("0000000804d2162f")
+    # --workers 2: TLS is negotiated by the acceptor, then by a reactor. 1: by the one loop.
+    for workers in ("1", "2"):
+        with Server(binary, ["--port", "0", "--authentication-timeout-ms", "1000", "--memory", "--workers", workers,
+                             "--auth-user", "app", "--auth-verifier-file", str(verifier), "--tls-cert-der", str(certificate),
+                             "--tls-key-raw", str(key)], 1) as server:
+            port = server.port()
+            for label, sent, wanted in (("nothing", b"", b""), ("half an SSLRequest", ssl_request[:5], PG_LOGIN_TIMEOUT)):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as stalled:
+                    stalled.sendall(sent)
+                    said = last_words(stalled, 8)
+                    check(said == wanted, f"--workers {workers}, {label}: {said!r}")
+            # The handshake begun and left: no keys, so no words, only the end.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as stalled:
+                stalled.sendall(ssl_request)
+                check(stalled.recv(1) == b"S", "no TLS")
+                said = last_words(stalled, 8)
+                check(said == b"", f"--workers {workers}, plaintext during a TLS handshake: {said!r}")
+            for label, sent, offered in (("half a startup packet", pg_startup("app")[:9], False), ("no SASL answer", pg_startup("app"), True)):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                    raw.sendall(ssl_request)
+                    check(raw.recv(1) == b"S", "no TLS")
+                    with context.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as stalled:
+                        stalled.sendall(sent)
+                        if offered:
+                            tag, _ = pg_receive(stalled)
+                            check(tag == b"R", "server did not offer SASL")
+                        # A clean end: close_notify, not a cut stream.
+                        said = last_words(stalled, 8)
+                        check(said == PG_LOGIN_TIMEOUT, f"--workers {workers}, {label} over TLS: {said!r}")
+    covered.add("login deadline message before and after TLS")
 
 
 def deadline_contracts(binary, verifier, password):
@@ -339,8 +384,15 @@ def deadline_contracts(binary, verifier, password):
                 stalled.sendall(pg_startup("app"))
                 tag, body = pg_receive(stalled)
                 check(tag == b"R" and body[:4] == b"\0\0\0\x0a", "server did not offer SASL")
-                waited = closed_within(stalled, 8)
-                check(waited is not None and waited < 6, f"stalled SCRAM login was not closed ({waited})")
+                started = time.monotonic()
+                said = last_words(stalled, 8)
+                waited = time.monotonic() - started
+                check(said == PG_LOGIN_TIMEOUT and waited < 6, f"stalled SCRAM login: {said!r} after {waited}")
+            # Half a startup packet waits in the pre-startup queue, with its own deadline.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as stalled:
+                stalled.sendall(pg_startup("app")[:9])
+                said = last_words(stalled, 8)
+                check(said == PG_LOGIN_TIMEOUT, f"half a startup packet: {said!r}")
             # A logged-in session outlives the deadline.
             time.sleep(1.5)
             check(db.execute("SELECT 5").fetchone() == (5,), "authenticated session closed by the login deadline")
@@ -349,14 +401,17 @@ def deadline_contracts(binary, verifier, password):
                          "--insecure-local"], 1) as server:
         with socket.create_connection(("127.0.0.1", server.port("mysql")), timeout=5) as stalled:
             check(len(stalled.recv(4096)) > 4, "no MySQL greeting")
-            waited = closed_within(stalled, 8)
-            check(waited is not None and waited < 6, f"stalled MySQL handshake was not closed ({waited})")
+            said = last_words(stalled, 8)
+            wanted = len(MYSQL_LOGIN_TIMEOUT).to_bytes(3, "little") + b"\1" + MYSQL_LOGIN_TIMEOUT
+            check(said == wanted, f"stalled MySQL handshake: {said!r}")
     # TDS: a client that connects and never sends PRELOGIN.
     with Server(binary, ["--protocol", "mssql", "--port", "0", "--authentication-timeout-ms", "1000", "--memory",
                          "--insecure-local"], 1) as server:
         with socket.create_connection(("127.0.0.1", server.port("mssql")), timeout=5) as stalled:
-            waited = closed_within(stalled, 8)
-            check(waited is not None and waited < 6, f"stalled TDS login was not closed ({waited})")
+            said = last_words(stalled, 8)
+            check(said is not None and len(said) > 28 and said[:2] == b"\4\1" and int.from_bytes(said[2:4], "big") == len(said),
+                  f"stalled TDS login: {said!r}")
+            check(said[8] == 0xAA and int.from_bytes(said[11:15], "little") == 17830, f"stalled TDS login: {said!r}")
     covered.add("authentication deadline (PostgreSQL SCRAM, MySQL, TDS)")
 
 
@@ -378,9 +433,11 @@ def main():
         verifier.chmod(0o600)
         refusal_contracts(binary, verifier, host)
         capability_contracts(binary)
-        remote_contracts(binary, verifier, password, host, ipv6, identity(directory))
+        certificates = identity(directory)
+        remote_contracts(binary, verifier, password, host, ipv6, certificates)
         bind_contracts(binary, verifier, ipv6)
         deadline_contracts(binary, verifier, password)
+        tls_deadline_contracts(binary, verifier, certificates)
     print(json.dumps({"suite": "listen", "pass": True, "assertions": assertions, "remote_ipv4": host is not None,
                       "ipv6": ipv6, "covered": sorted(covered)}))
 

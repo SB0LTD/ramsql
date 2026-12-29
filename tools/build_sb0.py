@@ -267,7 +267,7 @@ def channel_command(args, zpm, cache, output):
     options.write_text(f"pub const kernel = {'true' if args.format == 'sb0k' else 'false'};\n", encoding="utf-8")
     # SB0K runs at EL1 with the MMU off, where all memory is Device memory and
     # any unaligned access faults. Keep its code to aligned accesses only.
-    cpu = "-mcpu=baseline+strict_align" if args.format == "sb0k" else "-mcpu=baseline"
+    cpu = "-mcpu=baseline+no_unaligned_access" if args.format == "sb0k" else "-mcpu=baseline"
     command = [args.sig, "build-exe", "-target", "aarch64-sb0", cpu, "-O" + args.optimize,
                "--stack", "16777216", "-fno-stack-check", "-fno-stack-protector", "-fno-unwind-tables", "-fstrip", "-ffunction-sections"]
     if args.sig_lib_dir:
@@ -284,25 +284,6 @@ def channel_command(args, zpm, cache, output):
                 f"-Msb0_stream={zpm / 'src/platform/sb0_stream.sig'}", f"-Msb0_options={options}",
                 f"-femit-bin={output}"]
     return command
-
-
-def raise_stack_limit():
-    """Give the compiler a 64 MiB main stack where the system allows it.
-
-    Sig asks for 16 MiB. On a machine with few processors it generates code on
-    its main thread, and RamSQL's largest functions overflow that (SIGSEGV
-    without a message). Its worker threads already have larger stacks.
-    """
-    try:
-        import resource
-    except ImportError:  # Windows: the stack size is in the executable
-        return
-    wanted = 64 * 1024 * 1024
-    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-    if hard != resource.RLIM_INFINITY:
-        wanted = min(wanted, hard)
-    if soft != resource.RLIM_INFINITY and soft < wanted:
-        resource.setrlimit(resource.RLIMIT_STACK, (wanted, hard))
 
 
 def main():
@@ -338,7 +319,6 @@ def main():
         command = channel_command(args, zpm, cache, output)
     version = subprocess.check_output([args.sig, "version"], text=True).strip()
     print(f"Building aarch64-sb0 native {args.format} ({app}) using {version}", flush=True)
-    raise_stack_limit()
     subprocess.run(command, cwd=ROOT, check=True)
     image = output.read_bytes()
     expected = args.format.upper().encode("ascii")

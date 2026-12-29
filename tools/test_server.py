@@ -610,6 +610,18 @@ def expect_closed(pg):
     raise AssertionError("expected server to close the connection")
 
 
+def expect_fatal(pg, state, text):
+    """One FATAL ErrorResponse and nothing else, then the end of the connection."""
+    found = errors([pg.message()])
+    check(len(found) == 1 and found[0]["S"] == "FATAL" and (found[0]["C"], found[0]["M"]) == (state, text),
+          f"expected FATAL {state} {text!r}, got {found!r}")
+    expect_closed(pg)
+
+
+IDLE_ENDED = ("57P05", "terminating connection due to idle-session timeout")
+LOGIN_ENDED = ("57014", "canceling authentication due to timeout")
+
+
 def test_fatal_frames(server):
     for length in (0, 1, 2, 3, 65536, 0x7FFFFFFF, 0xFFFFFFFF):
         for logged_in in (False, True):
@@ -768,7 +780,7 @@ def test_idle_expiry(binary):
         try:
             pg.startup()
             time.sleep(0.65)
-            expect_closed(pg)
+            expect_fatal(pg, *IDLE_ENDED)
         finally:
             pg.close(False)
         live_probe(server)
@@ -778,9 +790,21 @@ def test_idle_expiry(binary):
         try:
             truncated.sendall(b"\0\0")
             time.sleep(0.65)
-            expect_closed(PG(truncated))
+            expect_fatal(PG(truncated), *LOGIN_ENDED)
         finally:
             truncated.close()
+        # A client that does not read does not hold up the others, and what
+        # the timeout has to say goes nowhere.
+        deaf = PG(server.raw(recv_buffer=4096))
+        try:
+            deaf.startup()
+            deaf.sock.sendall(query_packet("SELECT repeat('x', 200) FROM generate_series(1, 200)") * 64)
+            time.sleep(0.4)
+            live_probe(server)
+            time.sleep(0.4)
+            live_probe(server)
+        finally:
+            deaf.close(False)
         live_probe(server)
 
 
@@ -852,7 +876,7 @@ def test_idle_after_held_reactor(binary):
                                          f"{held:.1f} s was closed as idle")
             time.sleep(2.5)
             for waiter in waiters:
-                expect_closed(waiter)
+                expect_fatal(waiter, *IDLE_ENDED)
         finally:
             for waiter in waiters:
                 waiter.close(False)

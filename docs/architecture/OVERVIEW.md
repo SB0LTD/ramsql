@@ -9,7 +9,8 @@ Baseline: RAMSQL `origin/main` 6d677ee (PR #35), pinning ZPM `2f060c2`, built
 with Sig 0.6.6 (`sig-0.6.6-zig0.17.0.a31d24c`). The 0.5.0 release is built
 with Sig 0.6.12 (`sig-0.6.12-zig0.17.0.0d06e29`), and its SB0X image is the
 full server rather than the memory-channel app described below. The 0.5.1
-release is built with Sig 0.6.15 (`sig-0.6.15-zig0.18.0.31a9c70`).
+release is built with Sig 0.6.15 (`sig-0.6.15-zig0.18.0.31a9c70`), 0.5.2 with Sig 0.7.1
+(`sig-0.7.1-zig0.18.0.496e03f`).
 
 ## 1. Layers
 
@@ -85,9 +86,10 @@ Eligible autocommit `SELECT`/`WITH` statements on idle connections can run on
 worker-owned parser and execution storage concurrently with other reads. A
 reader/writer gate keeps publication and reclamation exclusive while readers
 run. Writes, transactions, COPY and suspended portals run one at a time under
-the writer mutex; a statement writer drains the readers only when it
+the writer mutex; a statement writer waits for readers only when it
 publishes, undoes, reclaims or reorganizes storage (zpm
-`sql.reader_exclusion`), so readers keep running while it creates versions.
+`sql.reader_exclusion`), so readers keep running while it creates versions,
+and for row changes only for the readers of the tables it changed.
 
 ## 3. Durability path
 
@@ -119,7 +121,7 @@ publishes, undoes, reclaims or reorganizes storage (zpm
 | Boundary | Input | Controls today | Main gaps |
 | --- | --- | --- | --- |
 | Network: PostgreSQL | startup, SASL, query and extended messages, COPY | loopback-only bind, SCRAM, frame limits, admission | no TLS, no roles, no idle or auth timeouts (verify in B6) |
-| Network: MySQL and TDS | handshake, queries, RPC | loopback-only bind, requires `--insecure-local` | no authentication at all |
+| Network: MySQL and TDS | handshake, queries, RPC, bulk load | loopback-only bind with `--insecure-local`; else password logins over TLS 1.3 | no TLS 1.2 |
 | Filesystem | WAL, verifier file, TZif data | WAL validation, fail-closed recovery, exclusive lock | no permission check on the verifier file, no power-loss qualification |
 | Command line | budgets and paths | range checks (verify in A7) | overflow in capacity arithmetic to be property-tested |
 | Native SB0 | memory channel | trusted transport by design | no auth, TCP or durability on SB0 |

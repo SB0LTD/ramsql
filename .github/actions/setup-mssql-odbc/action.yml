@@ -1,0 +1,20 @@
+name: Install Microsoft ODBC Driver 18 for SQL Server
+description: Linux only; from Microsoft's signed package repository unless the machine has it
+runs:
+  using: composite
+  steps:
+    - name: Install Microsoft ODBC Driver 18 for SQL Server
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! odbcinst -q -d 2>/dev/null | grep -qx '\[ODBC Driver 18 for SQL Server\]'; then
+          if ! grep -rqs 'packages.microsoft.com/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d/; then
+            . /etc/os-release
+            curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg
+            echo "deb [signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/${VERSION_ID}/prod ${VERSION_CODENAME} main" |
+              sudo tee /etc/apt/sources.list.d/microsoft-prod.list
+          fi
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc
+        fi
+        odbcinst -q -d

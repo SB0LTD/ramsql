@@ -178,7 +178,7 @@ def main():
         "stem": stem_answers,
         "files": {name: sha256(output / name) for name in files},
         "purpose": "Durable WAL, offline backup and checkpoint stem (images and WAL suffix) written by the published "
-                   "0.4.9 binary; the current binary must open them with identical answers.",
+                   f"{version.split()[-1]} binary; the current binary must open them with identical answers.",
     }
     (output / "expected.json").write_text(json.dumps(expected, indent=2) + "\n")
     print(json.dumps({"fixture": str(output), "files": files, "producer": version}))

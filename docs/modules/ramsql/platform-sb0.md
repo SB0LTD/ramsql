@@ -10,8 +10,15 @@
 | Status | prototype (memory-only, trusted transport) |
 | Formatting (`sig fmt --check`) | dirty (REPO-21; not re-run here) for `sb0_app.sig`; not applicable to `.ld` |
 
-> **0.5.1:** the image is about 42 MB and needs a Galaxy that loads apps of up to
-> 64 MiB. Built with Sig 0.6.15.
+> **0.5.2:** pull requests that can affect them build the server, the channel
+> image and SB0K, boot the last two under QEMU, check the server's header against
+> Galaxy's limits and package both images (`.github/workflows/sb0.yml`, the file
+> the release uses). This closes SRV-09 below. Built with Sig 0.7.1.
+> `tools/test_build_sb0.py` compares `build_sb0.py`'s module list with what
+> `src/main.sig` imports, so a module added to `build.sig` alone fails in seconds.
+>
+> **0.5.2:** the image is about 43 MB and needs a Galaxy that loads apps of up to
+> 64 MiB. Built with Sig 0.7.1 and the native compiler source the build pins.
 >
 > **Native server (shipped in 0.5.0).** SB0X is the full server:
 > `tools/build_sb0.py --format sb0x` (default `--app server`) compiles
@@ -91,7 +98,8 @@ outside the image, segment out of bounds). It then runs a PostgreSQL startup
 and checked queries, including CREATE, INSERT, NULL and BIGINT range probes at
 the int64 limits. It needs a QEMU and loader setup. Only the release workflow
 builds and runs it, for both formats (`.github/workflows/release.yml:290-291`).
-Neither `sig build test` nor PR CI (`ci.yml`) does.
+Neither `sig build test` nor PR CI (`ci.yml`) did at that revision; PR CI does
+since 0.5.2.
 
 ## 6. Findings
 

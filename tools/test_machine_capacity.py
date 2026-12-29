@@ -63,7 +63,8 @@ def main():
     assert native['startup_region_bytes']==sum((size+mmap.PAGESIZE-1)//mmap.PAGESIZE*mmap.PAGESIZE for size in regions)
     # Include native image commitment and real startup requirements. A fixed
     # 256 MiB cap is not portable across architectures/build modes/toolchains.
-    # Allow a few complete client buffers, but fewer than the eight SQL slots.
+    # Allow a few complete client buffers, but fewer than the 32 SQL slots: the
+    # slack below is 32 MiB and more, however little of it the start used.
     # Admission charges each client its bounded working set (server lane,
     # B12 wave 7), not its whole result and response reservation.
     per_client=caps['admission_bytes_per_client']+128*1024
@@ -77,15 +78,15 @@ def main():
         if workers>1:
             if not caps['native_workers_available']:
                 continue
-        fixture=report('--max-clients','8','--workers',str(workers))
+        fixture=report('--max-clients','32','--workers',str(workers))
         existing=max(fixture['process_committed'],fixture['process_resident'])
         byte_cap=existing+fixture['startup_region_bytes']+per_client*2+max(16*1024**2,per_client//2)+fixed
-        with Server(binary,max_clients=8,extra_arguments=('--memory-budget',str(byte_cap),
+        with Server(binary,max_clients=32,extra_arguments=('--memory-budget',str(byte_cap),
                     '--os-headroom',str(32*1024**2),'--workers',str(workers))) as server:
             held=[]
             try:
                 rejection=None
-                for _ in range(8):
+                for _ in range(32):
                     client=PG(server.raw());client.sock.sendall(startup_packet())
                     messages=[]
                     while True:

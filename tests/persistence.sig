@@ -318,7 +318,7 @@ fn typedValues(path: []const u8) !void {
     _ = try persistence.init(path, &store, &recovery);
     try connection.execute("SELECT * FROM typed ORDER BY id", &result);
     try check(sameRows(&result, &before) and result.row_count == 2);
-    try check(result.column_types[1] == .numeric and result.column_typmods[1] == (8 << 16 | 3) + 4 and result.column_typmods[2] == 1);
+    try check(result.column_types[1] == .numeric and result.column_typmods[1] == ((8 << 16) | 3) + 4 and result.column_typmods[2] == 1);
     var buffer: [PgRaw.Io.format_bytes]u8 = undefined;
     try check(std.mem.eql(u8, try PgRaw.Io.format(&result.row(0)[1], false, &store.database.session, &buffer), "-24.692"));
     try check(std.mem.eql(u8, try PgRaw.Io.format(&result.row(0)[2], false, &store.database.session, &buffer), "2026-10-22 12:00:00.2+00"));

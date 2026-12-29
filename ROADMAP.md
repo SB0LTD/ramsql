@@ -6,6 +6,12 @@ requires executable evidence, not a version label. No dates are promised here.
 
 ## Releases
 
+**0.5.2: shipped.** Built with Sig 0.7.1. Reads no longer queue behind a
+waiting write, MySQL and T-SQL dialects of their own (experimental), column
+compression on request and less memory per large table
+([changes](CHANGELOG.md)). All nine [release gates](compatibility/release-gates.json)
+passed. [Downloads](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2).
+
 **0.5.1: shipped.** Built with Sig 0.6.15. All nine
 [release gates](compatibility/release-gates.json) passed, including the two
 deferred from 0.5.0: `postgres_compatibility` (all 179 in-scope files of

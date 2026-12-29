@@ -20,6 +20,30 @@ publishes a GitHub release. The eight targets are six hosted platforms
 `compatibility/release-gates.json` records production evidence. Out of scope:
 publishing to a package registry, deployment, and installers.
 
+> **0.5.2 update.** The release and every pull request build with the same
+> files: `packages.yml` for the six hosted targets (one job per family:
+> linux-x64, linux-arm64, macos, windows) and `sb0.yml` for SB0X and SB0K. What
+> differs is written in the call:
+>
+> | | Pull request, `main` | Release |
+> | --- | --- | --- |
+> | Native Sig compiler | restored from the cache for the pinned source, then checked | always built from source |
+> | SB0X server image | its header and Galaxy's limits are checked; without a committed Galaxy run the package says `not_tested` | needs a committed Galaxy run of exactly this image |
+> | Packages | verified, installed and logged into on Linux and Windows | also run through the complete hosted suite on all six systems |
+> | Result | kept 5 days, never published | attested and published |
+>
+> `package_release.py assemble` refuses a `not_tested` package. A release run
+> downloads artifacts only from itself, and a pull request run, labelled or not,
+> neither attests nor publishes. `release-<family>` artifacts replace
+> `release-<slug>`; the published file names did not change.
+>
+> The SB0X warning on a pull request names the image's SHA-256. The build is
+> bit-identical, so running `tools/test_sb0_server.py` on Galaxy with that image
+> (artifact `release-aarch64-sb0-sb0x`) and committing the report is all the
+> release still needs, as long as source and pins stay the same.
+>
+> The table below is the audited revision.
+
 ## 2. Public surface
 
 | Item | Where | Contract |
@@ -80,6 +104,10 @@ publishing to a package registry, deployment, and installers.
 
 ## 5. Current status and evidence
 
+> **0.5.2 update.** 0.5.2 is built with Sig 0.7.1; its archives are named
+> `ramsql-0.5.2-<target>`. The SB0 images use a pinned Sig source revision
+> (`NATIVE_SIG_REVISION` in `tools/release_matrix.py`).
+>
 > **0.5.1 update.** v0.5.1 is built with Sig 0.6.15 and all nine gates passed;
 > its archives are named `ramsql-0.5.1-<target>`. `workflow_dispatch` of `ci.yml`
 > runs the full matrix (a pull request runs a sample): run it on the release

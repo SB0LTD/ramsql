@@ -1,0 +1,101 @@
+{
+  "schema": "sb0.sig.release.v1",
+  "version": "0.7.1-zig0.18.0.496e03f",
+  "sig_version": "0.7.1",
+  "source_commit": "496e03f569318a4a325810c076b643067a33e3a1",
+  "bootstrap_tag": "bootstrap-sig-v84",
+  "llvm_artifact_tag": "llvm-23.1.8-sig-0.7.0",
+  "workflow_run": "https://github.com/SB0LTD/sig/actions/runs/52255839265",
+  "assets": [
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-x86_64-linux.tar.xz",
+      "sha256": "426767d21a73549db4f64fa49720ed26633e0b9af01f445397f2ed032bea0ddf",
+      "size": 61885780
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-aarch64-linux.tar.xz",
+      "sha256": "1740c4fe3f17cc7ae8ef28e26c2938e43b27f2c97a1396759faf2f1ab8f2ac16",
+      "size": 57014636
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-aarch64-macos.tar.xz",
+      "sha256": "959403ec96d62d26874876a2bb875eda5e35c85d8b9d39e078212199a1cfa927",
+      "size": 59527768
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-x86_64-windows.zip",
+      "sha256": "3af2bc4a17795368e249d7aad9654441934d51bb46e88b5926f022d44a4a4ceb",
+      "size": 102565858
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-aarch64-sb0-runner.sb0k",
+      "sha256": "56afae59858f70bc343b668a595cca7a33a3a23cbc5e70dd13470d7245426743",
+      "size": 12209232
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-sbpf-solana-program.so",
+      "sha256": "4856679bc3ee093f0b840ae30fa251a6f0818c4c9e48cdd50fc47be535346305",
+      "size": 4320
+    },
+    {
+      "name": "sig-x86_64-linux.tar.xz",
+      "sha256": "426767d21a73549db4f64fa49720ed26633e0b9af01f445397f2ed032bea0ddf",
+      "size": 61885780
+    },
+    {
+      "name": "sig-aarch64-linux.tar.xz",
+      "sha256": "1740c4fe3f17cc7ae8ef28e26c2938e43b27f2c97a1396759faf2f1ab8f2ac16",
+      "size": 57014636
+    },
+    {
+      "name": "sig-aarch64-macos.tar.xz",
+      "sha256": "959403ec96d62d26874876a2bb875eda5e35c85d8b9d39e078212199a1cfa927",
+      "size": 59527768
+    },
+    {
+      "name": "sig-x86_64-windows.zip",
+      "sha256": "3af2bc4a17795368e249d7aad9654441934d51bb46e88b5926f022d44a4a4ceb",
+      "size": 102565858
+    },
+    {
+      "name": "sig-aarch64-sb0-runner.sb0k",
+      "sha256": "56afae59858f70bc343b668a595cca7a33a3a23cbc5e70dd13470d7245426743",
+      "size": 12209232
+    },
+    {
+      "name": "sig-sbpf-solana-program.so",
+      "sha256": "4856679bc3ee093f0b840ae30fa251a6f0818c4c9e48cdd50fc47be535346305",
+      "size": 4320
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-x86_64-linux.tar.xz.provenance.txt",
+      "sha256": "1e62760a85570f542f1c97c111bd64dc3aa9ad3e72e01d94ef7d78b25ac33e45",
+      "size": 352
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-aarch64-linux.tar.xz.provenance.txt",
+      "sha256": "ba6c5afa128f88b37bafece8e5d0efa2a246df985b2c6b471f81b87b97ac60e7",
+      "size": 355
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-aarch64-macos.tar.xz.provenance.txt",
+      "sha256": "a098e49adb79810bb10ca104d0fe85076fbe1b0da2f50c6646854d072db1e8a0",
+      "size": 355
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-x86_64-windows.zip.provenance.txt",
+      "sha256": "5af1067893cd27f0afdd51789e101a886f26fcdb5d092bc1504acb45a8b78365",
+      "size": 354
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-aarch64-sb0-runner.sb0k.provenance.txt",
+      "sha256": "1d377035ffb7dc42b0a0464af3324a28d13178713cffc6618a7257fecd44ea91",
+      "size": 368
+    },
+    {
+      "name": "sig-0.7.1-zig0.18.0.496e03f-sbpf-solana-program.so.provenance.txt",
+      "sha256": "561c06159302e0c10792d4a845744560620c77c8ea28c71c79d746e18e433fad",
+      "size": 389
+    }
+  ]
+}

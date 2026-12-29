@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1"><img alt="Release 0.5.1" src="https://img.shields.io/badge/release-0.5.1-7b5cff?style=flat-square"></a>
+  <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2"><img alt="Release 0.5.2" src="https://img.shields.io/badge/release-0.5.2-7b5cff?style=flat-square"></a>
   <a href="https://ramsql.com/benchmarks"><img alt="Cache-proof BI: at least 2.4x the fastest rival" src="https://img.shields.io/badge/cache--proof%20BI-2.4%C3%97%2B%20fastest%20rival-3dffa8?style=flat-square"></a>
   <img alt="Heap allocators: 0" src="https://img.shields.io/badge/heap%20allocators-0-38e8ff?style=flat-square">
   <img alt="Written in Sig" src="https://img.shields.io/badge/written%20in-Sig-ff4ecd?style=flat-square">
@@ -27,9 +27,11 @@ memory you grant it. Clients connect over the PostgreSQL wire protocol.
 ## Measured, not claimed
 
 Every number below comes from public CI in [dbMeter](https://github.com/benor1470/dbMeter),
-the reviewers' own benchmark harness. Each engine runs on the same GitHub Actions runner,
+the reviewers' own benchmark harness. Each engine runs on the same kind of GitHub Actions runner,
 every answer is checked, and one wrong answer voids the run. All of them measured
-RamSQL 0.5.1 in one [CI run](https://github.com/benor1470/dbMeter/actions/runs/52149012919).
+RamSQL 0.5.2 in one [CI run](https://github.com/benor1470/dbMeter/actions/runs/52402989849);
+PostgreSQL and IRDB trials of the reviewer queries are reused from its
+[previous run](https://github.com/benor1470/dbMeter/actions/runs/52149012919).
 
 **Cache-proof BI suite** ([full results](https://ramsql.com/benchmarks)). Fourteen BI
 query templates are drawn at random, each with fresh parameters and an independently
@@ -39,11 +41,12 @@ without a network.
 
 | Queries/s | RamSQL | IRDB 1.10.821 | DuckDB 2.0.1 | ClickHouse 26.8 | PostgreSQL 18.3 | vs fastest |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Mix, 1M rows, 1 client | **377** | 155 | 146 | 52 | 32 | **2.43×** |
-| Mix, 1M rows, 8 clients | **660** | 240 | 229 | 77 | 61 | **2.75×** |
-| 48 clients on 4 vCPUs | **931** | 266 | 250 | 76 | 79 | **3.50×** |
-| Skewed data, 8 clients | **1,193** | 266 | 301 | 87 | 76 | **3.97×** |
-| 4M rows, 8 clients | **341** | 139 | 110 | 42 | 27 | **2.46×** |
+| Mix, 1M rows, 1 client | **603** | 198 | 211 | 75 | 48 | **2.85×** |
+| Mix, 1M rows, 8 clients | **1,261** | 304 | 338 | 111 | 102 | **3.73×** |
+| 48 clients on 4 vCPUs | **1,314** | 323 | 338 | 106 | 93 | **3.88×** |
+| Skewed data, 8 clients | **1,237** | 293 | 317 | 89 | 66 | **3.90×** |
+| 4M rows, 8 clients | **257** | 106 | 75 | 29 | 18 | **2.42×** |
+| 32M rows, 8 clients | **37** | 16 | 11 | not run | 2 | **2.36×** |
 
 **Reviewer BI queries.** These are the reviewers' original queries with 8 clients. IRDB
 has its result cache on. The full mix (2M rows) compares RamSQL's slowest trial with
@@ -51,12 +54,12 @@ IRDB's fastest.
 
 | Case | RamSQL | Fastest reference | Ratio |
 | --- | ---: | ---: | ---: |
-| Full 19-query BI mix | **1,718 q/s** | 78 (IRDB) | **21.9×** |
-| Sales mix, 1M rows | **4,622 q/s** | 344 (IRDB) | **13.4×** |
-| Sales mix, 5M rows | **737 q/s** | 94 (IRDB) | **7.8×** |
-| Primary-key lookup, 1M rows | **600,510 q/s** | 122,162 (PostgreSQL) | **4.9×** |
-| Filtered scan, 1M rows | **3,988 q/s** | 679 (IRDB) | **5.9×** |
-| Top-N sort, 1M rows | **4,350 q/s** | 39 (IRDB) | **112×** |
+| Full 19-query BI mix | **1,657 q/s** | 65 (IRDB) | **25.4×** |
+| Sales mix, 1M rows | **4,938 q/s** | 344 (IRDB) | **14.4×** |
+| Sales mix, 5M rows | **580 q/s** | 94 (IRDB) | **6.2×** |
+| Primary-key lookup, 1M rows | **858,838 q/s** | 122,162 (PostgreSQL) | **7.0×** |
+| Filtered scan, 1M rows | **3,962 q/s** | 679 (IRDB) | **5.8×** |
+| Top-N sort, 1M rows | **2,511 q/s** | 39 (IRDB) | **65×** |
 
 Benchmarks are finite measurements on recorded hardware and versions; read the
 evidence for the release you evaluate.
@@ -112,8 +115,8 @@ See [CAPACITY.md](CAPACITY.md) for every limit and option.
 ## Quick start
 
 Download your platform's archive from the
-[0.5.1 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1)
-(`ramsql-0.5.1-x86_64-linux.tar.gz`, `-aarch64-linux.tar.gz`, `-x86_64-macos.tar.gz`,
+[0.5.2 release](https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2)
+(`ramsql-0.5.2-x86_64-linux.tar.gz`, `-aarch64-linux.tar.gz`, `-x86_64-macos.tar.gz`,
 `-aarch64-macos.tar.gz`, `-x86_64-windows.zip` or `-aarch64-windows.zip`),
 check it against `SHA256SUMS.txt` and extract it. The server needs no runtime: no
 Python, .NET or libc on Windows and Linux. On Windows use `.\ramsql.exe`.
@@ -143,7 +146,7 @@ roles, clusters, checkpoints and backups.
 
 ## What works today
 
-RamSQL 0.5.1 is a full release, built with Sig 0.6.15. Its
+RamSQL 0.5.2 is a full release, built with Sig 0.7.1. Its
 [release gates](compatibility/release-gates.json) all passed: PostgreSQL
 compatibility, durability, authentication, transport security, capacity and
 concurrency, backup and restore, matched performance, operations and storage
@@ -154,8 +157,8 @@ PostgreSQL is the reference protocol and semantics.
 | Interface | Tested with | Scope |
 | --- | --- | --- |
 | PostgreSQL v3 (default) | psycopg 3, libpq, JDBC | SCRAM, TLS 1.3, simple/extended queries, prepared statements, portals, COPY subset, cancellation |
-| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust or caching_sha2_password over TLS 1.3, text queries, experimental |
-| SQL Server TDS 7.2–7.4 | python-tds | Local trust or encrypted SQL logins (TDS 7 or TDS 8 strict), SQL batches, bounded RPC, experimental |
+| MySQL protocol 10 | PyMySQL, mysql-connector | Local trust or caching_sha2_password over TLS 1.3, MySQL SQL, text and binary prepared statements, cursors, experimental ([limits](docs/MYSQL_DIALECT.md)) |
+| SQL Server TDS 7.2–7.4 | pymssql, python-tds, pyodbc, JDBC, tedious, go-mssqldb, Microsoft.Data.SqlClient | Local trust or encrypted SQL logins (TDS 7 or TDS 8 strict), T-SQL batches and procedures, prepared calls, server cursors, bulk inserts, experimental |
 | SB0X app on Galaxy | psycopg | The full server (TCP, SCRAM, optional TLS, durable WAL, `CHECKPOINT`, backup) in a smaller memory profile; see [native SB0](docs/GUIDE.md#native-sb0) |
 | Embedded Sig | `Database(Config)` | Caller-owned storage and results |
 
@@ -169,7 +172,7 @@ and [roadmap](ROADMAP.md).
 
 ## Build from source
 
-Use the [Sig 0.6.12 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.12-zig0.17.0.0d06e29).
+Use the [Sig 0.7.1 toolchain](https://github.com/SB0LTD/sig/releases/tag/sig-0.7.1-zig0.18.0.496e03f).
 ZPM, which holds the shared SQL engine, storage and wire codecs, resolves through its
 pinned archive and SHA-256.
 

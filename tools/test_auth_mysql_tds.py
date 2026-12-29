@@ -178,8 +178,9 @@ def mysql_raw_full_auth(port, ca, user, password):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         _, greeting = packet(raw)
         check(greeting[0] == 10 and greeting.endswith(b"caching_sha2_password\0"))
-        nonce = greeting[18:26] + greeting[45:57]
-        flags = int.from_bytes(greeting[27:29], "little") | int.from_bytes(greeting[32:34], "little") << 16
+        fixed = greeting[greeting.index(b"\0") + 1:]  # after the version text
+        nonce = fixed[4:12] + fixed[31:43]
+        flags = int.from_bytes(fixed[13:15], "little") | int.from_bytes(fixed[18:20], "little") << 16
         check(flags & 0x800 != 0, "CLIENT_SSL was not advertised")
         client = 0x200 | 0x8000 | 0x80000 | 8 | 0x800
         send(raw, 1, struct.pack("<IIB23x", client, 1 << 24, 45))
@@ -250,11 +251,6 @@ def mysql_contracts(port, ca, user, password):
     except ImportError:
         return
     clients_used.add("mysql-connector-python")
-    # After login, mysql-connector sends SET NAMES ... COLLATE and
-    # SET @@session.autocommit, which the RAMSQL MySQL dialect does not parse
-    # (a separate SQL-compatibility gap); skip those post-login statements.
-    from mysql.connector.connection import MySQLConnection
-    MySQLConnection._post_connection = lambda self: None
     options = dict(host="127.0.0.1", port=port, user=user, password=password, database="ramsql", use_pure=True,
                    ssl_ca=str(ca), ssl_verify_cert=True, connection_timeout=5)
     for plugin in ("caching_sha2_password", "mysql_native_password"):
@@ -266,6 +262,41 @@ def mysql_contracts(port, ca, user, password):
             cursor.close()
         finally:
             connection.close()
+    # COM_CHANGE_USER logs in again over the open connection, with a nonce of
+    # its own; a wrong password ends the connection, as MySQL does.
+    connection = mysql.connector.connect(**options)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("CREATE TEMPORARY TABLE before_change (id INT)")
+        cursor.close()
+        connection.cmd_change_user(user, password, "ramsql")
+        cursor = connection.cursor()
+        cursor.execute("SELECT label FROM my_auth WHERE id = 1")
+        check(cursor.fetchall() == [("mysql",)], "no session after COM_CHANGE_USER")
+        try:
+            cursor.execute("SELECT id FROM before_change")
+        except mysql.connector.Error as error:
+            check(error.errno == 1146, f"unexpected error {error}")
+        else:
+            check(False, "a temporary table outlived COM_CHANGE_USER")
+        cursor.close()
+        try:
+            connection.cmd_change_user(user, "wrong-password", "ramsql")
+        except mysql.connector.Error:
+            check(True)
+        else:
+            check(False, "COM_CHANGE_USER accepted a wrong password")
+        try:
+            connection.cmd_query("SELECT 1")
+        except (mysql.connector.Error, OSError):
+            check(True)
+        else:
+            check(False, "the connection survived a refused COM_CHANGE_USER")
+    finally:
+        try:
+            connection.close()
+        except (mysql.connector.Error, OSError):
+            pass
     refused(lambda: mysql.connector.connect(**(options | {"password": "wrong-password"})), mysql.connector.Error)
     refused(lambda: mysql.connector.connect(**(options | {"user": "no_such_user"})), mysql.connector.Error)
 
@@ -326,6 +357,23 @@ def tds_contracts(port, ca, user, password):
     with pytds_connect(port, user, password, ca, enc_login_only=True) as db, db.cursor() as cursor:
         cursor.execute("SELECT label FROM tds_auth WHERE id = 1")
         check(cursor.fetchone() == ("tds",))
+        # A long value in both directions, across packets and TLS records.
+        long_text = "0123456789\u00e9" * 3000
+        cursor.execute("SELECT %s", (long_text,))
+        check(cursor.fetchone()[0] == long_text, "TDS long value over TLS")
+        # Attention over TLS: the rest of a result is dropped, the session goes on.
+        cursor.execute("SELECT id FROM tds_auth; SELECT label FROM tds_auth")
+        cursor.cancel()
+        cursor.execute("SELECT id FROM tds_auth")
+        check(cursor.fetchall() == [(1,)], "TDS session after Attention")
+    # Transaction manager requests on an encrypted session.
+    with pytds_connect(port, user, password, ca) as db, db.cursor() as cursor:
+        db.autocommit = False
+        cursor.execute("UPDATE tds_auth SET label = 'undone' WHERE id = 1")
+        db.rollback()
+        cursor.execute("SELECT label FROM tds_auth WHERE id = 1")
+        check(cursor.fetchone() == ("tds",), "TDS rollback over TLS")
+        db.rollback()
     tds_refused(lambda: pytds_connect(port, user, "wrong-password", ca))
     tds_refused(lambda: pytds_connect(port, "no_such_user", password, ca))
     tds_refused(lambda: pytds_connect(port, user, "", ca))
@@ -382,8 +430,18 @@ def odbc_contracts(port, certificate, user, password):
     with connect(strict) as db:
         cursor = db.cursor()
         cursor.execute("CREATE TABLE odbc_auth (id INT PRIMARY KEY, label TEXT)")
-        cursor.execute("INSERT INTO odbc_auth VALUES (1, 'x' || repeat('y', 9000))")
+        cursor.execute("INSERT INTO odbc_auth VALUES (1, 'x' + REPLICATE(CAST('y' AS VARCHAR(MAX)), 9000))")
         check(len(cursor.execute("SELECT label FROM odbc_auth").fetchone()[0]) == 9001, "ODBC large value across packets")
+        # sp_prepexec, then sp_execute for the same text.
+        for number in (2, 3, 4):
+            cursor.execute("INSERT INTO odbc_auth VALUES (?, ?)", number, f"label {number}")
+        rows = [tuple(row) for row in cursor.execute("SELECT id, label FROM odbc_auth WHERE id > ? ORDER BY id", 1).fetchall()]
+        check(rows == [(n, f"label {n}") for n in (2, 3, 4)], f"ODBC prepared statements: {rows}")
+        db.autocommit = False
+        cursor.execute("DELETE FROM odbc_auth WHERE id = ?", 2)
+        db.rollback()
+        db.autocommit = True
+        check(cursor.execute("SELECT count(*) FROM odbc_auth").fetchone()[0] == 4, "ODBC rollback")
         cursor.execute("DROP TABLE odbc_auth")
     # TDS 7.x encryption trusts the certificate; the session is still all TLS.
     for mode in ("yes", "optional", "no"):
@@ -504,7 +562,7 @@ def role_contracts(binary, directory, ca, certificate, key):
     with Server(binary, ["--data", str(wal), "--auth-credentials-file", str(directory / "roles.credentials"), *tls]) as server:
         my, ms = server.ports["mysql"], server.ports["mssql"]
         with pymysql_connect(my, "app_reader", passwords["app_reader"], ca) as db, db.cursor() as cursor:
-            cursor.execute("SELECT current_user")
+            cursor.execute("SELECT SUBSTRING_INDEX(CURRENT_USER, '@', 1)")
             check(cursor.fetchone() == ("app_reader",), "MySQL session did not bind the catalog role")
             cursor.execute("SELECT id, value FROM role_data ORDER BY id")
             check(cursor.fetchall() == ((2, "visible"),), "row security was not applied to the MySQL role")
@@ -545,13 +603,15 @@ def role_contracts(binary, directory, ca, certificate, key):
             check(db.open)
         # ... until a role changes: the role generation makes the entry stale,
         # and a full login of the NOLOGIN role is refused as a locked account.
-        with pymysql_connect(my, "app_admin", passwords["app_admin"], ca) as db, db.cursor() as cursor:
-            cursor.execute("ALTER ROLE app_reader NOLOGIN")
+        with psycopg.connect(host="127.0.0.1", port=server.ports["postgres"], user="app_admin", password=passwords["app_admin"],
+                             dbname="ramsql", connect_timeout=5, sslmode="verify-ca", sslrootcert=str(ca)) as db:
+            db.execute("ALTER ROLE app_reader NOLOGIN")
         mysql_refused(my, "app_reader", passwords["app_reader"], None, "requires TLS")
         mysql_refused(my, "app_reader", passwords["app_reader"], ca, "Account is locked", code=3118)
         tds_refused(lambda: pytds_connect(ms, "app_reader", passwords["app_reader"], ca))
-        with pymysql_connect(my, "app_admin", passwords["app_admin"], ca) as db, db.cursor() as cursor:
-            cursor.execute("ALTER ROLE app_reader LOGIN")
+        with psycopg.connect(host="127.0.0.1", port=server.ports["postgres"], user="app_admin", password=passwords["app_admin"],
+                             dbname="ramsql", connect_timeout=5, sslmode="verify-ca", sslrootcert=str(ca)) as db:
+            db.execute("ALTER ROLE app_reader LOGIN")
         # The entry was dropped: plain TCP needs a new TLS login first.
         mysql_refused(my, "app_reader", passwords["app_reader"], None, "requires TLS")
         with pymysql_connect(my, "app_reader", passwords["app_reader"], ca) as db:
@@ -646,7 +706,7 @@ def catalog_password_contracts(binary, directory, ca, certificate, key):
             check(db.execute("SELECT session_user").fetchone() == (user,), "PostgreSQL did not bind the SQL-set role")
             settings = db.execute("SHOW search_path").fetchone()[0]
         with pymysql_connect(my, user, password, ca) as db, db.cursor() as cursor:
-            cursor.execute("SELECT current_user")
+            cursor.execute("SELECT SUBSTRING_INDEX(CURRENT_USER, '@', 1)")
             check(cursor.fetchone() == (user,), "MySQL did not bind the SQL-set role")
             cursor.execute("SELECT current_setting('search_path')")
             check(cursor.fetchone()[0] == settings, "ALTER ROLE SET differs over MySQL")
