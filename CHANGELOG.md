@@ -36,6 +36,9 @@ Built with Sig 0.7.1.
 - A write no longer waits for a long read of other tables. It still waits for
   one that reads the table it writes. A commit that can be published passes one
   that has to wait.
+- A write that waits for a row lock continues as soon as the lock is released. The
+  waiting connection could be woken a moment too early and then sleep until its
+  next timer: 1 ms on Linux and macOS, up to about 16 ms on Windows.
 - A statement that runs for more than 60 ms no longer delays the other
   connections of its reactor: they move to a free reactor. This needs
   `--workers 2` or more.
