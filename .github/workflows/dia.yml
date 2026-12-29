@@ -1,0 +1,33 @@
+name: MySQL and SQL Server clients
+on:
+  push:
+    branches: [test/052-dialects]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  wake:
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r tools/requirements-test.txt
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          get() { mkdir -p t/$1 b; for f in $(find d/$1 -name '*aarch64-windows*' -type f); do case $f in *.zip) (cd t/$1 && 7z x -y ../../$f >/dev/null);; *.tar.gz) tar xzf $f -C t/$1;; esac; done; cp "$(find t/$1 -type f -name ramsql.exe | head -1)" b/$1.exe; b/$1.exe --version; }
+          gh release download v0.5.1 -p '*aarch64-windows*' -D d/v051; get v051
+          gh run download 52468725929 -n release-windows -D d/final; get final
+          gh run download 52481181566 -n release-windows -D d/fix; get fix
+          sha256sum b/*
+          python tools/wake.py 30 b/final.exe b/fix.exe
