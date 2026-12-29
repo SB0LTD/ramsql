@@ -96,8 +96,9 @@ def get(path: str):
 def run_jobs(repository: str, run_id: str, self_name: str) -> list[tuple[dict, list[str]]]:
     """The latest attempt of every job but this one, with annotations where they matter."""
     jobs, page = [], 1
+    # GitHub answers 502 to pages of 100 on the release run, every time.
     while True:
-        batch = get(f"/repos/{repository}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}")
+        batch = get(f"/repos/{repository}/actions/runs/{run_id}/jobs?filter=latest&per_page=30&page={page}")
         jobs += batch["jobs"]
         if not batch["jobs"] or len(jobs) >= batch["total_count"]:
             break
