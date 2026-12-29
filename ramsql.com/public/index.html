@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RamSQL | Allocator-free in-memory SQL server</title>
-<meta name="description" content="RamSQL 0.5.1 is an in-memory SQL server in allocator-free Sig that plans its memory before the first row. PostgreSQL wire protocol, durable WAL, SCRAM and TLS. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows. Free for personal and research use.">
+<meta name="description" content="RamSQL 0.5.2 is an in-memory SQL server in allocator-free Sig that plans its memory before the first row. PostgreSQL wire protocol, durable WAL, SCRAM and TLS. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows. Free for personal and research use.">
 <meta name="robots" content="index,follow,max-image-preview:large,max-snippet:-1">
 <meta name="author" content="SB0 LTD">
 <meta name="application-name" content="RamSQL">
@@ -19,19 +19,19 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://ramsql.com/">
 <meta property="og:title" content="RamSQL | SQL at the speed of memory">
-<meta property="og:description" content="RamSQL 0.5.1: in-memory SQL with zero heap allocators, written in Sig. The memory plan is fixed before the first row. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows.">
-<meta property="og:image" content="https://ramsql.com/og-image.jpg?v=0.5.1">
-<meta property="og:image:secure_url" content="https://ramsql.com/og-image.jpg?v=0.5.1">
+<meta property="og:description" content="RamSQL 0.5.2: in-memory SQL with zero heap allocators, written in Sig. The memory plan is fixed before the first row. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows.">
+<meta property="og:image" content="https://ramsql.com/og-image.jpg?v=0.5.2">
+<meta property="og:image:secure_url" content="https://ramsql.com/og-image.jpg?v=0.5.2">
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, at least 2.4x the speed of the fastest rival on cache-proof BI, 21.9x IRDB with its result cache">
+<meta property="og:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, at least 2.4x the speed of the fastest rival on cache-proof BI, 25.4x IRDB with its result cache">
 
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="RamSQL | SQL at the speed of memory">
-<meta name="twitter:description" content="RamSQL 0.5.1: in-memory SQL with zero heap allocators, written in Sig. The memory plan is fixed before the first row. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows.">
-<meta name="twitter:image" content="https://ramsql.com/og-image.jpg?v=0.5.1">
-<meta name="twitter:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, at least 2.4x the speed of the fastest rival on cache-proof BI, 21.9x IRDB with its result cache">
+<meta name="twitter:description" content="RamSQL 0.5.2: in-memory SQL with zero heap allocators, written in Sig. The memory plan is fixed before the first row. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows.">
+<meta name="twitter:image" content="https://ramsql.com/og-image.jpg?v=0.5.2">
+<meta name="twitter:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, at least 2.4x the speed of the fastest rival on cache-proof BI, 25.4x IRDB with its result cache">
 
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
@@ -44,12 +44,12 @@
 {"@context":"https://schema.org","@graph":[
 {"@type":"Organization","@id":"https://ramsql.com/#org","name":"SB0 LTD","url":"https://ramsql.com/","logo":"https://ramsql.com/android-chrome-512x512.png","email":"licensing@ramsql.com"},
 {"@type":"WebSite","@id":"https://ramsql.com/#site","url":"https://ramsql.com/","name":"RamSQL","publisher":{"@id":"https://ramsql.com/#org"},"inLanguage":"en"},
-{"@type":"SoftwareApplication","name":"RamSQL","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, Linux, macOS","description":"Allocator-free in-memory SQL server written in Sig with the PostgreSQL wire protocol, MVCC storage, SCRAM, TLS 1.3 and durable write-ahead logging.","url":"https://ramsql.com/","downloadUrl":"https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1","image":"https://ramsql.com/og-image.jpg?v=0.5.1","publisher":{"@id":"https://ramsql.com/#org"},"softwareVersion":"0.5.1","offers":{"@type":"Offer","price":"0","priceCurrency":"USD","description":"Free for personal and research use. Commercial use requires a license from SB0 LTD."}}
+{"@type":"SoftwareApplication","name":"RamSQL","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, Linux, macOS","description":"Allocator-free in-memory SQL server written in Sig with the PostgreSQL wire protocol, MVCC storage, SCRAM, TLS 1.3 and durable write-ahead logging.","url":"https://ramsql.com/","downloadUrl":"https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2","image":"https://ramsql.com/og-image.jpg?v=0.5.2","publisher":{"@id":"https://ramsql.com/#org"},"softwareVersion":"0.5.2","offers":{"@type":"Offer","price":"0","priceCurrency":"USD","description":"Free for personal and research use. Commercial use requires a license from SB0 LTD."}}
 ]}
 </script><link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/styles.css?v=0.5.1">
+<link rel="stylesheet" href="/styles.css?v=0.5.2">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas>
@@ -70,17 +70,17 @@
 <main id="top">
 <section class="hero">
   <div class="hero-inner">
-    <p class="eyebrow reveal"><span class="dot"></span> RamSQL 0.5.1 &middot; Pure Sig &middot; Zero allocators</p>
+    <p class="eyebrow reveal"><span class="dot"></span> RamSQL 0.5.2 &middot; Pure Sig &middot; Zero allocators</p>
     <h1 class="reveal d1">SQL at the speed<br>of <span class="grad">memory.</span></h1>
     <p class="lede reveal d2">An in-memory SQL server with no heap allocator. Its footprint is planned before the first row, so it never pauses, fragments or outgrows the memory you grant. PostgreSQL wire protocol.</p>
     <div class="cta reveal d3">
       <a class="btn btn-primary" href="#capacity">How it works</a>
-      <a class="btn btn-ghost" href="#download">Download 0.5.1</a>
+      <a class="btn btn-ghost" href="#download">Download 0.5.2</a>
     </div>
     <div class="hero-stats reveal d4">
       <div><b>0</b><span>heap allocators or garbage collectors in the runtime. Pure Sig. <a class="ref" href="https://github.com/SB0LTD/ramsql/blob/main/CAPACITY.md">How&nbsp;&#8599;</a></span></div>
-      <div><b data-count="2.4" data-dec="1" data-suffix="&times;+">0</b><span>the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse. Cache-proof BI, up to 4M rows. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/52149012919">CI&nbsp;&#8599;</a></span></div>
-      <div><b data-count="21.9" data-dec="1" data-suffix="&times;">0</b><span>vs IRDB with its result cache, 19-query BI mix. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/52149012919">CI&nbsp;&#8599;</a></span></div>
+      <div><b data-count="2.4" data-dec="1" data-suffix="&times;+">0</b><span>the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse. Cache-proof BI, up to 4M rows. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/52402989849">CI&nbsp;&#8599;</a></span></div>
+      <div><b data-count="21.9" data-dec="1" data-suffix="&times;">0</b><span>vs IRDB with its result cache, 19-query BI mix. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/52402989849">CI&nbsp;&#8599;</a></span></div>
     </div>
   </div>
   <div class="hero-visual reveal d2">
@@ -103,8 +103,8 @@
       <li><b>Run.</b> One byte ledger admits every client. One that would not fit gets SQLSTATE <code>53200</code>: no OOM kill, no swap storm.</li>
       <li class="refs"><a href="https://github.com/SB0LTD/ramsql/blob/main/CAPACITY.md">Capacity guide &#8599;</a> <a href="https://github.com/SB0LTD/ramsql/blob/main/docs/GUIDE.md#inspect-capacity-before-loading">Inspect capacity &#8599;</a></li>
     </ol>
-    <div class="term reveal" id="term" aria-label="Capacity report from RamSQL 0.5.1">
-      <div class="term-bar"><i></i><i></i><i></i><span>ramsql 0.5.1 &mdash; capacity plan, 1M-row BI schema</span></div>
+    <div class="term reveal" id="term" aria-label="Capacity report from RamSQL 0.5.2">
+      <div class="term-bar"><i></i><i></i><i></i><span>ramsql 0.5.2 &mdash; capacity plan, 1M-row BI schema</span></div>
       <pre id="term-out"></pre>
     </div>
   </div>
@@ -117,7 +117,7 @@
   <div class="head reveal">
     <p class="eyebrow">Performance</p>
     <h2>Measured in public. Every answer checked.</h2>
-    <p class="sub">RamSQL 0.5.1 in queries/s, 60-second trials, every engine on the same GitHub runner: PostgreSQL 18.3, IRDB 1.10.821, DuckDB 2.0.1 and ClickHouse 26.8. One wrong answer voids the run.</p>
+    <p class="sub">RamSQL 0.5.2 in queries/s, 60-second trials, every engine on the same GitHub runner: PostgreSQL 18.3, IRDB 1.10.821, DuckDB 2.0.1 and ClickHouse 26.8. One wrong answer voids the run.</p>
   </div>
 
   <div class="tabs reveal" role="tablist">
@@ -128,7 +128,7 @@
 
   <div class="panel reveal" id="chart"></div>
   <p class="foot reveal" id="chart-note"></p>
-  <table class="sr"><caption>Cache-proof BI, queries per second, RamSQL 0.5.1 vs IRDB 1.10.821, DuckDB 2.0.1, ClickHouse 26.8 and PostgreSQL 18.3 (dbMeter run 52149012919)</caption><tr><th>Suite</th><th>RamSQL</th><th>IRDB</th><th>DuckDB</th><th>ClickHouse</th><th>PostgreSQL</th></tr><tr><td>Mix, 1M rows, 1 client</td><td>376.6</td><td>154.9</td><td>146.4</td><td>51.6</td><td>32.3</td></tr><tr><td>Mix, 1M rows, 8 clients</td><td>659.6</td><td>240.0</td><td>229.4</td><td>77.1</td><td>60.6</td></tr><tr><td>48 clients on 4 vCPUs</td><td>931.0</td><td>265.9</td><td>250.4</td><td>76.3</td><td>78.8</td></tr><tr><td>Skewed data, 8 clients</td><td>1,192.9</td><td>266.4</td><td>300.7</td><td>87.3</td><td>75.7</td></tr><tr><td>4M rows, 8 clients</td><td>341.3</td><td>138.9</td><td>110.2</td><td>42.0</td><td>27.5</td></tr></table>
+  <table class="sr"><caption>Cache-proof BI, queries per second, RamSQL 0.5.2 vs IRDB 1.10.821, DuckDB 2.0.1, ClickHouse 26.8 and PostgreSQL 18.3 (dbMeter run 52402989849)</caption><tr><th>Suite</th><th>RamSQL</th><th>IRDB</th><th>DuckDB</th><th>ClickHouse</th><th>PostgreSQL</th></tr><tr><td>Mix, 1M rows, 1 client</td><td>602.8</td><td>198.0</td><td>211.4</td><td>74.8</td><td>48.4</td></tr><tr><td>Mix, 1M rows, 8 clients</td><td>1,260.7</td><td>304.1</td><td>337.9</td><td>110.9</td><td>102.4</td></tr><tr><td>48 clients on 4 vCPUs</td><td>1,313.8</td><td>322.8</td><td>338.4</td><td>106.1</td><td>93.0</td></tr><tr><td>Skewed data, 8 clients</td><td>1,237.2</td><td>293.4</td><td>317.4</td><td>88.7</td><td>66.1</td></tr><tr><td>4M rows, 8 clients</td><td>256.6</td><td>105.9</td><td>75.4</td><td>29.4</td><td>17.9</td></tr></table>
 </section>
 
 <section id="efficiency" class="section">
@@ -147,20 +147,20 @@
 <section id="download" class="section band">
   <div class="head reveal">
     <p class="eyebrow">Download</p>
-    <h2>RamSQL 0.5.1</h2>
-    <p class="sub">A full release, built with Sig 0.6.15. Every release gate passed, and all 179 in-scope files of PostgreSQL 18.7’s own regression suite match (<a href="https://github.com/SB0LTD/ramsql/blob/main/compatibility/regress-scope.json">scope and notes&nbsp;&#8599;</a>). PostgreSQL wire protocol; the MySQL and SQL Server listeners are experimental.</p>
+    <h2>RamSQL 0.5.2</h2>
+    <p class="sub">A full release, built with Sig 0.7.1. Every release gate passed, and all 179 in-scope files of PostgreSQL 18.7’s own regression suite match (<a href="https://github.com/SB0LTD/ramsql/blob/main/compatibility/regress-scope.json">scope and notes&nbsp;&#8599;</a>). PostgreSQL wire protocol; the MySQL and SQL Server listeners are experimental.</p>
   </div>
   <ul class="dl reveal">
-    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.1/ramsql-0.5.1-x86_64-linux.tar.gz">Linux x86-64</a></li>
-    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.1/ramsql-0.5.1-aarch64-linux.tar.gz">Linux ARM64</a></li>
-    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.1/ramsql-0.5.1-aarch64-macos.tar.gz">macOS Apple silicon</a></li>
-    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.1/ramsql-0.5.1-x86_64-macos.tar.gz">macOS Intel</a></li>
-    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.1/ramsql-0.5.1-x86_64-windows.zip">Windows x64</a></li>
-    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.1/ramsql-0.5.1-aarch64-windows.zip">Windows ARM64</a></li>
-    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.1/ramsql-0.5.1-aarch64-sb0-sb0x.tar.gz">SB0X app for Galaxy</a></li>
+    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.2/ramsql-0.5.2-x86_64-linux.tar.gz">Linux x86-64</a></li>
+    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.2/ramsql-0.5.2-aarch64-linux.tar.gz">Linux ARM64</a></li>
+    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.2/ramsql-0.5.2-aarch64-macos.tar.gz">macOS Apple silicon</a></li>
+    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.2/ramsql-0.5.2-x86_64-macos.tar.gz">macOS Intel</a></li>
+    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.2/ramsql-0.5.2-x86_64-windows.zip">Windows x64</a></li>
+    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.2/ramsql-0.5.2-aarch64-windows.zip">Windows ARM64</a></li>
+    <li><a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.2/ramsql-0.5.2-aarch64-sb0-sb0x.tar.gz">SB0X app for Galaxy</a></li>
   </ul>
-  <p class="foot reveal">Check every archive against <a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.1/SHA256SUMS.txt">SHA256SUMS.txt</a>.
-    All files, including the SB0K image: <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.1">release page&nbsp;&#8599;</a> &middot; <a href="https://github.com/SB0LTD/ramsql/blob/main/docs/GUIDE.md#quick-start">Quick start&nbsp;&#8599;</a></p>
+  <p class="foot reveal">Check every archive against <a href="https://github.com/SB0LTD/ramsql/releases/download/v0.5.2/SHA256SUMS.txt">SHA256SUMS.txt</a>.
+    All files, including the SB0K image: <a href="https://github.com/SB0LTD/ramsql/releases/tag/v0.5.2">release page&nbsp;&#8599;</a> &middot; <a href="https://github.com/SB0LTD/ramsql/blob/main/docs/GUIDE.md#quick-start">Quick start&nbsp;&#8599;</a></p>
 </section>
 
 <section id="license" class="section">
@@ -199,6 +199,6 @@
   <p>Benchmarks are finite, single-host measurements on recorded hardware and versions; results do not generalize to every workload. RamSQL is not a complete PostgreSQL; MySQL and SQL Server support is experimental. It is proprietary to SB0 LTD and not open source. See the <a href="https://github.com/SB0LTD/ramsql/blob/main/LICENSE">license</a>.</p>
   <p>&copy; 2026 SB0 LTD</p>
 </footer>
-<script src="/app.js?v=0.5.1"></script>
+<script src="/app.js?v=0.5.2"></script>
 </body>
 </html>

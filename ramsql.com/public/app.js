@@ -32,34 +32,34 @@
   var DATA = {
     cacheproof: {
       scale: 'log',
-      href: 'https://github.com/benor1470/dbMeter/actions/runs/52149012919',
-      note: 'RamSQL 0.5.1. 14 BI templates, fresh parameters and a verified answer every execution. IRDB is shown in the faster of its two setups. Log scale.',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/52402989849',
+      note: 'RamSQL 0.5.2. 14 BI templates, fresh parameters and a verified answer every execution. IRDB is shown in the faster of its two setups. Log scale.',
       rows: [
-        ['Mix, 1M rows, 1 client', [['RamSQL', 376.63, 'us'], ['IRDB', 154.90, 'them'], ['DuckDB', 146.40, 'them'], ['ClickHouse', 51.56, 'them'], ['PostgreSQL', 32.33, 'them']], '2.43\u00d7'],
-        ['Mix, 1M rows, 8 clients', [['RamSQL', 659.62, 'us'], ['IRDB', 240.02, 'them'], ['DuckDB', 229.37, 'them'], ['ClickHouse', 77.11, 'them'], ['PostgreSQL', 60.62, 'them']], '2.75\u00d7'],
-        ['48 clients on 4 vCPUs', [['RamSQL', 930.99, 'us'], ['IRDB', 265.88, 'them'], ['DuckDB', 250.45, 'them'], ['PostgreSQL', 78.81, 'them'], ['ClickHouse', 76.25, 'them']], '3.50\u00d7'],
-        ['Skewed data, 8 clients', [['RamSQL', 1192.90, 'us'], ['DuckDB', 300.72, 'them'], ['IRDB', 266.41, 'them'], ['ClickHouse', 87.30, 'them'], ['PostgreSQL', 75.71, 'them']], '3.97\u00d7'],
-        ['4M rows, 8 clients', [['RamSQL', 341.31, 'us'], ['IRDB', 138.89, 'them'], ['DuckDB', 110.20, 'them'], ['ClickHouse', 41.99, 'them'], ['PostgreSQL', 27.47, 'them']], '2.46\u00d7']
+        ['Mix, 1M rows, 1 client', [['RamSQL', 602.75, 'us'], ['DuckDB', 211.41, 'them'], ['IRDB', 198.01, 'them'], ['ClickHouse', 74.82, 'them'], ['PostgreSQL', 48.38, 'them']], '2.85\u00d7'],
+        ['Mix, 1M rows, 8 clients', [['RamSQL', 1260.67, 'us'], ['DuckDB', 337.89, 'them'], ['IRDB', 304.12, 'them'], ['ClickHouse', 110.88, 'them'], ['PostgreSQL', 102.40, 'them']], '3.73\u00d7'],
+        ['48 clients on 4 vCPUs', [['RamSQL', 1313.79, 'us'], ['DuckDB', 338.37, 'them'], ['IRDB', 322.83, 'them'], ['ClickHouse', 106.14, 'them'], ['PostgreSQL', 93.00, 'them']], '3.88\u00d7'],
+        ['Skewed data, 8 clients', [['RamSQL', 1237.23, 'us'], ['DuckDB', 317.39, 'them'], ['IRDB', 293.41, 'them'], ['ClickHouse', 88.65, 'them'], ['PostgreSQL', 66.08, 'them']], '3.90\u00d7'],
+        ['4M rows, 8 clients', [['RamSQL', 256.58, 'us'], ['IRDB', 105.93, 'them'], ['DuckDB', 75.44, 'them'], ['ClickHouse', 29.36, 'them'], ['PostgreSQL', 17.88, 'them']], '2.42\u00d7']
       ]
     },
     bi: {
       scale: 'log',
-      href: 'https://github.com/benor1470/dbMeter/actions/runs/52149012919',
-      note: 'RamSQL 0.5.1 on the reviewers’ BI queries, 8 clients, every result checked. IRDB result cache on. Full mix: two trials, RamSQL’s slowest against each rival’s fastest. Log scale.',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/52402989849',
+      note: 'RamSQL 0.5.2 on the reviewers’ BI queries, 8 clients, every result checked. IRDB result cache on. Full mix: two trials, RamSQL’s slowest against each rival’s fastest. Log scale.',
       rows: [
-        ['Full 19-query BI mix', [['RamSQL', 1718.09, 'us'], ['IRDB', 78.43, 'them'], ['PostgreSQL', 2.55, 'them']], '21.9\u00d7'],
-        ['Sales mix, 1M rows', [['RamSQL', 4621.76, 'us'], ['IRDB', 344.11, 'them'], ['PostgreSQL', 5.67, 'them']], '13.4\u00d7'],
-        ['Sales mix, 5M rows', [['RamSQL', 737.24, 'us'], ['IRDB', 94.24, 'them'], ['PostgreSQL', 1.52, 'them']], '7.8\u00d7']
+        ['Full 19-query BI mix', [['RamSQL', 1656.56, 'us'], ['IRDB', 65.11, 'them'], ['PostgreSQL', 2.49, 'them']], '25.4\u00d7'],
+        ['Sales mix, 1M rows', [['RamSQL', 4938.07, 'us'], ['IRDB', 344.11, 'them'], ['PostgreSQL', 5.67, 'them']], '14.4\u00d7'],
+        ['Sales mix, 5M rows', [['RamSQL', 579.84, 'us'], ['IRDB', 94.24, 'them'], ['PostgreSQL', 1.52, 'them']], '6.2\u00d7']
       ]
     },
     scale: {
       scale: 'log',
-      href: 'https://github.com/benor1470/dbMeter/actions/runs/52149012919',
-      note: 'RamSQL 0.5.1, 1M rows, 8 JDBC clients, every result checked. Log scale.',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/52402989849',
+      note: 'RamSQL 0.5.2, 1M rows, 8 JDBC clients, every result checked. Log scale.',
       rows: [
-        ['Primary-key lookup', [['RamSQL', 600509.72, 'us'], ['PostgreSQL', 122162.33, 'them'], ['IRDB', 1156.65, 'them']], '4.9\u00d7'],
-        ['Filtered scan', [['RamSQL', 3988.45, 'us'], ['IRDB', 679.00, 'them'], ['PostgreSQL', 81.00, 'them']], '5.9\u00d7'],
-        ['Top-N sort', [['RamSQL', 4350.47, 'us'], ['IRDB', 38.77, 'them'], ['PostgreSQL', 34.81, 'them']], '112\u00d7']
+        ['Primary-key lookup', [['RamSQL', 858837.47, 'us'], ['PostgreSQL', 122162.33, 'them'], ['IRDB', 1156.65, 'them']], '7.0\u00d7'],
+        ['Filtered scan', [['RamSQL', 3961.75, 'us'], ['IRDB', 679.00, 'them'], ['PostgreSQL', 81.00, 'them']], '5.8\u00d7'],
+        ['Top-N sort', [['RamSQL', 2511.22, 'us'], ['IRDB', 38.77, 'them'], ['PostgreSQL', 34.81, 'them']], '65\u00d7']
       ]
     }
   };
@@ -107,8 +107,8 @@
   var out = document.getElementById('term-out');
   var script = [
     ['<span class="m">$</span> ramsql --machine-capacity --memory \\\n    --table-rows 1000000,131072,... --work-rows 262144 \\\n    --max-clients 56 --workers 4 ...\n', 1],
-    ['<span class="m">{ ...excerpt</span>\n  <span class="k">"available_physical"</span>: <span class="s">15657308160</span>,\n  <span class="k">"process_budget_bytes"</span>: <span class="s">14611037440</span>,\n  <span class="k">"backing_bytes"</span>: <span class="s">1032312352</span>,\n  <span class="k">"query_workspace_bytes"</span>: <span class="s">1019215872</span>,\n  <span class="k">"client_metadata_bytes"</span>: <span class="s">87554880</span>,\n  <span class="k">"startup_region_bytes"</span>: <span class="s">2206523392</span>,\n  <span class="k">"startup_fits"</span>: <span class="t">true</span>,\n  <span class="k">"pressure"</span>: <span class="t">false</span>,\n  <span class="k">"read_workers"</span>: <span class="s">4</span>\n<span class="m">}</span>\n\n', 0],
-    ['<span class="m"># 2.2 GB charged at startup, inside a 14.6 GB budget it never exceeds.</span>\n<span class="m">$</span> <span class="caret"></span>', 0]
+    ['<span class="m">{ ...excerpt</span>\n  <span class="k">"available_physical"</span>: <span class="s">15281221632</span>,\n  <span class="k">"process_budget_bytes"</span>: <span class="s">14253408512</span>,\n  <span class="k">"backing_bytes"</span>: <span class="s">456172064</span>,\n  <span class="k">"query_workspace_bytes"</span>: <span class="s">1019215872</span>,\n  <span class="k">"client_metadata_bytes"</span>: <span class="s">87556672</span>,\n  <span class="k">"startup_region_bytes"</span>: <span class="s">1630388224</span>,\n  <span class="k">"startup_fits"</span>: <span class="t">true</span>,\n  <span class="k">"pressure"</span>: <span class="t">false</span>,\n  <span class="k">"read_workers"</span>: <span class="s">4</span>\n<span class="m">}</span>\n\n', 0],
+    ['<span class="m"># 1.6 GB charged at startup, inside a 14.3 GB budget it never exceeds.</span>\n<span class="m">$</span> <span class="caret"></span>', 0]
   ];
   function type() {
     var i = 0, html = '';

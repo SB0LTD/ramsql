@@ -90,14 +90,14 @@ ramsql --machine-capacity --memory --table-rows 1000000,131072,... \
 ```
 
 ```jsonc
-{ // excerpt, RamSQL 0.5.1 sized for the 1M-row BI schema
-  "available_physical": 15657308160,
-  "process_budget_bytes": 14611037440,
-  "backing_bytes": 1032312352,
+{ // excerpt, RamSQL 0.5.2 sized for the 1M-row BI schema
+  "available_physical": 15281221632,
+  "process_budget_bytes": 14253408512,
+  "backing_bytes": 456172064,
   "query_workspace_bytes": 1019215872,
-  "client_metadata_bytes": 87554880,
-  "startup_region_bytes": 2206523392,   // 2.2 GB charged at startup...
-  "startup_fits": true,                 // ...inside the 14.6 GB budget
+  "client_metadata_bytes": 87556672,
+  "startup_region_bytes": 1630388224,   // 1.6 GB charged at startup...
+  "startup_fits": true,                 // ...inside the 14.3 GB budget
   "pressure": false,
   "read_workers": 4
 }
