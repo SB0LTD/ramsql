@@ -32,34 +32,34 @@
   var DATA = {
     cacheproof: {
       scale: 'log',
-      href: 'https://github.com/benor1470/dbMeter/actions/runs/52402989849',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/52505479171',
       note: 'RamSQL 0.5.2. 14 BI templates, fresh parameters and a verified answer every execution. IRDB is shown in the faster of its two setups. Log scale.',
       rows: [
-        ['Mix, 1M rows, 1 client', [['RamSQL', 602.75, 'us'], ['DuckDB', 211.41, 'them'], ['IRDB', 198.01, 'them'], ['ClickHouse', 74.82, 'them'], ['PostgreSQL', 48.38, 'them']], '2.85\u00d7'],
-        ['Mix, 1M rows, 8 clients', [['RamSQL', 1260.67, 'us'], ['DuckDB', 337.89, 'them'], ['IRDB', 304.12, 'them'], ['ClickHouse', 110.88, 'them'], ['PostgreSQL', 102.40, 'them']], '3.73\u00d7'],
-        ['48 clients on 4 vCPUs', [['RamSQL', 1313.79, 'us'], ['DuckDB', 338.37, 'them'], ['IRDB', 322.83, 'them'], ['ClickHouse', 106.14, 'them'], ['PostgreSQL', 93.00, 'them']], '3.88\u00d7'],
-        ['Skewed data, 8 clients', [['RamSQL', 1237.23, 'us'], ['DuckDB', 317.39, 'them'], ['IRDB', 293.41, 'them'], ['ClickHouse', 88.65, 'them'], ['PostgreSQL', 66.08, 'them']], '3.90\u00d7'],
-        ['4M rows, 8 clients', [['RamSQL', 256.58, 'us'], ['IRDB', 105.93, 'them'], ['DuckDB', 75.44, 'them'], ['ClickHouse', 29.36, 'them'], ['PostgreSQL', 17.88, 'them']], '2.42\u00d7']
+        ['Mix, 1M rows, 1 client', [['RamSQL', 691.31, 'us'], ['IRDB', 225.64, 'them'], ['DuckDB', 215.66, 'them'], ['ClickHouse', 86.85, 'them'], ['PostgreSQL', 37.14, 'them']], '3.06\u00d7'],
+        ['Mix, 1M rows, 8 clients', [['RamSQL', 1471.74, 'us'], ['DuckDB', 354.63, 'them'], ['IRDB', 347.24, 'them'], ['ClickHouse', 127.95, 'them'], ['PostgreSQL', 73.79, 'them']], '4.15\u00d7'],
+        ['48 clients on 4 vCPUs', [['RamSQL', 1342.12, 'us'], ['IRDB', 349.27, 'them'], ['DuckDB', 328.29, 'them'], ['ClickHouse', 102.36, 'them'], ['PostgreSQL', 76.23, 'them']], '3.84\u00d7'],
+        ['Skewed data, 8 clients', [['RamSQL', 1399.35, 'us'], ['DuckDB', 364.85, 'them'], ['IRDB', 284.06, 'them'], ['ClickHouse', 108.82, 'them'], ['PostgreSQL', 90.53, 'them']], '3.84\u00d7'],
+        ['4M rows, 8 clients', [['RamSQL', 273.11, 'us'], ['IRDB', 108.13, 'them'], ['DuckDB', 79.90, 'them'], ['ClickHouse', 31.10, 'them'], ['PostgreSQL', 21.17, 'them']], '2.53\u00d7']
       ]
     },
     bi: {
       scale: 'log',
-      href: 'https://github.com/benor1470/dbMeter/actions/runs/52402989849',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/52505479171',
       note: 'RamSQL 0.5.2 on the reviewers’ BI queries, 8 clients, every result checked. IRDB result cache on. Full mix: two trials, RamSQL’s slowest against each rival’s fastest. Log scale.',
       rows: [
-        ['Full 19-query BI mix', [['RamSQL', 1656.56, 'us'], ['IRDB', 65.11, 'them'], ['PostgreSQL', 2.49, 'them']], '25.4\u00d7'],
-        ['Sales mix, 1M rows', [['RamSQL', 4938.07, 'us'], ['IRDB', 344.11, 'them'], ['PostgreSQL', 5.67, 'them']], '14.4\u00d7'],
-        ['Sales mix, 5M rows', [['RamSQL', 579.84, 'us'], ['IRDB', 94.24, 'them'], ['PostgreSQL', 1.52, 'them']], '6.2\u00d7']
+        ['Full 19-query BI mix', [['RamSQL', 1432.76, 'us'], ['IRDB', 56.50, 'them'], ['PostgreSQL', 1.92, 'them']], '25.4\u00d7'],
+        ['Sales mix, 1M rows', [['RamSQL', 4455.40, 'us'], ['IRDB', 341.58, 'them'], ['PostgreSQL', 5.88, 'them']], '13.0\u00d7'],
+        ['Sales mix, 5M rows', [['RamSQL', 701.51, 'us'], ['IRDB', 92.64, 'them'], ['PostgreSQL', 1.62, 'them']], '7.6\u00d7']
       ]
     },
     scale: {
       scale: 'log',
-      href: 'https://github.com/benor1470/dbMeter/actions/runs/52402989849',
+      href: 'https://github.com/benor1470/dbMeter/actions/runs/52505479171',
       note: 'RamSQL 0.5.2, 1M rows, 8 JDBC clients, every result checked. Log scale.',
       rows: [
-        ['Primary-key lookup', [['RamSQL', 858837.47, 'us'], ['PostgreSQL', 122162.33, 'them'], ['IRDB', 1156.65, 'them']], '7.0\u00d7'],
-        ['Filtered scan', [['RamSQL', 3961.75, 'us'], ['IRDB', 679.00, 'them'], ['PostgreSQL', 81.00, 'them']], '5.8\u00d7'],
-        ['Top-N sort', [['RamSQL', 2511.22, 'us'], ['IRDB', 38.77, 'them'], ['PostgreSQL', 34.81, 'them']], '65\u00d7']
+        ['Primary-key lookup', [['RamSQL', 548868.47, 'us'], ['PostgreSQL', 77590.93, 'them'], ['IRDB', 1218.01, 'them']], '7.1\u00d7'],
+        ['Filtered scan', [['RamSQL', 3941.29, 'us'], ['IRDB', 1026.40, 'them'], ['PostgreSQL', 59.48, 'them']], '3.8\u00d7'],
+        ['Top-N sort', [['RamSQL', 2499.28, 'us'], ['IRDB', 35.60, 'them'], ['PostgreSQL', 19.99, 'them']], '70\u00d7']
       ]
     }
   };
@@ -107,7 +107,7 @@
   var out = document.getElementById('term-out');
   var script = [
     ['<span class="m">$</span> ramsql --machine-capacity --memory \\\n    --table-rows 1000000,131072,... --work-rows 262144 \\\n    --max-clients 56 --workers 4 ...\n', 1],
-    ['<span class="m">{ ...excerpt</span>\n  <span class="k">"available_physical"</span>: <span class="s">15281221632</span>,\n  <span class="k">"process_budget_bytes"</span>: <span class="s">14253408512</span>,\n  <span class="k">"backing_bytes"</span>: <span class="s">456172064</span>,\n  <span class="k">"query_workspace_bytes"</span>: <span class="s">1019215872</span>,\n  <span class="k">"client_metadata_bytes"</span>: <span class="s">87556672</span>,\n  <span class="k">"startup_region_bytes"</span>: <span class="s">1630388224</span>,\n  <span class="k">"startup_fits"</span>: <span class="t">true</span>,\n  <span class="k">"pressure"</span>: <span class="t">false</span>,\n  <span class="k">"read_workers"</span>: <span class="s">4</span>\n<span class="m">}</span>\n\n', 0],
+    ['<span class="m">{ ...excerpt</span>\n  <span class="k">"available_physical"</span>: <span class="s">15283855360</span>,\n  <span class="k">"process_budget_bytes"</span>: <span class="s">14256014080</span>,\n  <span class="k">"backing_bytes"</span>: <span class="s">456172064</span>,\n  <span class="k">"query_workspace_bytes"</span>: <span class="s">1019215872</span>,\n  <span class="k">"client_metadata_bytes"</span>: <span class="s">87556672</span>,\n  <span class="k">"startup_region_bytes"</span>: <span class="s">1630388224</span>,\n  <span class="k">"startup_fits"</span>: <span class="t">true</span>,\n  <span class="k">"pressure"</span>: <span class="t">false</span>,\n  <span class="k">"read_workers"</span>: <span class="s">4</span>\n<span class="m">}</span>\n\n', 0],
     ['<span class="m"># 1.6 GB charged at startup, inside a 14.3 GB budget it never exceeds.</span>\n<span class="m">$</span> <span class="caret"></span>', 0]
   ];
   function type() {

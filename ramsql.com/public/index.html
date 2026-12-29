@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RamSQL | Allocator-free in-memory SQL server</title>
-<meta name="description" content="RamSQL 0.5.2 is an in-memory SQL server in allocator-free Sig that plans its memory before the first row. PostgreSQL wire protocol, durable WAL, SCRAM and TLS. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows. Free for personal and research use.">
+<meta name="description" content="RamSQL 0.5.2 is an in-memory SQL server in allocator-free Sig that plans its memory before the first row. PostgreSQL wire protocol, durable WAL, SCRAM and TLS. In public CI, at least 2.5x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows. Free for personal and research use.">
 <meta name="robots" content="index,follow,max-image-preview:large,max-snippet:-1">
 <meta name="author" content="SB0 LTD">
 <meta name="application-name" content="RamSQL">
@@ -19,19 +19,19 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://ramsql.com/">
 <meta property="og:title" content="RamSQL | SQL at the speed of memory">
-<meta property="og:description" content="RamSQL 0.5.2: in-memory SQL with zero heap allocators, written in Sig. The memory plan is fixed before the first row. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows.">
+<meta property="og:description" content="RamSQL 0.5.2: in-memory SQL with zero heap allocators, written in Sig. The memory plan is fixed before the first row. In public CI, at least 2.5x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows.">
 <meta property="og:image" content="https://ramsql.com/og-image.jpg?v=0.5.2">
 <meta property="og:image:secure_url" content="https://ramsql.com/og-image.jpg?v=0.5.2">
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, at least 2.4x the speed of the fastest rival on cache-proof BI, 25.4x IRDB with its result cache">
+<meta property="og:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, at least 2.5x the speed of the fastest rival on cache-proof BI, 25.4x IRDB with its result cache">
 
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="RamSQL | SQL at the speed of memory">
-<meta name="twitter:description" content="RamSQL 0.5.2: in-memory SQL with zero heap allocators, written in Sig. The memory plan is fixed before the first row. In public CI, at least 2.4x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows.">
+<meta name="twitter:description" content="RamSQL 0.5.2: in-memory SQL with zero heap allocators, written in Sig. The memory plan is fixed before the first row. In public CI, at least 2.5x the speed of the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse on cache-proof BI up to 4M rows.">
 <meta name="twitter:image" content="https://ramsql.com/og-image.jpg?v=0.5.2">
-<meta name="twitter:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, at least 2.4x the speed of the fastest rival on cache-proof BI, 25.4x IRDB with its result cache">
+<meta name="twitter:image:alt" content="RamSQL: SQL at the speed of memory. Pure Sig, zero allocators, at least 2.5x the speed of the fastest rival on cache-proof BI, 25.4x IRDB with its result cache">
 
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
@@ -79,8 +79,8 @@
     </div>
     <div class="hero-stats reveal d4">
       <div><b>0</b><span>heap allocators or garbage collectors in the runtime. Pure Sig. <a class="ref" href="https://github.com/SB0LTD/ramsql/blob/main/CAPACITY.md">How&nbsp;&#8599;</a></span></div>
-      <div><b data-count="2.4" data-dec="1" data-suffix="&times;+">0</b><span>the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse. Cache-proof BI, up to 4M rows. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/52402989849">CI&nbsp;&#8599;</a></span></div>
-      <div><b data-count="21.9" data-dec="1" data-suffix="&times;">0</b><span>vs IRDB with its result cache, 19-query BI mix. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/52402989849">CI&nbsp;&#8599;</a></span></div>
+      <div><b data-count="2.5" data-dec="1" data-suffix="&times;+">0</b><span>the fastest of PostgreSQL, IRDB, DuckDB and ClickHouse. Cache-proof BI, up to 4M rows. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/52505479171">CI&nbsp;&#8599;</a></span></div>
+      <div><b data-count="25.4" data-dec="1" data-suffix="&times;">0</b><span>vs IRDB with its result cache, 19-query BI mix. <a class="ref" href="https://github.com/benor1470/dbMeter/actions/runs/52505479171">CI&nbsp;&#8599;</a></span></div>
     </div>
   </div>
   <div class="hero-visual reveal d2">
@@ -128,7 +128,7 @@
 
   <div class="panel reveal" id="chart"></div>
   <p class="foot reveal" id="chart-note"></p>
-  <table class="sr"><caption>Cache-proof BI, queries per second, RamSQL 0.5.2 vs IRDB 1.10.821, DuckDB 2.0.1, ClickHouse 26.8 and PostgreSQL 18.3 (dbMeter run 52402989849)</caption><tr><th>Suite</th><th>RamSQL</th><th>IRDB</th><th>DuckDB</th><th>ClickHouse</th><th>PostgreSQL</th></tr><tr><td>Mix, 1M rows, 1 client</td><td>602.8</td><td>198.0</td><td>211.4</td><td>74.8</td><td>48.4</td></tr><tr><td>Mix, 1M rows, 8 clients</td><td>1,260.7</td><td>304.1</td><td>337.9</td><td>110.9</td><td>102.4</td></tr><tr><td>48 clients on 4 vCPUs</td><td>1,313.8</td><td>322.8</td><td>338.4</td><td>106.1</td><td>93.0</td></tr><tr><td>Skewed data, 8 clients</td><td>1,237.2</td><td>293.4</td><td>317.4</td><td>88.7</td><td>66.1</td></tr><tr><td>4M rows, 8 clients</td><td>256.6</td><td>105.9</td><td>75.4</td><td>29.4</td><td>17.9</td></tr></table>
+  <table class="sr"><caption>Cache-proof BI, queries per second, RamSQL 0.5.2 vs IRDB 1.10.821, DuckDB 2.0.1, ClickHouse 26.8 and PostgreSQL 18.3 (dbMeter run 52505479171)</caption><tr><th>Suite</th><th>RamSQL</th><th>IRDB</th><th>DuckDB</th><th>ClickHouse</th><th>PostgreSQL</th></tr><tr><td>Mix, 1M rows, 1 client</td><td>691.3</td><td>225.6</td><td>215.7</td><td>86.9</td><td>37.1</td></tr><tr><td>Mix, 1M rows, 8 clients</td><td>1,471.7</td><td>347.2</td><td>354.6</td><td>128.0</td><td>73.8</td></tr><tr><td>48 clients on 4 vCPUs</td><td>1,342.1</td><td>349.3</td><td>328.3</td><td>102.4</td><td>76.2</td></tr><tr><td>Skewed data, 8 clients</td><td>1,399.4</td><td>284.1</td><td>364.9</td><td>108.8</td><td>90.5</td></tr><tr><td>4M rows, 8 clients</td><td>273.1</td><td>108.1</td><td>79.9</td><td>31.1</td><td>21.2</td></tr></table>
 </section>
 
 <section id="efficiency" class="section">

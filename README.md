@@ -90,8 +90,8 @@ ramsql --machine-capacity --memory --table-rows 1000000,131072,... \
 
 ```jsonc
 { // excerpt, RamSQL 0.5.2 sized for the 1M-row BI schema
-  "available_physical": 15281221632,
-  "process_budget_bytes": 14253408512,
+  "available_physical": 15283855360,
+  "process_budget_bytes": 14256014080,
   "backing_bytes": 456172064,
   "query_workspace_bytes": 1019215872,
   "client_metadata_bytes": 87556672,
