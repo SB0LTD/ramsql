@@ -5,13 +5,13 @@
   "status": "passed",
   "boots": 6,
   "assertions": 10,
-  "seconds": 206.607,
-  "image_sha256": "800ce679229ecf6e6b6013de828c6f7debbb41754e7f71b6415a98ada03066ba",
-  "image_bytes": 43412298,
+  "seconds": 254.539,
+  "image_sha256": "e9816015642290381cac255533a7d898e50d6bd209e246f8c44af25fb01f0141",
+  "image_bytes": 43412426,
   "image_memory_bytes": 112701440,
   "segments": [
     {
-      "file_bytes": 41813048,
+      "file_bytes": 41813176,
       "memory_bytes": 41816064,
       "flags": 5
     },
@@ -33,10 +33,10 @@
     "online-backup-boots"
   ],
   "provenance": {
-    "ramsql_source": "release/ramsql-052 b09276b81fdfb9c7cf5975dc5166e174050b2eed (0.5.2)",
-    "image_built_by": "GitHub Actions run 52402826653 (ci.yml, artifact release-aarch64-sb0-sb0x)",
+    "ramsql_source": "fix/lock-wakeup-after-unlock 4630ba989a9de53f6263890dab159a88045fb162 (0.5.2)",
+    "image_built_by": "GitHub Actions run 52486062209 (ci.yml, artifact release-aarch64-sb0-sb0x)",
     "native_compiler": "ci/build-sb0-codegen.sh from Sig source a3fb6a1e1a0d477be5086a6bc0644555be4d6281, bootstrap = published sig-0.7.1-zig0.18.0.496e03f-x86_64-linux",
-    "reproducible": "pull request run 52402834894 built the same bytes",
+    "reproducible": "pull request run 52481181566 built the same bytes",
     "galaxy_revision": "e19b0ded8e2fb9e7a162a81ca90218d745ab807b (apps of up to 64 MiB)",
     "galaxy_artifact": "galaxy/scripts/build-server-artifact.sh",
     "zpm_revision": "b41ddffbc145980edcaf0cf7748d1bf3b3639106",
@@ -48,6 +48,7 @@
       "zpm_pin=9e7f5d392d16eab465d1783a339f6c256a5ab777",
       "sig=sig 0.6.14 (zig 0.17.0)",
       "abi=sb0_abi ABI_VERSION 0 revision 1 (tcp_queue storage_flush entropy wall_clock)"
-    ]
+    ],
+    "guest_memory": "1800 MiB"
   }
 }

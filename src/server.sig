@@ -2704,11 +2704,28 @@ var lock_waiters: std.atomic.Value(u32) = .init(0);
 /// client parked on a lock, so it rechecks the lock now rather than at the
 /// end of its poll (a lock released by another reactor's commit used to
 /// wait out up to 10 ms). One load when nobody waits.
+/// A thread that still holds the store lock wakes them when it unlocks: a
+/// reactor woken before that finds the lock busy, has used up its wakeup and
+/// sleeps for its retry, which on Windows lasts a timer tick (15.6 ms).
 fn wakeLockWaiters() void {
     if (lock_waiters.load(.seq_cst) == 0) return;
+    if (statement_writer) {
+        wake_after_unlock = true;
+        return;
+    }
     for (reactors[0..reactor_count]) |*reactor| {
         if (reactor.waiting.load(.seq_cst) != 0) reactor.waker.notify();
     }
+}
+
+/// wakeLockWaiters was called by this thread while it held the store lock.
+threadlocal var wake_after_unlock: bool = false;
+
+/// Right after this thread unlocked store_mutex.
+fn wakeAfterUnlock() void {
+    if (!wake_after_unlock) return;
+    wake_after_unlock = false;
+    wakeLockWaiters();
 }
 
 /// Group commit's flusher (with several reactors): flushes whatever is
@@ -3429,6 +3446,7 @@ fn enterGate(at_start: bool, scope: ReaderScope) void {
             if (mapped_table_epoch) |epoch| epoch.publish();
             statement_writer = false;
             store_mutex.unlock();
+            wakeAfterUnlock();
         } else store_mutex.pause();
         while (!data_gate.awaitHoldersOf(&long, 50, scope) and readerCanRun()) {
             if (current_reactor) |here| here.lendClients();
@@ -3543,6 +3561,7 @@ fn unlockStore() void {
         statement_writer = false;
     }
     if (parallel or store_locking) store_mutex.unlock();
+    wakeAfterUnlock();
 }
 /// The store_mutex holder's writer section (lockStore, lockWriter or
 /// lockPublisher) is open on this thread, and the tables whose readers it

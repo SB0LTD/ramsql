@@ -29,9 +29,8 @@ memory you grant it. Clients connect over the PostgreSQL wire protocol.
 Every number below comes from public CI in [dbMeter](https://github.com/benor1470/dbMeter),
 the reviewers' own benchmark harness. Each engine runs on the same kind of GitHub Actions runner,
 every answer is checked, and one wrong answer voids the run. All of them measured
-RamSQL 0.5.2 in one [CI run](https://github.com/benor1470/dbMeter/actions/runs/52402989849);
-PostgreSQL and IRDB trials of the reviewer queries are reused from its
-[previous run](https://github.com/benor1470/dbMeter/actions/runs/52149012919).
+RamSQL 0.5.2 and every other engine in one
+[CI run](https://github.com/benor1470/dbMeter/actions/runs/52505479171).
 
 **Cache-proof BI suite** ([full results](https://ramsql.com/benchmarks)). Fourteen BI
 query templates are drawn at random, each with fresh parameters and an independently
@@ -41,12 +40,12 @@ without a network.
 
 | Queries/s | RamSQL | IRDB 1.10.821 | DuckDB 2.0.1 | ClickHouse 26.8 | PostgreSQL 18.3 | vs fastest |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Mix, 1M rows, 1 client | **603** | 198 | 211 | 75 | 48 | **2.85×** |
-| Mix, 1M rows, 8 clients | **1,261** | 304 | 338 | 111 | 102 | **3.73×** |
-| 48 clients on 4 vCPUs | **1,314** | 323 | 338 | 106 | 93 | **3.88×** |
-| Skewed data, 8 clients | **1,237** | 293 | 317 | 89 | 66 | **3.90×** |
-| 4M rows, 8 clients | **257** | 106 | 75 | 29 | 18 | **2.42×** |
-| 32M rows, 8 clients | **37** | 16 | 11 | not run | 2 | **2.36×** |
+| Mix, 1M rows, 1 client | **691** | 226 | 216 | 87 | 37 | **3.06×** |
+| Mix, 1M rows, 8 clients | **1,472** | 347 | 355 | 128 | 74 | **4.15×** |
+| 48 clients on 4 vCPUs | **1,342** | 349 | 328 | 102 | 76 | **3.84×** |
+| Skewed data, 8 clients | **1,399** | 284 | 365 | 109 | 91 | **3.84×** |
+| 4M rows, 8 clients | **273** | 108 | 80 | 31 | 21 | **2.53×** |
+| 32M rows, 8 clients | **47** | 21 | 14 | not run | 2 | **2.19×** |
 
 **Reviewer BI queries.** These are the reviewers' original queries with 8 clients. IRDB
 has its result cache on. The full mix (2M rows) compares RamSQL's slowest trial with
@@ -54,12 +53,12 @@ IRDB's fastest.
 
 | Case | RamSQL | Fastest reference | Ratio |
 | --- | ---: | ---: | ---: |
-| Full 19-query BI mix | **1,657 q/s** | 65 (IRDB) | **25.4×** |
-| Sales mix, 1M rows | **4,938 q/s** | 344 (IRDB) | **14.4×** |
-| Sales mix, 5M rows | **580 q/s** | 94 (IRDB) | **6.2×** |
-| Primary-key lookup, 1M rows | **858,838 q/s** | 122,162 (PostgreSQL) | **7.0×** |
-| Filtered scan, 1M rows | **3,962 q/s** | 679 (IRDB) | **5.8×** |
-| Top-N sort, 1M rows | **2,511 q/s** | 39 (IRDB) | **65×** |
+| Full 19-query BI mix | **1,433 q/s** | 56 (IRDB) | **25.4×** |
+| Sales mix, 1M rows | **4,455 q/s** | 342 (IRDB) | **13.0×** |
+| Sales mix, 5M rows | **702 q/s** | 93 (IRDB) | **7.6×** |
+| Primary-key lookup, 1M rows | **548,868 q/s** | 77,591 (PostgreSQL) | **7.1×** |
+| Filtered scan, 1M rows | **3,941 q/s** | 1,026 (IRDB) | **3.8×** |
+| Top-N sort, 1M rows | **2,499 q/s** | 36 (IRDB) | **70×** |
 
 Benchmarks are finite measurements on recorded hardware and versions; read the
 evidence for the release you evaluate.
